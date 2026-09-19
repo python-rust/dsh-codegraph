@@ -1,15 +1,92 @@
 /* eslint-disable */
 /**
- * @hyzyn/dsh-codegraph — 浏览器半体：官方插件配置里的「Codegraph」卡片。
+ * @hyzyn/dsh-codegraph — 浏览器半体（**源码**）。包根的 client.js 是它的构建产物：
+ * `pnpm --filter @hyzyn/dsh-codegraph build` 经 scripts/build-client.mjs 产出
+ * （去掉下面那行对 pure.js 的 import，再把 pure.js 的 `export` 前缀剥掉后内联进
+ * factory），CI 的 artifact-diff 以逐字节一致为闸——以前是手写产物、与源码之间
+ * 没有闸，漂移 CI 看不见（CG28）。
+ *
+ * 纯逻辑（无 DOM / React 依赖的判定）放 client-src/pure.js，因为那边能进 vitest；
+ * 本文件里剩下的都是 React 组件与宿主交互，没有测试底座。新增纯判定请加到 pure.js，
+ * 不要写回这里的闭包。
  * 同时注册 DSH ≤0.1.5 的 settings.plugin.item 与 ≥0.1.6-alpha.2 的 plugins.row.config，跨版本兼容。
  * 纯前端 React 卡片，宿主经 client-modules 的 combo 路由（/plugins/??<id>/client.js&rev=…）
  * 按 boot graph 下发的 URL 提供；单包直链 /plugins/@hyzyn/dsh-codegraph/client.js 在
  * 当前 DSH（0.1.5-rc.2）上不再直接可用。
  */
+
 window.__ModuleLoader__.load({
   id: '@hyzyn/dsh-codegraph',
   factory: (require) => {
     const exports = {}
+
+    /* eslint-disable */
+    /**
+     * @hyzyn/dsh-codegraph — 浏览器半体里**与 DOM / React 无关**的纯逻辑。
+     *
+     * 为什么单独成文件：这几段判定（CG11 索引可信度、CG15 重试退避、CG17 截断计数）
+     * 原先都是 React 组件闭包里的私有实现，只能靠「真渲染到那条分支」才发现写错；
+     * 而仓库的测试底座（vitest.config.ts）刻意只收宿主半体，浏览器半体一个测试都没有
+     * （codegraph/DEFECTS.md「验收记录」里点名的最大覆盖空洞）。抽到这里之后它们是
+     * 可直接 import 的纯函数，进 vitest（test/client-pure.test.ts）。
+     *
+     * **不进 package.json 的 files、也不是运行时依赖**：scripts/build-client.mjs 去掉本
+     * 文件的 `export` 前缀后，把整段内联进 client-src/index.js 的 factory 体内（放 factory
+     * 里而不是文件顶层，是为了页面重载 / HMR 再次执行同一份 client.js 时不重声明报错）。
+     * 产物仍是单文件、无 import 的 client.js，CG28 的「产物 = 源码」artifact-diff 闸不变。
+     */
+
+    /** 关系列表一次最多渲染多少条（CG17：超出时给截断计数，不再静默丢）。 */
+    const REL_LIMIT = 30
+
+    /**
+     * CG11：索引「可信吗」的判定。CLI 的 status --json 里躺着四个可用性字段
+     * （本机 1.6.0 实测）：index.reindexRecommended、index.builtWithVersion（对
+     * version）、builtWithExtractionVersion（对 currentExtractionVersion）、
+     * worktreeMismatch。CLI 明说「建议重建」时，卡片只报「● 已索引」而 MCP 继续给
+     * 旧提取器产出的图——这是最容易被当成「codegraph 结果不准」的那类状态。字段
+     * 位置随 CLI 版本可能有顶层 / 嵌套差异，两处都读。
+     */
+    function staleReasons(status) {
+      if (!status || typeof status !== 'object') return []
+      const meta = status.index && typeof status.index === 'object' ? status.index : {}
+      const reasons = []
+      if (status.reindexRecommended === true || meta.reindexRecommended === true) {
+        reasons.push('CLI 建议重建索引（reindexRecommended）')
+      }
+      const builtWith = meta.builtWithVersion ?? status.builtWithVersion
+      if (typeof builtWith === 'string' && builtWith !== '' && typeof status.version === 'string' && builtWith !== status.version) {
+        reasons.push('索引由 CLI ' + builtWith + ' 构建，当前 CLI 是 ' + status.version)
+      }
+      const builtExtraction = meta.builtWithExtractionVersion ?? status.builtWithExtractionVersion
+      const currentExtraction = meta.currentExtractionVersion ?? status.currentExtractionVersion
+      if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number' && builtExtraction < currentExtraction) {
+        reasons.push('索引的提取器版本 ' + builtExtraction + ' 已落后于当前的 ' + currentExtraction)
+      }
+      if (status.worktreeMismatch === true || meta.worktreeMismatch === true) {
+        reasons.push('索引与当前 worktree 不匹配')
+      }
+      return reasons
+    }
+
+    /**
+     * CG15：会话上报失败后**下一次**退避间隔（毫秒）。1s 起、每次翻倍、封顶 30s；
+     * 传 0（上一次成功 / 首次失败）得到首档 1s。
+     *
+     * 抽出来的意义：这段是「退避」这条修复的全部判定，写错方向（比如忘了封顶或首档
+     * 不是 1s）不会报错，只会让失败重试变成打爆宿主或永不重试。
+     */
+    function nextRetryDelayMs(current) {
+      return current === 0 ? 1_000 : Math.min(current * 2, 30_000)
+    }
+
+    /**
+     * CG17：关系列表的截断提示；未截断时返回 ''（调用方据此决定要不要渲染那一行）。
+     * 以前是静默 slice(0, 30)——用户看到的是「就这么多」，真相是被截了。
+     */
+    function truncationNote(total, shown) {
+      return total > shown ? '已显示前 ' + shown + ' 条，共 ' + total + ' 条' : ''
+    }
 
     const React = require('react')
     const { jsx, jsxs } = require('react/jsx-runtime')
@@ -88,13 +165,28 @@ window.__ModuleLoader__.load({
       '.cg_check[data-off="1"]{opacity:.55;cursor:default}',
     ].join('\n')
 
-    let styleEl
+    // CG08/CG37：样式引用计数。同一次挂载会把这张卡片注册进多个插槽（0.1.6 上
+    // plugins.row.config 与 settings.kit.item 会同时命中），「任一实例卸载即 remove」
+    // 会让另一张还在显示的卡片瞬间全裸。且**计数必须挂在元素上**（dataset）、不能
+    // 挂在闭包里：同一份 client.js 可能被宿主再次执行（HMR / 重载不换 document 的
+    // 场景），闭包计数是每一代各一份、节点却是文档共享的——闭包计数下旧一代卸载
+    // 会摘掉新一代在用的节点，新一代也因 getElementById 早退而永远摘不掉。
     function ensureStyle() {
-      if (document.getElementById('dsh-codegraph-style')) return
-      styleEl = document.createElement('style')
-      styleEl.id = 'dsh-codegraph-style'
-      styleEl.textContent = CSS
-      document.head.appendChild(styleEl)
+      let el = document.getElementById('dsh-codegraph-style')
+      if (el === null) {
+        el = document.createElement('style')
+        el.id = 'dsh-codegraph-style'
+        el.textContent = CSS
+        document.head.appendChild(el)
+      }
+      el.dataset.cgRefs = String(Number(el.dataset.cgRefs ?? '0') + 1)
+    }
+    function releaseStyle() {
+      const el = document.getElementById('dsh-codegraph-style')
+      if (el === null) return
+      const refs = Math.max(0, Number(el.dataset.cgRefs ?? '1') - 1)
+      if (refs === 0) el.remove()
+      else el.dataset.cgRefs = String(refs)
     }
 
     /* ================================ API ================================ */
@@ -204,30 +296,46 @@ window.__ModuleLoader__.load({
       ]
     }
 
-    /** 关系列表（callers / callees / affected 共用）。 */
-    const relList = (title, items, emptyText) => jsxs('div', {
-      children: [
-        jsx('p', { className: 'cg_sectionTitle', children: title }),
-        items.length === 0
-          ? jsx('div', { className: 'cg_itemMeta', children: emptyText })
-          : jsx('div', {
-            className: 'cg_rel',
-            children: items.slice(0, 30).map((item, index) => jsxs('div', {
-              className: 'cg_relItem',
+    // CG11 的 staleReasons 已抽到 client-src/pure.js（可直接进 vitest），构建时内联进本
+    // factory；此处只留调用点（面板警告行）。
+
+    /** 关系列表（callers / callees / affected 共用）；超过 REL_LIMIT 条给出截断计数（CG17）。 */
+    const relList = (title, items, emptyText) => {
+      const truncated = truncationNote(items.length, REL_LIMIT)
+      return jsxs('div', {
+        children: [
+          jsx('p', { className: 'cg_sectionTitle', children: title }),
+          items.length === 0
+            ? jsx('div', { className: 'cg_itemMeta', children: emptyText })
+            : jsxs('div', {
+              className: 'cg_rel',
               children: [
-                jsx('span', { className: 'cg_relName', children: item.name || '(unnamed)' }),
-                jsx('span', { className: 'cg_relMeta', children: (item.kind || '') + ' · ' + (item.filePath || '') + (item.startLine ? ':' + item.startLine : '') }),
+                ...items.slice(0, REL_LIMIT).map((item, index) => jsxs('div', {
+                  className: 'cg_relItem',
+                  children: [
+                    jsx('span', { className: 'cg_relName', children: item.name || '(unnamed)' }),
+                    jsx('span', { className: 'cg_relMeta', children: (item.kind || '') + ' · ' + (item.filePath || '') + (item.startLine ? ':' + item.startLine : '') }),
+                  ],
+                }, 'rel-' + title + '-' + index)),
+                ...(truncated === ''
+                  ? []
+                  : [jsx('div', { className: 'cg_itemMeta', children: truncated }, 'rel-truncated-' + title)]),
               ],
-            }, 'rel-' + title + '-' + index)),
-          }),
-      ],
-    })
+            }),
+        ],
+      })
+    }
 
     function CodegraphSettingsCard(props) {
       // DSH ≥0.1.6 的插件配置页把同一条目按 view 渲染两次：summary 一句话摘要、page 完整表单。
       // 旧版（≤0.1.5）的 settings.plugin.item 卡片不带 view，走原有可折叠卡片分支。
       const view = props && props.view
       const pageView = view === 'page'
+      // CG08：样式跟着卡片实例走（引用计数，见 ensureStyle/releaseStyle）
+      React.useEffect(() => {
+        ensureStyle()
+        return releaseStyle
+      }, [])
       const [open, setOpen] = React.useState(pageView)
       const [path, setPath] = React.useState('')
       const [manual, setManual] = React.useState(false)
@@ -244,6 +352,11 @@ window.__ModuleLoader__.load({
       // 只看 mcp.mode 会把「已对齐一个非项目目录」显示成一切正常。
       const [defaultInfo, setDefaultInfo] = React.useState(null)
       const [settingDefault, setSettingDefault] = React.useState(false)
+      // CG21：「重新探测」和「设为默认项目」是两个动作，各自有忙态——共用一个布尔
+      // 会把对方一起禁掉（点一个灰另一个）。
+      const [reprobing, setReprobing] = React.useState(false)
+      // CG05：sync / index / init 是可能跑 10 分钟的索引类操作，进行中给出「取消」。
+      const [cancelable, setCancelable] = React.useState(false)
       // 「初始化索引」是两步确认：它会**往用户的项目里写 `.codegraph/`**，是本卡片唯一
       // 的写操作。第一次点只改成确认文案，第二次才真的发请求（比 window.confirm 可控，
       // 也不用为一次动作引一套弹窗组件）。
@@ -343,6 +456,9 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError('')
         setOk('')
+        // CG16：先清掉上一个符号的详情——标题马上要换成新符号，面板还挂着旧的
+        // callers/callees/impact，加载失败时就是张冠李戴（search() 清了，这里漏了）
+        setDetail(null)
         setSelected(name)
         try {
           const [node, callers, callees, impact] = await Promise.all([
@@ -363,6 +479,7 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError('')
         setOk('')
+        setCancelable(action === 'sync' || action === 'index')
         try {
           const data = await api('/api/dsh-codegraph/' + action, {
             method: 'POST',
@@ -375,6 +492,22 @@ window.__ModuleLoader__.load({
           setError(err.message)
         } finally {
           setLoading(false)
+          setCancelable(false)
+        }
+      }
+
+      /** 取消进行中的 sync / index / init（CG05：以前关标签页都止不住 10 分钟的 index）。 */
+      const cancelRun = async () => {
+        setError('')
+        try {
+          await api('/api/dsh-codegraph/cancel', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: effectivePath }),
+          })
+          setOk('已发送取消请求：CLI 进程正在被终止（SIGTERM，3s 后强制）。')
+        } catch (err) {
+          setError(err.message)
         }
       }
 
@@ -398,6 +531,7 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError('')
         setOk('')
+        setCancelable(true)
         try {
           const data = await api('/api/dsh-codegraph/init', {
             method: 'POST',
@@ -412,6 +546,7 @@ window.__ModuleLoader__.load({
           setError(err.message)
         } finally {
           setLoading(false)
+          setCancelable(false)
         }
       }
 
@@ -464,9 +599,10 @@ window.__ModuleLoader__.load({
        * 重新探测 CLI。为什么必须是一个显式动作：探测结果原先是挂载时锁存的一个布尔，
        * 刷新卡片只是再读一次同一个缓存——那句「刷新本卡片重试」在服务端不可能生效。
        * 现在它真的会重跑 `<command> --version`，并把实测原因（含失败原文）取回来。
+       * 忙态独立于「设为默认项目」（CG21：共用一个布尔会互相禁用）。
        */
       const reprobe = async () => {
-        setSettingDefault(true)
+        setReprobing(true)
         setError('')
         setOk('')
         try {
@@ -479,7 +615,7 @@ window.__ModuleLoader__.load({
           setError(err.message)
           await loadMcpStatus()
         } finally {
-          setSettingDefault(false)
+          setReprobing(false)
         }
       }
 
@@ -491,8 +627,11 @@ window.__ModuleLoader__.load({
         const following = defaultInfo && defaultInfo.followSession && defaultInfo.sessionPath && defaultInfo.sessionPath !== defaultInfo.defaultPath
           ? ' · 跟随会话 ' + defaultInfo.sessionPath
           : ''
-        if (mcp.mode === 'own') return 'MCP：已托管（本插件维护工作目录）· cwd ' + (mcp.cwd || '(未设置)') + (mcp.disabled ? ' · 已停用' : '') + following + note
-        if (mcp.mode === 'dsh-mcp') return 'MCP：已对齐 MCP 卡片里的行 · cwd ' + (mcp.cwd || '(未设置)') + (mcp.disabled ? ' · 已停用' : '') + following + note
+        // CG12：项目被删 / uninit 后坏行会一直留在 cordis.patch.yml 里（没有 fs.watch），
+        // 卡片至少要把「cwd 目录已经不在了」说出来。
+        const deadCwd = mcp.cwdExists === false ? ' · ⚠ cwd 目录已不存在' : ''
+        if (mcp.mode === 'own') return 'MCP：已托管（本插件维护工作目录）· cwd ' + (mcp.cwd || '(未设置)') + (mcp.disabled ? ' · 已停用' : '') + deadCwd + following + note
+        if (mcp.mode === 'dsh-mcp') return 'MCP：已对齐 MCP 卡片里的行 · cwd ' + (mcp.cwd || '(未设置)') + (mcp.disabled ? ' · 已停用' : '') + deadCwd + following + note
         if (mcp.mode === 'external') return 'MCP：检测到手工配置行，插件不接管'
         return 'MCP：' + (mcp.note || '未托管')
       }, [mcp, defaultInfo])
@@ -620,7 +759,7 @@ window.__ModuleLoader__.load({
                         jsx('button', {
                           type: 'button',
                           className: 'cg_btnGhost',
-                          disabled: settingDefault,
+                          disabled: reprobing,
                           title: '重跑一次 `<command> --version`：CLI 是后装的、或 command 改成了绝对路径时，无需重启宿主即可恢复',
                           onClick: reprobe,
                           children: '重新探测',
@@ -639,6 +778,16 @@ window.__ModuleLoader__.load({
                           onClick: () => runAction('index'),
                           children: '重建索引',
                         }),
+                        // CG05：索引类操作进行中给「取消」——以前连关标签页都止不住 10 分钟的全量重建
+                        cancelable && loading
+                          ? jsx('button', {
+                            type: 'button',
+                            className: 'cg_btnDanger',
+                            title: '终止正在跑的 codegraph CLI（SIGTERM，3s 后整组 SIGKILL）',
+                            onClick: cancelRun,
+                            children: '取消',
+                          })
+                          : null,
                       ],
                     }),
                   ],
@@ -747,6 +896,13 @@ window.__ModuleLoader__.load({
                     ? jsxs('div', {
                       children: [
                         jsx('div', { className: 'cg_grid', children: statusCells(status) }),
+                        // CG11：CLI 明说「建议重建」时不能只报「● 已索引」——MCP 这时给的是旧图
+                        staleReasons(status).length > 0
+                          ? jsx('p', {
+                            className: 'cg_warn',
+                            children: '⚠ 索引可能过期：' + staleReasons(status).join('；') + '。MCP 工具此刻给的是旧提取器产出的图——点「重建索引」可修复。',
+                          })
+                          : null,
                         status.initialized === false
                           ? jsx('p', { className: 'cg_mcpMeta', children: '该目录还没有索引：点上方「初始化索引」即可在本目录跑一次 `codegraph init`（只创建 .codegraph/，源文件不动；可用 `codegraph uninit` 撤销）。' })
                           : null,
@@ -832,10 +988,17 @@ window.__ModuleLoader__.load({
      * 为什么放在 apply 而不是卡片里：卡片只在设置面板展开时挂载，而「跟着当前项目走」
      * 必须在这之前就成立。客户端半体在页面加载时就跑 apply，所以订阅会话列表放在这里。
      * 连续切换（打开会话 → 切项目）用 400ms 合并，只在取值变化时发一次请求。
+     *
+     * CG15：失败要能重试。旧实现把 lastSent 写在 fetch 之前、失败只 console.warn——
+     * 一次网络抖动 / 宿主重启就把「跟随当前项目」永久关死，直到用户切换会话。现在
+     * lastSent 只在成功（或服务端明确拒绝的 4xx）后落位；网络错误 / 5xx 走指数退避
+     * 重试（1s 起、封顶 30s）；404（宿主启动期路由未挂上）与 5xx 同为瞬态，一并重试。
      */
     function installSessionReporter(ctx) {
       let lastSent = null
       let timer = null
+      let retryTimer = null
+      let retryDelayMs = 0
       let disposed = false
 
       const readCwd = () => activeSessionCwd()
@@ -843,15 +1006,29 @@ window.__ModuleLoader__.load({
       const report = async () => {
         const cwd = readCwd()
         if (disposed || cwd === lastSent) return
-        lastSent = cwd
         try {
-          await fetch('/api/dsh-codegraph/follow', {
+          const response = await fetch('/api/dsh-codegraph/follow', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: cwd }),
           })
+          // 404 也要重试（评审追记）：宿主启动期路由还没挂上时 /follow 会 404，那是
+          // 瞬态而不是拒绝；5xx 是服务端抖动。其余 4xx（400 目录不存在、403 越权）
+          // 才是明确拒绝——记下这个值等下一次会话变化，不重试轰炸。
+          if (!response.ok && (response.status === 404 || response.status >= 500)) {
+            throw new Error('HTTP ' + response.status)
+          }
+          lastSent = cwd
+          retryDelayMs = 0
         } catch (error) {
-          console.warn('[dsh-codegraph] 上报活动会话目录失败：' + (error instanceof Error ? error.message : String(error)))
+          console.warn('[dsh-codegraph] 上报活动会话目录失败，将重试：' + (error instanceof Error ? error.message : String(error)))
+          if (disposed) return
+          retryDelayMs = nextRetryDelayMs(retryDelayMs)
+          if (retryTimer !== null) clearTimeout(retryTimer)
+          retryTimer = setTimeout(() => {
+            retryTimer = null
+            void report()
+          }, retryDelayMs)
         }
       }
 
@@ -872,6 +1049,7 @@ window.__ModuleLoader__.load({
         return () => {
           disposed = true
           if (timer !== null) clearTimeout(timer)
+          if (retryTimer !== null) clearTimeout(retryTimer)
           if (typeof off === 'function') off()
         }
       })
@@ -894,13 +1072,8 @@ window.__ModuleLoader__.load({
     exports.apply = (ctx) => {
       sessionsService = ctx.sessions
       installSessionReporter(ctx)
-      ctx.effect(() => {
-        ensureStyle()
-        return () => {
-          styleEl?.remove()
-          styleEl = undefined
-        }
-      })
+      // 样式由卡片实例自管（ensureStyle/releaseStyle 引用计数，CG08）——这里不再全局
+      // 注入一次又随插件卸载摘掉，那会让另一张还在显示的卡片全裸。
       // DSH ≥0.1.6-alpha.2：侧边栏「插件」页里该行的配置页。插槽不存在时 inject 不会触发，
       // 因此在旧版上完全无副作用，一份代码同时兼容两代。
       for (const key of ROW_CONFIG_KEYS) {
