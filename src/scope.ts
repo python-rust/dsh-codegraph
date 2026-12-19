@@ -49,6 +49,8 @@
  *   · 'per-agent' = 每个 agent 一个独立 MCP 进程（上游 0.8.x 的默认值）；
  *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用。
  */
+import type { IdleReclaimResult } from './idle-policy.js'
+
 export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace'
 
 /** 三种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
@@ -318,10 +320,12 @@ export interface AgentMounter {
   /**
    * 空闲回收专用：尽量释放 MCP 连接但保留工具代理（下次调用/唤醒自动重挂）。
    *
-   * 未实现时调用方回退到 `detachByAgentId`（per-agent 挂载器的现状）。per-workspace
-   * 共享挂载器实现它，用来消除「空闲后首步工具表缺少 codegraph 工具」的竞态。
+   * 返回实际结果：reclaimed=false 表示没有回收；toolsRetained=false 表示工具已随 detach
+   * 注销（per-agent 回退），调用方据此生成准确日志。未实现时调用方回退到
+   * `detachByAgentId`（per-agent 挂载器的现状）。per-workspace 共享挂载器实现它，用来消除
+   * 「空闲后首步工具表缺少 codegraph 工具」的竞态。
    */
-  reclaimIdleByAgentId?(id: string): boolean
+  reclaimIdleByAgentId?(id: string): IdleReclaimResult
   /** 当前挂载记录快照（按 agent id）。 */
   records(): AgentMountRecord[]
   /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */

@@ -66,9 +66,11 @@ import {
   IDLE_RECYCLE_DEFAULT_MINUTES,
   IDLE_RECYCLE_MIN_MINUTES,
   effectiveIdleRecycleMinutes,
+  idleReclaimDetail,
   isAgentWorking,
   scanIdleAgent,
 } from './idle-policy.js'
+import type { IdleReclaimResult } from './idle-policy.js'
 import { shouldKillOrphanMcp } from './process-cleanup.js'
 import { loadHostModule } from './host-deps.js'
 
@@ -5598,15 +5600,16 @@ const plugin = definePlugin<Config>({
           idleSince.set(record.id, decision.idleSince)
           if (decision.kind !== 'reclaim') continue
           // 共享挂载器保留工具代理、只释放连接引用（避免下一回合首步工具表出现空窗）；
-          // per-agent 未实现 reclaimIdleByAgentId，回退到原来的直接 detach。
-          const reclaimed = typeof mounter.reclaimIdleByAgentId === 'function'
+          // per-agent 未实现 reclaimIdleByAgentId，回退到直接 detach，此时工具已注销。
+          const reclaimed: IdleReclaimResult = typeof mounter.reclaimIdleByAgentId === 'function'
             ? mounter.reclaimIdleByAgentId(record.id)
-            : mounter.detachByAgentId(record.id)
-          if (!reclaimed) continue
+            : { reclaimed: mounter.detachByAgentId(record.id), toolsRetained: false }
+          if (!reclaimed.reclaimed) continue
           idleReclaimed.add(record.id)
           idleSince.delete(record.id)
           console.log('[dsh-codegraph] 空闲回收：' + record.id + ' 已停止工作 '
-            + Math.round((now - decision.idleSince) / 60_000) + ' 分钟，已释放该会话的 codegraph MCP 连接（工具代理保留）')
+            + Math.round((now - decision.idleSince) / 60_000) + ' 分钟，已释放该会话的 codegraph MCP 连接（'
+            + idleReclaimDetail(reclaimed) + '）')
         }
       }, 30_000)
       ;(timer as { unref?: () => void }).unref?.()

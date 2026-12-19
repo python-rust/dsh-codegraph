@@ -30,6 +30,7 @@ import type {
   McpScopeMode,
   PluginFiberLike,
 } from './scope.js'
+import type { IdleReclaimResult } from './idle-policy.js'
 
 /** 宿主 tools 服务给出的定义（只用到 name，其余原样转发给 register）。 */
 export interface ToolDefinitionLike {
@@ -735,11 +736,11 @@ export function createWorkspaceMounter(deps: WorkspaceMounterDeps): AgentMounter
    * codegraph 工具，调用时抛 "tools.mcp__codegraph__... is not a function"。代理让首步工具表
    * 保持完整，真正执行时再重挂连接。未实现此方法的挂载器（per-agent）仍退回 detach。
    */
-  const idleRecycleById = (id: string): boolean => {
+  const idleRecycleById = (id: string): IdleReclaimResult => {
     const state = agents.get(id)
-    if (state === undefined) return false
-    if (state.dormant === true) return false
-    if (!state.record.mounted && state.entry === undefined) return false
+    if (state === undefined) return { reclaimed: false, toolsRetained: false }
+    if (state.dormant === true) return { reclaimed: false, toolsRetained: false }
+    if (!state.record.mounted && state.entry === undefined) return { reclaimed: false, toolsRetained: false }
     const proxies = [...state.registrations.values()].map((registration) =>
       createProxyDefinition(state, registration.definition))
     const registrationError = registerDefinitions(state, proxies)
@@ -758,24 +759,36 @@ export function createWorkspaceMounter(deps: WorkspaceMounterDeps): AgentMounter
       entry.agents.delete(id)
       maybeRelease(entry)
     }
-    return true
+    return { reclaimed: true, toolsRetained: true }
   }
 
-  /** 工具代理的元数据沿用旧定义，execute 时解析当前连接里的真实定义。 */
+  /**
+   * 工具代理的元数据沿用旧定义，execute 时解析当前连接里的真实定义。
+   *
+   * 已知限制：对象展开会把宿主定义上的 `projectContent` 闭包一并复制；它绑定旧定义的
+   * projection WeakMap，重挂后的图片/附件结果投影可能失效。codegraph 当前工具只返回文本，
+   * 不受影响；若未来返回图片，需要把它委托给当前真实定义（见 README「当前边界」）。
+   */
   const createProxyDefinition = (state: SharedAgent, definition: ToolDefinitionLike): ToolDefinitionLike => ({
     ...definition,
     execute: async (args: unknown, exec: unknown) => {
       const current = await ensureToolDefinition(state, definition.name)
       if (current === undefined || typeof current.execute !== 'function') {
-        throw new Error('codegraph 工具暂不可用（' + (state.record.reason || '挂载未就绪') + '）：' + definition.name)
+        throw new Error('codegraph 工具暂不可用（' + latestMountReason(state) + '）：' + definition.name)
       }
       return current.execute.call(current, args, exec)
     },
   })
 
+  /** 代理出错时报告最新挂载原因：attach 失败可能已把旧 dormant 记录替换成 notMounted。 */
+  const latestMountReason = (state: SharedAgent): string => {
+    const current = agents.get(state.id)
+    return current?.record.reason || state.record.reason || '挂载未就绪'
+  }
+
   /**
    * 取当前连接里名为 `name` 的工具定义；连接不存在/未就绪时先复用 dormant state 重挂。
-   * 重挂失败返回 undefined，由代理的 execute 抛带 record.reason 的可读错误。
+   * 重挂失败返回 undefined，由代理的 execute 抛带最新 record.reason 的可读错误。
    */
   async function ensureToolDefinition(state: SharedAgent, name: string): Promise<ToolDefinitionLike | undefined> {
     const readyDefinition = (entry: SharedConnection | undefined): ToolDefinitionLike | undefined =>
@@ -887,14 +900,18 @@ export function combineMounters(
       return shared || single
     },
     reclaimIdleByAgentId(id) {
-      // 优先走支持「保留工具代理」的共享挂载器；per-agent 没实现时保持旧行为（直接 detach）。
+      // 优先走支持「保留工具代理」的共享挂载器；per-agent 没实现时保持旧行为（直接 detach），
+      // 并在结果里标记 toolsRetained=false，扫描器据此写「工具已注销」而不是「工具代理保留」。
       if (perWorkspace.reclaimIdleByAgentId !== undefined) {
-        if (perWorkspace.reclaimIdleByAgentId(id)) return true
+        const result = perWorkspace.reclaimIdleByAgentId(id)
+        if (result.reclaimed) return result
       } else if (perWorkspace.detachByAgentId(id)) {
-        return true
+        return { reclaimed: true, toolsRetained: false }
       }
       if (perAgent.reclaimIdleByAgentId !== undefined) return perAgent.reclaimIdleByAgentId(id)
       return perAgent.detachByAgentId(id)
+        ? { reclaimed: true, toolsRetained: false }
+        : { reclaimed: false, toolsRetained: false }
     },
     records: () => [...perAgent.records(), ...perWorkspace.records()],
     liveCount: () => perAgent.liveCount() + perWorkspace.liveCount(),

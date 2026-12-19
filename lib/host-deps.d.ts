@@ -44,7 +44,27 @@ export interface LoadedHostModule {
     resolution?: HostModuleResolution;
 }
 /**
- * 读取宿主包目录的 package.json 并解析入口文件；不存在或入口不可读时返回 undefined。
+ * 探明一个包目录的入口状态；用于区分「布局里没有这个包」与「有包但不可用」。
+ */
+export type PackageEntryInspection = {
+    status: 'found';
+    entry: string;
+} | {
+    status: 'not-found';
+} | {
+    status: 'invalid';
+    reason: string;
+};
+/**
+ * 读取宿主包目录的 package.json 并解析入口文件。
+ *
+ * 包目录不存在 → not-found；包目录存在但 manifest/入口不可解析 → invalid。两者不能混为一谈：
+ * 后者若回退到插件旧副本，会掩盖宿主升级后的布局变化。
+ */
+export declare function inspectPackageEntry(packageDir: string, exists?: (path: string) => boolean, readText?: (path: string) => string): PackageEntryInspection;
+/**
+ * 仅返回入口路径：not-found 返回 undefined；入口不可解析时直接抛错。
+ * 需要平铺状态（不抛错）时使用 {@link inspectPackageEntry}。
  */
 export declare function resolvePackageEntry(packageDir: string, exists?: (path: string) => boolean, readText?: (path: string) => string): string | undefined;
 /** 只处理 `@deepseek-ai/<pkg>`；其它说明符交给调用方走普通 import。 */

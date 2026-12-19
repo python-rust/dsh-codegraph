@@ -11,11 +11,14 @@
  *
  * 解析来源（按优先级）：
  *   1. `process.env.DSH_INSTALL_DIR`（典型为 `<...>/node_modules/@deepseek-ai/dsh`）的兄弟目录；
+ *      注意：DSH 桌面宿主进程通常不把该变量放入 `process.env`（只注入 bash 执行环境），
+ *      桌面实际命中下面的 resourcesPath / argv 候选；只有显式注入 env 的部署才会走这里。
  *   2. Electron 的 `process.resourcesPath`（`<...>/Resources/app.asar/dsh/node_modules/@deepseek-ai`）；
  *   3. `process.argv[1]`（宿主入口脚本）祖先链里的 `.../node_modules/@deepseek-ai`。
  *
- * 宿主副本找不到时才回退到普通裸 import（纯 Node 开发/测试环境），并打一条告警。
- * 如果宿主路径**找到了但 import 失败**，直接报错，不再回退到旧副本——那会掩盖真正的宿主不兼容。
+ * 宿主运行时没有该包时才回退到普通裸 import（纯 Node 开发/测试环境），并打一条告警。
+ * 如果宿主包目录存在但 package.json/入口无法解析，或入口找到了但 import 失败，直接报错，
+ * 不再回退到旧副本——那会掩盖真正的宿主不兼容。
  *
  * asar 路径只在 Electron 运行时可用（普通 Node 的 fs 不认 asar）；纯 Node 下自动跳过 `.asar`
  * 候选，避免测试进程从继承的 `DSH_INSTALL_DIR` 误读不可访问路径。
@@ -125,30 +128,62 @@ function entryFromManifest(manifest: Record<string, unknown>): string | undefine
 }
 
 /**
- * 读取宿主包目录的 package.json 并解析入口文件；不存在或入口不可读时返回 undefined。
+ * 探明一个包目录的入口状态；用于区分「布局里没有这个包」与「有包但不可用」。
+ */
+export type PackageEntryInspection =
+  | { status: 'found'; entry: string }
+  | { status: 'not-found' }
+  | { status: 'invalid'; reason: string }
+
+/**
+ * 读取宿主包目录的 package.json 并解析入口文件。
+ *
+ * 包目录不存在 → not-found；包目录存在但 manifest/入口不可解析 → invalid。两者不能混为一谈：
+ * 后者若回退到插件旧副本，会掩盖宿主升级后的布局变化。
+ */
+export function inspectPackageEntry(
+  packageDir: string,
+  exists: (path: string) => boolean = existsSync,
+  readText: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): PackageEntryInspection {
+  if (!exists(packageDir)) return { status: 'not-found' }
+  const manifestPath = join(packageDir, 'package.json')
+  if (!exists(manifestPath)) return { status: 'invalid', reason: '包目录存在但缺少 package.json' }
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(readText(manifestPath))
+  } catch (error) {
+    return { status: 'invalid', reason: 'package.json 无法解析：' + messageOf(error) }
+  }
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { status: 'invalid', reason: 'package.json 不是对象' }
+  }
+  const relative = entryFromManifest(manifest as Record<string, unknown>)
+  if (relative === undefined || relative === '') return { status: 'invalid', reason: 'package.json 没有可用入口' }
+  const entry = resolve(packageDir, relative)
+  const prefix = packageDir.endsWith(sep) ? packageDir : packageDir + sep
+  // 入口必须落在包目录内部：package.json 来自宿主，但没必要接受 ../ 越界。
+  if (entry !== packageDir && !entry.startsWith(prefix)) {
+    return { status: 'invalid', reason: '入口路径越出包目录：' + relative }
+  }
+  if (!exists(entry)) return { status: 'invalid', reason: '入口文件不存在：' + relative }
+  return { status: 'found', entry }
+}
+
+/**
+ * 仅返回入口路径：not-found 返回 undefined；入口不可解析时直接抛错。
+ * 需要平铺状态（不抛错）时使用 {@link inspectPackageEntry}。
  */
 export function resolvePackageEntry(
   packageDir: string,
   exists: (path: string) => boolean = existsSync,
   readText: (path: string) => string = (path) => readFileSync(path, 'utf8'),
 ): string | undefined {
-  const manifestPath = join(packageDir, 'package.json')
-  if (!exists(manifestPath)) return undefined
-  let manifest: unknown
-  try {
-    manifest = JSON.parse(readText(manifestPath))
-  } catch {
-    return undefined
+  const inspection = inspectPackageEntry(packageDir, exists, readText)
+  if (inspection.status === 'invalid') {
+    throw new Error('宿主包入口不可解析（' + packageDir + '）：' + inspection.reason)
   }
-  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) return undefined
-  const relative = entryFromManifest(manifest as Record<string, unknown>)
-  if (relative === undefined || relative === '') return undefined
-  const entry = resolve(packageDir, relative)
-  const prefix = packageDir.endsWith(sep) ? packageDir : packageDir + sep
-  // 入口必须落在包目录内部：package.json 来自宿主，但没必要接受 ../ 越界。
-  if (entry !== packageDir && !entry.startsWith(prefix)) return undefined
-  if (!exists(entry)) return undefined
-  return entry
+  return inspection.status === 'found' ? inspection.entry : undefined
 }
 
 /** 只处理 `@deepseek-ai/<pkg>`；其它说明符交给调用方走普通 import。 */
@@ -215,23 +250,66 @@ export function hostRuntimeDirs(options: HostRuntimeOptions = {}): HostRuntimeDi
   return candidates
 }
 
+interface HostPackageFailure {
+  packageDir: string
+  source: HostRuntimeSource
+  reason: string
+}
+
+interface HostPackageLookup {
+  resolution?: HostModuleResolution
+  failures: HostPackageFailure[]
+  /** 布局里没有这个包的候选目录（用于回退告警）。 */
+  checked: string[]
+}
+
+/** 在所有宿主候选目录里查找一个包；入口不可解析的候选记为 failure，不当作未命中。 */
+function lookupHostPackage(specifier: string, options: HostRuntimeOptions): HostPackageLookup {
+  const packageName = packageNameOf(specifier)
+  if (packageName === undefined) return { failures: [], checked: [] }
+  const failures: HostPackageFailure[] = []
+  const checked: string[] = []
+  for (const candidate of hostRuntimeDirs(options)) {
+    const packageDir = join(candidate.dir, packageName)
+    const inspection = inspectPackageEntry(packageDir, options.exists, options.readText)
+    if (inspection.status === 'not-found') {
+      checked.push(candidate.dir + '（缺少 ' + packageName + '）')
+      continue
+    }
+    if (inspection.status === 'invalid') {
+      failures.push({ packageDir, source: candidate.source, reason: inspection.reason })
+      continue
+    }
+    return {
+      resolution: {
+        specifier,
+        entry: inspection.entry,
+        url: pathToFileURL(inspection.entry).href,
+        hostDir: candidate.dir,
+        source: candidate.source,
+      },
+      failures,
+      checked,
+    }
+  }
+  return { failures, checked }
+}
+
+function hostPackageFailureMessage(specifier: string, failures: HostPackageFailure[]): string {
+  const details = failures
+    .map((failure) => failure.packageDir + '（来源 ' + failure.source + '）：' + failure.reason)
+    .join('；')
+  return '宿主运行时中存在 ' + specifier + ' 但入口不可解析（' + details + '）'
+}
+
 /** 只做路径解析（不 import）；测试与诊断用。 */
 export function resolveHostPackage(
   specifier: string,
   options: HostRuntimeOptions = {},
 ): HostModuleResolution | undefined {
-  if (packageNameOf(specifier) === undefined) return undefined
-  for (const candidate of hostRuntimeDirs(options)) {
-    const entry = resolvePackageEntry(join(candidate.dir, packageNameOf(specifier) as string), options.exists, options.readText)
-    if (entry === undefined) continue
-    return {
-      specifier,
-      entry,
-      url: pathToFileURL(entry).href,
-      hostDir: candidate.dir,
-      source: candidate.source,
-    }
-  }
+  const lookup = lookupHostPackage(specifier, options)
+  if (lookup.resolution !== undefined) return lookup.resolution
+  if (lookup.failures.length > 0) throw new Error(hostPackageFailureMessage(specifier, lookup.failures))
   return undefined
 }
 
@@ -247,36 +325,26 @@ export async function loadHostModule(
   const importModule = options.importModule ?? ((url: string) => import(url))
   const isHostPackage = packageNameOf(specifier) !== undefined
   if (isHostPackage) {
-    const dirs = hostRuntimeDirs(options)
-    const checked: string[] = []
-    for (const candidate of dirs) {
-      const packageName = packageNameOf(specifier) as string
-      const entry = resolvePackageEntry(join(candidate.dir, packageName), options.exists, options.readText)
-      if (entry === undefined) {
-        checked.push(candidate.dir + '（缺少 ' + packageName + '）')
-        continue
-      }
-      const resolution: HostModuleResolution = {
-        specifier,
-        entry,
-        url: pathToFileURL(entry).href,
-        hostDir: candidate.dir,
-        source: candidate.source,
-      }
+    const lookup = lookupHostPackage(specifier, options)
+    if (lookup.resolution !== undefined) {
+      const resolution = lookup.resolution
       try {
         const module = await importModule(resolution.url)
         options.onResolved?.(resolution)
         return { module, resolution }
       } catch (error) {
         throw new Error(
-          '从宿主运行时载入 ' + specifier + ' 失败（' + entry + '，来源 ' + candidate.source + '）：' + messageOf(error),
+          '从宿主运行时载入 ' + specifier + ' 失败（' + resolution.entry + '，来源 ' + resolution.source + '）：' + messageOf(error),
           { cause: error },
         )
       }
     }
-    const reason = dirs.length === 0
+    if (lookup.failures.length > 0) {
+      throw new Error(hostPackageFailureMessage(specifier, lookup.failures) + '；拒绝回退到插件自身依赖解析')
+    }
+    const reason = hostRuntimeDirs(options).length === 0
       ? '未发现宿主运行时路径（DSH_INSTALL_DIR / app.asar / process.argv 均未命中）'
-      : '宿主运行时中没有该包（已检查：' + checked.join('；') + '）'
+      : '宿主运行时中没有该包（已检查：' + lookup.checked.join('；') + '）'
     const warning = '[dsh-codegraph] ' + reason + '，回退到插件自身依赖解析 ' + specifier + '（副本可能不是宿主那一份）'
     options.onWarn?.(warning)
   }

@@ -4,6 +4,7 @@ import {
   IDLE_RECYCLE_DEFAULT_MINUTES,
   IDLE_RECYCLE_MIN_MINUTES,
   effectiveIdleRecycleMinutes,
+  idleReclaimDetail,
   isAgentWorking,
   scanIdleAgent,
 } from '../src/idle-policy.js'
@@ -84,6 +85,15 @@ describe('空闲回收：只有停止工作的 agent 才计时', () => {
     expect(isAgentWorking({ status: 'idle' })).toBe(false)
     expect(isAgentWorking({})).toBe(false)
     expect(isAgentWorking(undefined)).toBe(false)
+  })
+})
+
+describe('空闲回收结果文案', () => {
+  it('按实际路径区分工具代理保留与工具已注销', () => {
+    expect(idleReclaimDetail({ reclaimed: true, toolsRetained: true })).toBe('工具代理保留')
+    expect(idleReclaimDetail({ reclaimed: true, toolsRetained: false })).toBe('工具已注销')
+    expect(idleReclaimDetail({ reclaimed: false, toolsRetained: false })).toBe('')
+    expect(idleReclaimDetail({ reclaimed: false, toolsRetained: true })).toBe('')
   })
 })
 

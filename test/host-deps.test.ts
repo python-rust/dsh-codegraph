@@ -4,13 +4,15 @@
  *   - 从 DSH_INSTALL_DIR 解析到宿主副本并 import 成功；
  *   - 本插件解析的 dsh-scope 与宿主 dsh-mcp-client 内部 import 的是同一模块实例；
  *   - argv / resourcesPath 候选在纯 Node 下跳过 asar、在 Electron 下可用；
- *   - 宿主副本不存在时回退裸 import 并告警。
+ *   - 宿主副本不存在时回退裸 import 并告警；
+ *   - 宿主包目录存在但入口解析失败/import 失败时拒绝，不回退裸 import。
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
-import { hostRuntimeDirs, loadHostModule, resolveHostPackage } from '../src/host-deps.js'
+import { hostRuntimeDirs, loadHostModule, resolveHostPackage, resolvePackageEntry } from '../src/host-deps.js'
 
 const tempRoots: string[] = []
 
@@ -131,17 +133,66 @@ describe('宿主依赖解析（host-deps）', () => {
     expect(warnings[0]).toContain('回退到插件自身依赖解析')
   })
 
-  it('宿主路径存在但入口文件缺失时不算命中（不误判为宿主副本）', () => {
+  it('宿主路径存在但入口文件缺失时解析抛错，不当作未命中', () => {
     const { installDir, hostRoot } = makeTempHost()
     const brokenDir = join(hostRoot, 'dsh-scope')
     rmSync(join(brokenDir, 'lib', 'index.js'))
-    const resolution = resolveHostPackage('@deepseek-ai/dsh-scope', {
+    expect(() => resolveHostPackage('@deepseek-ai/dsh-scope', {
       env: { DSH_INSTALL_DIR: installDir },
       argv: [] as string[],
       resourcesPath: undefined,
       electron: false,
+    })).toThrow(/入口不可解析.*入口文件不存在/)
+    expect(() => resolvePackageEntry(brokenDir)).toThrow(/宿主包入口不可解析.*入口文件不存在/)
+  })
+
+  it('宿主命中但入口解析失败时 loadHostModule 拒绝，不调用回退 import', async () => {
+    const { installDir, hostRoot } = makeTempHost()
+    rmSync(join(hostRoot, 'dsh-scope', 'lib', 'index.js'))
+    const imports: string[] = []
+    const warnings: string[] = []
+    await expect(loadHostModule('@deepseek-ai/dsh-scope', {
+      env: { DSH_INSTALL_DIR: installDir },
+      argv: [] as string[],
+      resourcesPath: undefined,
+      electron: false,
+      onWarn: (message) => warnings.push(message),
+      importModule: async (url) => { imports.push(url); return {} },
+    })).rejects.toThrow(/拒绝回退到插件自身依赖解析/)
+    expect(imports).toEqual([])
+    expect(warnings).toEqual([])
+  })
+
+  it('宿主命中但 import 失败时直接拒绝，不回退裸 import', async () => {
+    const { installDir, hostRoot } = makeTempHost()
+    const imports: string[] = []
+    const warnings: string[] = []
+    await expect(loadHostModule('@deepseek-ai/dsh-scope', {
+      env: { DSH_INSTALL_DIR: installDir },
+      argv: [] as string[],
+      resourcesPath: undefined,
+      electron: false,
+      onWarn: (message) => warnings.push(message),
+      importModule: async (url) => { imports.push(url); throw new Error('host boom') },
+    })).rejects.toThrow(/从宿主运行时载入 @deepseek-ai\/dsh-scope 失败/)
+    expect(imports).toEqual([pathToFileURL(join(hostRoot, 'dsh-scope', 'lib', 'index.js')).href])
+    expect(warnings).toEqual([])
+  })
+
+  it('宿主目录存在但没有该包时仍回退裸 import 并告警', async () => {
+    const { installDir } = makeTempHost()
+    const warnings: string[] = []
+    const loaded = await loadHostModule('@deepseek-ai/dsh-not-there', {
+      env: { DSH_INSTALL_DIR: installDir },
+      argv: [] as string[],
+      resourcesPath: undefined,
+      electron: false,
+      onWarn: (message) => warnings.push(message),
+      importModule: async (specifier) => ({ fallbackSpecifier: specifier }),
     })
-    // 同一个 @deepseek-ai 目录没有第二个候选；解析失败即 undefined。
-    expect(resolution).toBeUndefined()
+    expect(loaded.resolution).toBeUndefined()
+    expect((loaded.module as { fallbackSpecifier: string }).fallbackSpecifier).toBe('@deepseek-ai/dsh-not-there')
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('宿主运行时中没有该包')
   })
 })

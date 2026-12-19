@@ -10,6 +10,19 @@
 /** 空闲回收的最小分钟数；0 仍然表示关闭回收。 */
 export const IDLE_RECYCLE_MIN_MINUTES = 5
 
+/** 空闲回收的结果：是否实际回收，以及工具是否以惰性代理保留。 */
+export interface IdleReclaimResult {
+  reclaimed: boolean
+  /** true = per-workspace 工具代理保留；false = 工具已随 detach 注销（per-agent 等）。 */
+  toolsRetained: boolean
+}
+
+/** 空闲回收日志的结果后缀；按实际回收路径区分，避免 per-agent 注销工具却写“代理保留”。 */
+export function idleReclaimDetail(result: IdleReclaimResult): string {
+  if (!result.reclaimed) return ''
+  return result.toolsRetained ? '工具代理保留' : '工具已注销'
+}
+
 /** 未配置时的默认分钟数。 */
 export const IDLE_RECYCLE_DEFAULT_MINUTES = 60
 

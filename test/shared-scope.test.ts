@@ -438,7 +438,7 @@ describe('per-workspace 共享挂载器', () => {
     await expect(raw?.execute?.({}, {})).resolves.toBe('result:/ws/a')
     expect(h.mounts).toHaveLength(1)
 
-    expect(h.mounter.reclaimIdleByAgentId?.('a')).toBe(true)
+    expect(h.mounter.reclaimIdleByAgentId?.('a')).toEqual({ reclaimed: true, toolsRetained: true })
     expect(h.mounter.liveCount()).toBe(0)
     expect(h.mounter.processCount?.()).toBe(0)
     expect(h.mounter.records().find((record) => record.id === 'a')?.mounted).toBe(false)
@@ -460,12 +460,33 @@ describe('per-workspace 共享挂载器', () => {
     expect(agent.promptSections.size).toBe(1)
   })
 
+  it('代理触发重挂走 notMounted 时错误信息使用最新 record.reason', async () => {
+    let indexed = true
+    const h = makeHarness({ indexed: () => indexed })
+    const agent = makeAgent('a', '/ws/a')
+    h.mounter.attach(agent.agent, 'per-workspace')
+    await flush()
+    expect(h.mounter.reclaimIdleByAgentId?.('a')).toEqual({ reclaimed: true, toolsRetained: true })
+    const proxy = agent.registrations.get('mcp__codegraph__codegraph_explore')
+    expect(proxy).toBeDefined()
+
+    indexed = false
+    const failure = await proxy?.execute?.({}, {}).catch((error: unknown) => error)
+    expect(String(failure)).toMatch(/没有可用的 \.codegraph\/ 索引/)
+    expect(String(failure)).not.toContain('空闲回收')
+    const record = h.mounter.records().find((item) => item.id === 'a')
+    expect(record?.mounted).toBe(false)
+    expect(record?.reason).toMatch(/没有可用的 \.codegraph\/ 索引/)
+    // 重挂失败后旧代理随 detach 注销，不留下悬挂工具。
+    expect(agent.registrations.has('mcp__codegraph__codegraph_explore')).toBe(false)
+  })
+
   it('空闲回收后唤醒 attach 复用代理状态，不重复注册工具', async () => {
     const h = makeHarness()
     const agent = makeAgent('a', '/ws/a')
     h.mounter.attach(agent.agent, 'per-workspace')
     await flush()
-    expect(h.mounter.reclaimIdleByAgentId?.('a')).toBe(true)
+    expect(h.mounter.reclaimIdleByAgentId?.('a')).toEqual({ reclaimed: true, toolsRetained: true })
 
     // 模拟 agent/status=running / user/message 触发的 requestIdleReattach。
     const record = h.mounter.attach(agent.agent, 'per-workspace')
@@ -493,7 +514,7 @@ describe('per-workspace 共享挂载器', () => {
     await flush()
     expect(h.mounter.processCount?.()).toBe(1)
 
-    expect(h.mounter.reclaimIdleByAgentId?.('a')).toBe(true)
+    expect(h.mounter.reclaimIdleByAgentId?.('a')).toEqual({ reclaimed: true, toolsRetained: true })
     expect(h.mounter.processCount?.()).toBe(1)
     expect(h.mounter.liveCount()).toBe(1)
     expect(h.fiberDisposed).toEqual([])
@@ -512,7 +533,7 @@ describe('per-workspace 共享挂载器', () => {
     const agent = makeAgent('a', '/ws/a')
     h.mounter.attach(agent.agent, 'per-workspace')
     await flush()
-    expect(h.mounter.reclaimIdleByAgentId?.('a')).toBe(true)
+    expect(h.mounter.reclaimIdleByAgentId?.('a')).toEqual({ reclaimed: true, toolsRetained: true })
     expect(agent.registrations.size).toBe(1)
     expect(agent.promptSections.size).toBe(1)
 
@@ -520,7 +541,7 @@ describe('per-workspace 共享挂载器', () => {
     expect(agent.registrations.size).toBe(0)
     expect(agent.promptSections.size).toBe(0)
     expect(h.mounter.records()).toHaveLength(0)
-    expect(h.mounter.reclaimIdleByAgentId?.('a')).toBe(false)
+    expect(h.mounter.reclaimIdleByAgentId?.('a')).toEqual({ reclaimed: false, toolsRetained: false })
   })
 
   it('reclaimIdleByAgentId 在 combineMounters 中路由到共享挂载器', async () => {
@@ -539,9 +560,34 @@ describe('per-workspace 共享挂载器', () => {
     const agent = makeAgent('shared', '/ws/a')
     combined.attach(agent.agent, 'per-workspace')
     await flush()
-    expect(combined.reclaimIdleByAgentId?.('shared')).toBe(true)
+    expect(combined.reclaimIdleByAgentId?.('shared')).toEqual({ reclaimed: true, toolsRetained: true })
     expect(h.mounter.liveCount()).toBe(0)
     expect(agent.registrations.size).toBe(1)
+  })
+
+  it('combineMounters 的 per-agent 回退返回 toolsRetained=false（工具已注销）', async () => {
+    const perAgent = createAgentMounter({
+      loadClient: async () => fakeClient,
+      serverName: 'codegraph',
+      command: 'codegraph',
+      cliAvailable: () => true,
+      resolveRoot: (cwd) => cwd,
+      isIndexed: () => true,
+      maxMounts: () => 10,
+      logger: { log: () => {}, warn: () => {} },
+    })
+    const h = makeHarness()
+    const combined = combineMounters(perAgent, h.mounter)
+    const agent = makeAgent('single', '/ws/a')
+    ;(agent.agent.ctx as unknown as { plugin: () => unknown }).plugin = () => Object.assign(Promise.resolve(), {
+      dispose: () => Promise.resolve(),
+    })
+    const record = combined.attach(agent.agent, 'per-agent')
+    await flush()
+    expect(record.mounted).toBe(true)
+    expect(combined.reclaimIdleByAgentId?.('single')).toEqual({ reclaimed: true, toolsRetained: false })
+    expect(combined.records().some((item) => item.id === 'single')).toBe(false)
+    expect(combined.liveCount()).toBe(0)
   })
 })
 
