@@ -43,12 +43,13 @@ export interface Config {
      * 回落到 defaultPath。关：始终用 defaultPath（「设为默认项目」会把这一项关掉，
      * 因为那是一次显式指定）。
      *
-     * 注意：`mcpScope: 'per-agent'` 生效时本项无意义——那种模式下每个 agent 直连自己的
-     * MCP 进程，没有「跟谁走」这回事（预设值仍原样保留，切回 managed 即恢复）。
+     * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` 时本项无意义——这两种模式下
+     * MCP 连接按 agent 或按工作区直连，没有「跟谁走」这回事（预设值仍原样保留，切回
+     * managed 即恢复）。
      */
     followSession?: boolean;
     /**
-     * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**）。
+     * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'`）。
      *
      * - `'managed'`：在 `~/.dsh/cordis.patch.yml` 里维护**一行**托管，cwd 按会话热切换。
      *   时分复用：一台 MCP 服务器同一时刻只服务一个项目，且这行建在**根 scope** 上——
@@ -59,6 +60,12 @@ export interface Config {
      *   语义不再随全局 cwd 漂移、也不再写盘热重载；且**会话目录没有可用索引时该 agent
      *   不挂**（不回落）——于是「没有索引的会话拿不到 codegraph 工具」成了默认行为。
      *   代价是每个已索引会话一个子进程（实测空 Node 基线 ~40MB，见 docs/p0-plan.md）。
+     * - `'per-workspace'`（本地 fork 新增）：按**索引根**共享一个 `dsh-mcp-client` 连接——
+     *   同一工作区的所有会话和子代理（同 cwd 继承）复用同一个 MCP 服务器，不同工作区各自
+     *   一个。没有 `.codegraph/` 索引的会话仍不挂。连接由插件在私有 scope 中持有，工具按
+     *   agent scope 注册，因此工具名仍是 `mcp__codegraph__*`，也不会出现在无关会话里。
+     *   常驻上限在这个模式下按「同时存在的工作区连接数」计，`0` 仍表示按需；未设置（自动）
+     *   不再按推荐值的一半设限，避免会话数/工作区数被默认值悄悄截断。
      *
      * 前提不成立时（宿主没有 agent 事件面 / 存在区块外手工 codegraph 行 / MCP 总开关关闭）
      * 会**退回 managed 并在卡片上说明原因**，不会静默降级——退回后行为与旧版一致（全局
@@ -66,15 +73,16 @@ export interface Config {
      */
     mcpScope?: McpScopeMode;
     /**
-     * per-agent 模式下允许常驻的 MCP 子进程上限，三档语义见 `effectiveMaxMcpProcesses`：
-     * 未设置 / `-1` = 自动（本机推荐值的一半）、`0` = 按需（不常驻）、`N > 0` = 上限。
+     * scoped 模式下允许常驻的 MCP 连接上限：未设置 / `-1` = 自动（per-agent 用本机推荐值
+     * 的一半；per-workspace 不设默认上限）、`0` = 按需（不常驻）、`N > 0` = 上限
+     * （per-workspace 按工作区连接数计）。
      */
     maxMcpProcesses?: number;
     /** 是否让 AI 写项目描述（默认开）。 */
     summaryAi?: boolean;
     /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
     summaryIntervalHours?: number;
-    /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。volatile：改完立即生效。 */
+    /** 空闲回收分钟数（默认 60，最低 5，0 = 关闭回收；按 agent 是否在工作计时）。volatile：改完立即生效。 */
     idleRecycleMinutes?: number;
     /**
      * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。
@@ -632,6 +640,7 @@ export interface MetricsAccess {
  */
 export declare function withEmptyStateNote(status: McpSyncStatus, input: {
     perAgent: boolean;
+    perWorkspace?: boolean;
     manageEnabled: boolean;
     lines: readonly string[];
 }): McpSyncStatus;
@@ -667,5 +676,7 @@ export declare function describeMcpToolState(input: {
     mode: McpScopeMode;
     /** per-agent 已挂载的 agent 数。 */
     mounts: number;
+    /** per-workspace 模式下的活跃连接数（每个索引根一个）。 */
+    connections?: number;
 }): McpToolState;
 export declare const name: string, inject: string[] | undefined, apply: (ctx: Context, config?: Config | undefined) => void;

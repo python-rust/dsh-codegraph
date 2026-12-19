@@ -12,8 +12,10 @@
 - **索引判定取 `.codegraph/*.db` 且与 CLI 同口径向上解析**：从目标目录向上（到 git 根为止）找第一个带索引库的 `.codegraph/`，命中根即项目根——monorepo 子目录里的会话不再被误判「未索引」。只看目录存在会把 codegraph CLI 自身的安装目录 `~/.codegraph` 判成项目索引，托管行随之落在未索引 cwd 上——实测该状态下 `codegraph_explore` 的 required 由 `["query"]` 变为 `["query","projectPath"]`。非真索引时不改写现有 cwd，卡片给出 `indexState` 与原因。
 - **写入纪律**：对 `~/.dsh/cordis.patch.yml` 的每次写都带 mtime+size 盖章复核（dsh-mcp 同款 CAS，≤3 次重读）；复用 dsh-mcp 区块时只定点改 codegraph 行自己的 `cwd:` 一行，区块里的注释、其它服务器行、loader 合法的 override 条目逐字节保留；区块损坏时拒绝追加第二个区块（serverName 撞名会让 codegraph MCP 整体加载失败），把原因报给卡片。
 - **托管行 cwd 跟随活动会话**：`followSession`（默认开）在会话切到有效索引项目时对齐托管行，否则回落到绑定路径；绑定路径由「设为默认项目」写入 settings 命名空间 `codegraph` 并把 `followSession` 置 false（显式指定优先于会话跟随）。会话上报失败会退避重试，不再一次抖动就永久失效。
-- **默认 per-agent MCP 隔离**（`mcpScope` 默认 `'per-agent'`；显式写 `'managed'` 即回滚到旧行为）：每个 agent 在自己的 Cordis scope 里挂一份独立的 `dsh-mcp-client`，`cwd` 固定为它会话目录解析出的索引根——多项目并行不再共享一个全局 cwd，也不再需要「写盘 → 热加载 → 重建连接」那条链；全局托管行会被**挂起**（`disabled: true`，切回 managed 自动恢复）。代价是每个已索引会话一个子进程（实测空 Node 基线约 40MB）。**会话目录没有可用索引时该 agent 不挂**（不回落默认项目）：家目录 / 无索引仓库里开的会话拿不到 `mcp__codegraph__*`，而不是拿到「某个别的项目」的上下文。
-  前提不成立时（宿主没有 agent 事件面 / 区块外有手工 codegraph 行 / MCP 总开关关闭）仍**退回 managed 并在卡片上说明原因**，退回后行为与旧版一致。**per-agent 挂载会等 env 的就绪服务**（`dshEnvReady`）：子进程继承宿主的 `scrubbedParentEnv()`，所以要等 env 的同步预注入完成；宿主没装 env 时不等（见 `src/env-gate.ts`）。挂载模式以**持续生效**为准：`agents` 服务迟到时插件会在服务到货时重新裁决并补挂（codegraph CG69）。机制实测与取舍见 [docs/p0-plan.md](./docs/p0-plan.md)。
+- **两种 scoped MCP 模式（按 agent / 按工作区）**（`mcpScope` 默认 `'per-agent'`；显式写 `'managed'` 即回滚到旧行为）：
+  - **per-agent**：每个 agent 在自己的 Cordis scope 里挂一份独立的 `dsh-mcp-client`，`cwd` 固定为它会话目录解析出的索引根——多项目并行不再共享一个全局 cwd，也不再需要「写盘 → 热加载 → 重建连接」那条链；全局托管行会被**挂起**（`disabled: true`，切回 managed 自动恢复）。代价是每个已索引会话一个子进程（实测空 Node 基线约 40MB）。**会话目录没有可用索引时该 agent 不挂**（不回落默认项目）：家目录 / 无索引仓库里开的会话拿不到 `mcp__codegraph__*`，而不是拿到「某个别的项目」的上下文。
+  - **per-workspace（本地 fork 新增）**：同一索引根下的所有会话与子代理**共享一个** `dsh-mcp-client`（一个 MCP 子进程），不同索引根各自连接；工具定义与 server instructions 复制进每个 agent 的 scope，`tools/change` 时增量刷新，最后一个 agent 离开时关闭连接。`maxMcpProcesses` 按工作区连接数计（自动 = 不限，0 = 按需）。详见下文「按工作区共享 MCP」。
+  两种模式的前提与约束相同：前提不成立时（宿主没有 agent 事件面 / 区块外有手工 codegraph 行 / MCP 总开关关闭）仍**退回 managed 并在卡片上说明原因**，退回后行为与旧版一致。**scoped 挂载会等 env 的就绪服务**（`dshEnvReady`）：子进程继承宿主的 `scrubbedParentEnv()`，所以要等 env 的同步预注入完成；宿主没装 env 时不等（见 `src/env-gate.ts`）。挂载模式以**持续生效**为准：`agents` 服务迟到时插件会在服务到货时重新裁决并补挂（codegraph CG69）。机制实测与取舍见 [docs/p0-plan.md](./docs/p0-plan.md)。
 - **一键初始化**：未初始化的目录有三个入口，都是两步确认——设置卡片、**「项目汇总」页头**（选中项目后**任何页签**都看得见，选完点两下即可）、汇总的「维护」页。跑的都是 `codegraph init`；`index` / `sync` 都要求项目先 init 过。
 - **systemPrompt 分两段，门禁刻意不对等**：`plugin:dsh-codegraph`（order 150，≤70 字符：只说「本机有这个插件、提到就引导用户去开卡片」）与 `plugin:dsh-codegraph:usage`（order 151，≤600 字符：何时用 / 两个入口 / 失败怎么办）。公告段**只看** `announceToAgent` 开关——它讲的是卡片，而卡片路由无条件注册，所以 CLI 探测没落地或失败时它照常注入；usage 段要 `CLI 探测可用 && usageGuidance && 生效路径已索引` 三道全过。两个开关写 settings 命名空间后即时增删 section。
 
@@ -21,7 +23,7 @@
   功能归类**全部是写死的规则**（特征文件 + 目录 + 文件名，见 `client-src/pure.js` 的 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型。第三方库、测试、一次性脚本、备份与临时目录默认折叠且不计入功能统计——实测 1726 个文件的项目里有 1382 个是 `miniprogram_npm` / 厂商 `Drivers` / `FreeRTOS`，不折叠的话「通讯」会被厂商库塞满。模块类型看**特征文件**而不是目录名（`app.json` / `pom.xml` / `APP/`+`Drivers/` / `mainwindow.cpp`），Keil 工程没有 `CMakeLists.txt` 也认得出固件。网页前端单独一类：构建配置（`vite.config.*` / `next.config.*` / `.umirc.ts`）或 umi 的 `config/config.ts` + `src/pages/` / `src/App.*`——注意判据只用**代码索引里看得到的文件**，`package.json`、`index.html` 这类不进索引，不能当依据。归类漏掉的文件不会被藏起来：模块卡片上直接写「未归类 N」，悬停卡片还能看到类型判定依据（命中的那个特征文件，见 `moduleKindEvidence`）。模块切分按**证据锚点**定起点（`src/App.*` 的模块是项目根而不是 `src`），容器下钻切出却没有任何证据的源码层子目录（典型是单个前端应用的 `src/views`、`src/api`）会并回已被判定类型的祖先模块；`packages/` 这类真容器下的子包不并。构建产物目录（`pack.*`、`.umi-production`、`docs-dist`）与服务端工程打包的 `resources/static` 静态资源同样折叠，不计入功能统计。
   「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开），24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖；关掉它其余页签照常可用。
 
-**设置卡片与项目汇总是两个入口、各管一摊**（2026-12）：卡片只留**接线与诊断**——目标项目（含「设为默认项目」与 MCP 托管行）、索引状态（组头刷新）、诊断（重新探测 / 诊断包）、Agent 集成（跟随 / 公告 / 指引 / per-agent）；索引维护与符号查询搬到了「项目汇总」，卡片顶部留一行可点的说明。老宿主（没有 `sidebar.panellist` / `main` 槽）上汇总页挂不上，**卡片自动回到全量形态**，功能一点不少。
+**设置卡片与项目汇总是两个入口、各管一摊**（2026-12）：卡片只留**接线与诊断**——目标项目（含「设为默认项目」与 MCP 托管行）、索引状态（组头刷新）、诊断（重新探测 / 诊断包）、Agent 集成（跟随 / 公告 / 指引 / per-agent / per-workspace）；索引维护与符号查询搬到了「项目汇总」，卡片顶部留一行可点的说明。老宿主（没有 `sidebar.panellist` / `main` 槽）上汇总页挂不上，**卡片自动回到全量形态**，功能一点不少。
 
 ![Codegraph 控制台（设置卡片）：目标项目、8 格索引状态（组头刷新）、诊断、Agent 集成](https://cdn.jsdelivr.net/gh/hyzyn/dsh-plugin-kit@main/docs/dsh-plugin-kit-codegraph.png)
 
@@ -34,6 +36,18 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 
 - 优先复用 `@hyzyn/dsh-mcp` 区块里已有的 codegraph 行（只补 cwd，其余字段含禁用状态不动），没有才写本插件自己的区块以避免 serverName 撞名；区块外的手工行只检测不碰。目标路径必须有**真索引**（`.codegraph/` 里有 `.db`）才托管：只看目录存在会把 CLI 安装数据 `~/.codegraph` 当项目索引，命中时**不改写现有 cwd、不凭空建行**，卡片提示「默认项目 X 不是有效索引」+ 一键修复。
 - 多项目：一台服务器同时挂一个默认项目，其余用 `projectPath` 查询或回卡片切换。跟随语义：cwd = 跟随开启且会话目录是有效索引时取会话目录，否则取绑定路径；跟随由**浏览器半体**上报，故只在有 GUI 页面时生效。关闭用 `mcpIntegration: false`（撤销托管行）。完整机制见 [docs/p0-plan.md](./docs/p0-plan.md)。
+
+## 按工作区共享 MCP（per-workspace）
+
+`mcpScope: 'per-workspace'` 是本地 fork 新增的模式。它解决 per-agent 的一个实际问题：主会话和它开出的子代理、或同一工作区里的多个会话，各自挂一个 codegraph MCP 子进程，连接数与内存都按会话线性增长，而它们查的是同一份索引。
+
+- **一个索引根一个连接**：插件用 `@deepseek-ai/dsh-scope` 的 `createScope` 建一个 agent 不可见的私有 scope，把 `dsh-mcp-client` 挂进去，`cwd` = 该工作区的索引根。同根的后续 agent 只增加引用，不新建连接；并发挂载共享同一个创建中的连接。最后一个 agent 离开（`agent/disposed`、空闲回收或切回 managed）时，连接才释放。
+- **工具与说明复制到 agent scope**：私有 scope 里的 `mcp__codegraph__*` 工具定义被复制到每个 agent 自己的 tools 层（命名与原模式一致，全局工具不复制）；mcp-client 注册的 server instructions 也按同名 `mcp:codegraph` 段落复制进每个 agent 的 systemPrompt，因此「优先用 codegraph_explore 而不是直接 Read」那段说明不会因为共享连接而丢失。`tools/change`（mcp-client 同步工具表或重连）会触发增量刷新。
+- **边界与失败**：挂载条件（会话目录有可用索引、CLI 可用、MCP 总开关开、没有区块外手工 codegraph 行、宿主有 agent 事件面）与 per-agent 相同。会话目录自身及祖先（到 git 根）都没有可用的 `.codegraph/` 索引时**不挂，也不会启动 codegraph MCP 进程**，且不回落默认项目（避免拿到别的项目上下文）；子目录会向上解析到所属索引根并共享该根连接。模式级前提不满足（宿主没有 agent 事件面、区块外有手工 codegraph 行）时整个模式退回 managed 并在卡片/汇总里说明原因。启动失败只记在该 agent 的台账与日志，不向 `agent/created` 抛错。`maxMcpProcesses` 按工作区连接数计：不填/填 -1（自动）= 不限，0 = 按需，N = 最多 N 个工作区连接。
+- **项目汇总的计数口径**：per-workspace 下「进程情况」按共享连接计数，列出的行是挂载在该连接上的会话；释放单行只摘掉这个会话的挂载（最后一个会话释放时连接才退出），关闭共享连接则释放该工作区下的全部会话。per-agent 下仍按独立进程显示。
+- **空闲回收看工作状态**：以 dsh-agent 的 `agent.status` 为准，`running` 时即使长时间没用 codegraph 也不回收；只有停止工作（`idle`）才从那一刻开始计时，空闲超过设定分钟数（最低 5，默认 60，0 = 关闭）后回收该会话的连接引用（最后一条引用释放时共享连接才退出）。per-workspace 会把该 agent 的工具定义换成惰性代理并保留 server instructions：空闲后首个回合工具表里仍有 `mcp__codegraph__*`，代理在首次调用（或收到唤醒时）自动重挂连接，从而避免「重挂晚于工具表组装」导致的首步工具缺失 / `is not a function`。per-agent 模式仍直接 detach（该窗口保留）。被回收的会话下次被唤醒（用户消息、后台任务返回等）时自动重挂；挂载时会按当时的工作/空闲状态重建计时基准，不会刚挂上就回收。
+- **当前边界**：只复制工具定义与 server instructions；mcp-client 在私有 scope 里注册的 MCP resources（若服务器提供）不会复制到 agent scope。服务器 instructions 读取失败不影响工具挂载，只少那段提示词。per-workspace 还要求宿主提供 `@deepseek-ai/dsh-scope`（DSH 0.3.0 自带）；宿主没有它时共享连接无法建立，只记日志并表现为该 agent 未挂载（不会退回 managed，可切回 per-agent / managed）。
+- **宿主依赖解析**：`@deepseek-ai/dsh-mcp-client` 与 `@deepseek-ai/dsh-scope` 优先从运行中的宿主路径解析——`DSH_INSTALL_DIR` 的兄弟目录、Electron `process.resourcesPath` 下的 `app.asar/dsh/node_modules/@deepseek-ai`、或宿主入口 `process.argv[1]` 的祖先链——再以 `file://` URL 动态 import（`src/host-deps.ts`）。这样桌面版 app.asar 安装下不会落到仓库旧 devDependency 副本，插件与宿主 mcp-client 共用同一份 `dsh-scope` 模块实例（该包的 scope 身份是模块级 Symbol）。宿主副本不可用（纯 Node 开发/测试）时才回退裸 import 并打一次告警；宿主包存在但 import 失败则直接报错，不再回退旧副本。
 
 ## CLI 面
 
@@ -66,7 +80,7 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 | `/api/dsh-codegraph/init` | POST | 在**未初始化**的目录跑一次 `codegraph init`（建 `.codegraph/` + 首次索引），成功后重算 MCP 托管行；已索引目录回 409 |
 | `/api/dsh-codegraph/default-path` | GET | 绑定路径 `defaultPath` + 生效路径 `effectivePath` + `sessionPath` + `followSession` + 提示词开关 + `cliAvailable` / `cliProbeError` / `cliProbeAt` + MCP 托管状态 `mcp` + **`mcpTools`**（`{ tools, reason, nextStep? }`：这个会话到底有没有 `mcp__codegraph__*`——托管行在 ≠ 工具在，空占位 `- insert: []` 时给原因与下一步）（`indexState` 针对**生效路径**） |
 | `/api/dsh-codegraph/follow` | POST | 上报活动会话目录 `{ path }`（空 = 无活动会话）；宿主据此对齐托管行 cwd，非索引目录自动回落 |
-| `/api/dsh-codegraph/settings` | POST | 写开关 `{ announceToAgent?, usageGuidance?, mcpIntegration?, followSession? }`（布尔）与 `{ mcpScope? }`（`'managed'` / `'per-agent'`，非法值 400），即时生效 |
+| `/api/dsh-codegraph/settings` | POST | 写开关 `{ announceToAgent?, usageGuidance?, mcpIntegration?, followSession? }`（布尔）与 `{ mcpScope? }`（`'managed'` / `'per-agent'` / `'per-workspace'`，非法值 400），即时生效 |
 | `/api/dsh-codegraph/default-path` | POST | 设为默认项目 `{ path }`（需 `.codegraph/` 里有索引库），同步热切换 MCP |
 | `/api/dsh-codegraph/reprobe` | POST | 重跑一次 `<command> --version` 探测，回 `{ cliAvailable, cliProbeError, cliProbeAt }` 并同步 systemPrompt 门禁 |
 | `/api/dsh-codegraph/files` | GET | 文件结构 `{ path, files, raw }`（`codegraph files --json`）；旋钮 `filter` / `pattern` / `maxDepth` |
@@ -75,13 +89,13 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 | `/api/dsh-codegraph/uninit` | POST | **删除 `.codegraph/`** `{ path }`（`codegraph uninit -f`）；未索引目录回 409；撤销的是索引所在的**根** |
 | `/api/dsh-codegraph/telemetry` | GET | 只读转达上游匿名用量统计状态 `{ enabled, output }` |
 | `/api/dsh-codegraph/projects` | GET | 已见项目列表 `{ projects, indexedCount, effectivePath }`——候选来自活跃会话与插件观察到的 cwd（`/follow` 上报、查过 status 的路径、默认项目），每条现算索引态；monorepo 子目录归并到索引根 |
-| `/api/dsh-codegraph/agents` | GET | per-agent MCP 挂载台账 `{ mode, requested, effective, reason, fallback, mounted, live, agents }`——每个 agent 挂没挂上、挂在哪个索引根、没挂的原因（只读） |
+| `/api/dsh-codegraph/agents` | GET | scoped MCP 挂载台账 `{ mode, requested, effective, reason, fallback, mounted, live, connections, agents }`——每个 agent 挂没挂上、挂在哪个索引根、没挂的原因，以及实际活跃连接数（只读） |
 | `/api/dsh-codegraph/unlock` | POST | 清挡住索引的陈旧锁 `{ path }`（`codegraph unlock`，幂等：没锁时 exit 0） |
 | `/api/dsh-codegraph/cancel` | POST | 取消进行中的 CLI 调用 `{ path? }`（合法 JSON body：`{}` = 全部；畸形 body 回 400，不会升级成「取消全部」）；关标签页的断连也会自动中止对应调用 |
 | `/api/dsh-codegraph/diagnose` | GET | 收集诊断包 `{ path?, report }`：`report` 是一段纯文本，含版本/平台、CLI 探测实测原文、索引状态、托管行与**脱敏后**的补丁区块原文、`~/.codegraph` 的 daemon 登记与日志尾、最近一次 CLI 失败、以及采纳率 |
 | `/api/dsh-codegraph/metrics` | GET | 采纳率 `{ path? }`：不带 `path` 回全部项目 `{ summaries, since }`；带 `path` 回该项目 `{ project, summary, text, since }` |
 
-`mcp` 是**盘上快照**（不推测下次写入）：`mode` / `cwd` / `disabled` / `indexed` / `cwdExists` + `note`。托管行为空的两种已知空态由 `note` 自证——空占位 `- insert: []` 且默认项目未索引时是「没有已索引的默认项目…设为默认项目后会自动写入」，per-agent 生效时是「托管行已挂起（工具按 agent 挂载）」；真有行在托管时不写 `note`（卡片上 cwd / disabled 已经说清状态，不让它每刷一次重复一遍）。
+`mcp` 是**盘上快照**（不推测下次写入）：`mode` / `cwd` / `disabled` / `indexed` / `cwdExists` + `note`。托管行为空的两种已知空态由 `note` 自证——空占位 `- insert: []` 且默认项目未索引时是「没有已索引的默认项目…设为默认项目后会自动写入」，scoped 模式（per-agent / per-workspace）生效时是「托管行已挂起（工具按 agent / 工作区挂载）」；真有行在托管时不写 `note`（卡片上 cwd / disabled 已经说清状态，不让它每刷一次重复一遍）。
 
 所有路由的准入 = 本机回环围栏 ∪ 非本机宿主会话（反代 / `--trusted-host` 凭 DSH 会话放行：未登录 401、外部 Host 403）；旧宿主没有 `connection` 服务时退回 loopback-only。`reprobe` 只认 POST：它会真的起一个子进程，不该由 GET 顺带触发。`diagnose` 只认 GET（只读），但它可能补跑一次探测，所以不会在写路径上被顺手调用。
 
@@ -143,6 +157,7 @@ node scripts/verify-codegraph-host-contract.mjs --profile test --port 3087 # 真
 | --- | --- | --- |
 | `verify-codegraph-agent-scope.mjs` | 机制 | 最小 Cordis 根：scope 能挂 mcp-client、同名跨 scope 不冲突、全局层干净、释放只回收自己 |
 | `verify-codegraph-host-contract.mjs` | 路由/开关 | 起真宿主：全部路由、`mcpScope` 切换、全局托管行挂起/恢复、真实补丁逐字节未变 |
+| `verify-codegraph-per-workspace.mjs` | 共享挂载集成 | 真宿主 runtime + 真 agent 生命周期：同工作区的父/子 agent 共用一个 MCP 进程、不同工作区各自一个、工具定义与 server instructions 复制、引用计数回收 |
 | `verify-codegraph-agent-integration.mjs` | **集成** | 挂**真插件**，用真 `AgentRegistry` 驱动一次真 `agent/created` → 断言工具落到**那个 agent**、无索引的 agent 不挂、`agent/disposed` 回收 |
 
 第三层是补出来的：前两层全绿也**证明不了**「用户开会话时 MCP 真的挂上了」——机制脚本用假 agent，宿主脚本那个宿主里没有 agent 被创建。三个脚本都自造临时项目、自收子进程，并断言真实 `~/.dsh/cordis.patch.yml` 逐字节未变；后两个还给被测对象隔离 `DSH_HOME`（不隔离时插件当场去写用户真实配置，CG45）。
@@ -188,17 +203,19 @@ export interface Config {
   defaultPath?: string
   /** 是否托管 codegraph MCP 服务器行。默认开；关闭时撤销本插件写入的托管行。 */
   mcpIntegration?: boolean
-  /** 托管行 cwd 是否跟随活动会话。默认开；「设为默认项目」会把它关掉。per-agent 生效时本项无意义。 */
+  /** 托管行 cwd 是否跟随活动会话。默认开；「设为默认项目」会把它关掉。scoped 模式生效时本项无意义。 */
   followSession?: boolean
   /**
    * MCP 挂载模式，默认 `'per-agent'`。
    * - `'managed'`：一行托管 + 按会话热切换；那行建在根 scope 上，没有索引的会话也会继承它。
    * - `'per-agent'`：每个 agent 在自己的 scope 里挂一份 dsh-mcp-client，cwd = 它会话的索引根；
    *   **没有可用索引的会话不挂**（不回落）。
+   * - `'per-workspace'`：同一个索引根下的所有会话与子代理共享一份 dsh-mcp-client，cwd = 该索引根；
+   *   不同索引根各自连接，最后一个 agent 离开时释放。
    * 前提不成立时退回 managed 并在卡片上说明原因（无 agent 事件面 / 区块外手工 codegraph 行 /
    * MCP 总开关关闭），不会静默退回。回滚就是显式写 `'managed'`。代价：每个已索引会话约 40MB。
    */
-  mcpScope?: 'managed' | 'per-agent'
+  mcpScope?: 'managed' | 'per-agent' | 'per-workspace'
   /** 查询类命令（status/query/callers/callees/impact/node）超时毫秒数，默认 60000；0 = 不限时。 */
   cliTimeoutMs?: number
   /** 索引类命令（sync/index）超时毫秒数，默认 600000；0 = 不限时。 */

@@ -43,11 +43,16 @@
  * 模式解析
  * ------------------------------------------------------------------ */
 
-/** MCP 挂载模式。'managed' = 现状（托管行 + per-project 热切换）；'per-agent' = 每 agent 一进程。 */
-export type McpScopeMode = 'managed' | 'per-agent'
+/**
+ * MCP 挂载模式。
+ *   · 'managed' = 旧模式：一行全局托管 + 按会话热切换；
+ *   · 'per-agent' = 每个 agent 一个独立 MCP 进程（上游 0.8.x 的默认值）；
+ *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用。
+ */
+export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace'
 
-/** 两种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
-export const MCP_SCOPE_MODES: readonly McpScopeMode[] = ['managed', 'per-agent']
+/** 三种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
+export const MCP_SCOPE_MODES: readonly McpScopeMode[] = ['managed', 'per-agent', 'per-workspace']
 
 /**
  * 默认模式：**per-agent**（2026-10-24 从 managed 翻过来，披露面收口）。
@@ -71,7 +76,7 @@ export const DEFAULT_MCP_SCOPE: McpScopeMode = 'per-agent'
 
 /** 把任意输入规范化成模式；非法值回落 fallback（不抛：配置面永远不该让插件起不来）。 */
 export function normalizeMcpScope(value: unknown, fallback: McpScopeMode = DEFAULT_MCP_SCOPE): McpScopeMode {
-  return value === 'per-agent' || value === 'managed' ? value : fallback
+  return value === 'per-agent' || value === 'per-workspace' || value === 'managed' ? value : fallback
 }
 
 export interface ScopeModeInput {
@@ -135,13 +140,19 @@ export function resolveScopeMode(input: ScopeModeInput): ScopeModeDecision {
     // 服务迟到时要重跑裁决，见 index.ts 的 `ctx.inject(['agents'])`。
     return {
       mode: 'managed',
-      reason: '要 per-agent 但宿主没有 agent 事件面（拿不到 agent/created），已退回 managed',
+      reason: `要 ${wanted} 但宿主没有 agent 事件面（拿不到 agent/created），已退回 managed`,
     }
   }
   if (input.externalRow) {
     return {
       mode: 'managed',
-      reason: '要 per-agent 但检测到区块外手工配置的 codegraph MCP 行；插件无权顶掉用户的显式配置，已退回 managed',
+      reason: `要 ${wanted} 但检测到区块外手工配置的 codegraph MCP 行；插件无权顶掉用户的显式配置，已退回 managed`,
+    }
+  }
+  if (wanted === 'per-workspace') {
+    return {
+      mode: 'per-workspace',
+      reason: 'per-workspace（按索引根共享 MCP 连接：同一工作区的所有会话与子代理共用一个 MCP 服务器）',
     }
   }
   return { mode: 'per-agent', reason: 'per-agent（每个 agent 一个 scoped MCP 进程）' }
@@ -205,6 +216,8 @@ export interface AgentLike {
   id?: unknown
   session?: { id?: unknown; header?: { cwd?: unknown } } | undefined
   ctx?: unknown
+  /** 宿主 dsh-agent 的生命周期状态：idle / running；空闲回收用它判断是否在工作。 */
+  status?: unknown
 }
 
 /** Cordis 的 `ctx.plugin()` 返回值：thenable（可 await 到「启动完成」）+ 继承自 fiber 的 dispose。 */
@@ -299,17 +312,31 @@ export interface AgentMounter {
   /**
    * 按 agent id 关闭单个挂载；返回是否真的关了一个。
    *
-   * 空闲回收用这个：它只回收**某一个会话**的进程，不影响同项目的其他会话。
+   * 手动关闭/agent 销毁用这个：工具定义与 instructions 一并注销。
    */
   detachByAgentId(id: string): boolean
+  /**
+   * 空闲回收专用：尽量释放 MCP 连接但保留工具代理（下次调用/唤醒自动重挂）。
+   *
+   * 未实现时调用方回退到 `detachByAgentId`（per-agent 挂载器的现状）。per-workspace
+   * 共享挂载器实现它，用来消除「空闲后首步工具表缺少 codegraph 工具」的竞态。
+   */
+  reclaimIdleByAgentId?(id: string): boolean
   /** 当前挂载记录快照（按 agent id）。 */
   records(): AgentMountRecord[]
   /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */
   liveCount(): number
+  /**
+   * 当前实际运行的 MCP 服务器连接数（可按索引根过滤）。
+   *
+   * per-agent 模式下每条挂载一个连接；per-workspace 模式下每个索引根一个连接，
+   * 所以多个 agent 的挂载记录只对应一个进程。缺省时调用方回落到已挂载记录数。
+   */
+  processCount?(root?: string): number
 }
 
 /** 取 agent id：`agent.id` 与 `session.id` 是同值（dsh-agent 的 enter() 会校验）。 */
-function agentIdOf(agent: AgentLike): string | undefined {
+export function agentIdOf(agent: AgentLike): string | undefined {
   const id = agent.id ?? agent.session?.id
   return typeof id === 'string' && id !== '' ? id : undefined
 }

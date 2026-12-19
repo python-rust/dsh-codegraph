@@ -25,6 +25,7 @@ import {
   fmtTime,
   nextRetryDelayMs,
   positiveIntText,
+  processSectionCopy,
   queryOutputEmpty,
   seenAgoText,
   shortPath,
@@ -126,6 +127,10 @@ window.__ModuleLoader__.load({
       'panel.perAgentFallback': '⚠ per-agent 未生效，已退回 managed：{reason}{tail}',
       'panel.perAgentActiveTitle': '每个 agent 一个独立的 codegraph MCP 进程；会话目录没有可用索引的 agent 不会挂载（避免拿到别的项目上下文）',
       'panel.perAgentActive': 'per-agent 生效中：已挂载 {count} 个 agent 的独立 MCP 进程。全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
+      'panel.sharedTitle': '按工作区（索引根）共享 MCP：同一工作区的所有会话与子代理共用一个 codegraph MCP 连接；不同工作区各自一个。挂载条件与 per-agent 相同：会话目录要有可用索引，没有索引不挂。',
+      'panel.sharedFallback': '⚠ per-workspace 未生效，已退回 managed：{reason}{tail}',
+      'panel.sharedActiveTitle': '按工作区共享 MCP 生效中：同一工作区的会话与子代理复用同一个 MCP 服务器，不同工作区互相隔离',
+      'panel.sharedActive': 'per-workspace 生效中：已为 {agents} 个会话提供 {connections} 个按工作区共享的 MCP 连接。全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
       'panel.adoptionTitle': '来自宿主的内存计数（session/event 的 tool/call），宿主重启即归零；项目按索引根归并。「文件探索」= grep/glob/read 这类本可交给 codegraph 的工具，bash 等不计入',
       'btn.cancel': '取消',
       'btn.setDefault': '设为默认项目',
@@ -151,6 +156,7 @@ window.__ModuleLoader__.load({
       'check.announce': '向 agent 公告能力',
       'check.guidance': '注入使用指引',
       'check.perAgent': 'per-agent MCP 隔离',
+      'check.shared': '按工作区共享 MCP',
       'hint.queryButtons': '搜索 = 符号列表（可点进详情）· 探索 = 相关符号源码 + 调用链 · 上下文 = 为任务组装上下文 · 三者都用左侧关键词',
       'list.statusEmpty': '还没读取到索引状态。',
       'list.noIndexHint': '该目录还没有索引：点下方「初始化索引」即可在本目录跑一次 `codegraph init`（只创建 .codegraph/，源文件不动；可用 `codegraph uninit` 撤销）。',
@@ -258,7 +264,8 @@ window.__ModuleLoader__.load({
       'msg.followOn': '已开启跟随当前项目',
       'msg.followOff': '已关闭跟随，托管行使用默认项目',
       'msg.mcpScopePerAgent': '已切到 per-agent：新会话将各挂一个独立的 MCP 进程（已开的会话也会补挂）',
-      'msg.mcpScopeManaged': '已切回 managed：全局托管行已恢复，per-agent 挂载已回收',
+      'msg.mcpScopeShared': '已切到 per-workspace：同一工作区的会话与子代理将共用一个 MCP 连接（已开的会话会按工作区补挂）',
+      'msg.mcpScopeManaged': '已切回 managed：全局托管行已恢复，按 agent / 按工作区的挂载已回收',
       'msg.settingUpdated': '设置已更新',
       'msg.reprobeOk': '重新探测成功：CLI 可用，systemPrompt 两段已注入。',
       'msg.reprobeFailed': '重新探测完成：CLI 仍不可用，原因见下方。',
@@ -299,6 +306,20 @@ window.__ModuleLoader__.load({
       'summary.processesNone': '这个项目当前没有常驻进程',
       'summary.processesHint': '关闭后，这些会话会立即失去 codegraph 工具；下次会话重新打开时会按当时的规则自动挂回来。',
       'summary.processesMeta': '{n} 个进程',
+      'summary.processesSharedTitle': '共享 MCP 连接',
+      'summary.processesSharedCount': '这个项目当前有 {n} 个按工作区共享的 MCP 连接在运行，{m} 个会话挂载在共享连接上',
+      'summary.processesSharedCountBare': '这个项目当前有 {n} 个按工作区共享的 MCP 连接在运行',
+      'summary.processesSharedNone': '这个项目当前没有共享 MCP 连接（没有会话挂载）',
+      'summary.processesSharedHint': '释放单个会话只会摘掉它的 codegraph 工具；同工作区还有别的会话在用时，共享连接不会退出。最后一个会话也释放后连接退出，随后 CodeGraph 自己的索引 daemon 会在空闲约 5 分钟后退出。下次那个会话发消息时会自动重挂（当回合可能还看不到工具，下一条才恢复）。',
+      'summary.processesSharedMeta': '{n} 个共享连接',
+      'summary.closeShared': '关闭共享连接',
+      'summary.closeSharedConfirm': '确定关闭这个项目的共享 MCP 连接？当前 {m} 个会话会一并释放。',
+      'summary.closeSharedConfirmBare': '确定关闭这个项目的共享 MCP 连接？',
+      'summary.closeOneShared': '释放',
+      'summary.closeOneSharedConfirm': '确定释放这个会话的挂载？',
+      'summary.confirmRelease': '释放它',
+      'summary.closeOneSharedDone': '已释放 {n} 个会话的挂载',
+      'summary.closeSharedDone': '已释放 {n} 个会话，共享连接已关闭',
       'summary.closeProcesses': '关闭进程',
       'summary.closeConfirm': '确定关闭这 {n} 个进程？',
       'summary.closeYes': '确认关闭',
@@ -472,13 +493,18 @@ window.__ModuleLoader__.load({
       'summary.checkGuidanceHint': '注入 CodeGraph 使用指引：何时优先用它、失败时怎么兜底。',
       'summary.checkPerAgent': 'per-agent MCP 隔离',
       'summary.checkPerAgentHint': '每个 agent 一个独立 MCP 进程，多项目并行时不再共享目录。',
+      'summary.checkShared': '按工作区共享 MCP',
+      'summary.checkSharedHint': '每个工作区一个 MCP 连接，工作区内的会话与子代理共享；不同工作区互不共用。',
       'summary.maxProcs': 'MCP 常驻子进程上限',
       'summary.maxProcsHint': '常驻几个 MCP 子进程。填 0 = 按需：不常驻，工具每次调用临时启动、用完退出（空闲占 0 进程，单次调用慢约 1 秒）。调小只影响之后的挂载，已在跑的进程不会被强杀。',
+      'summary.maxProcsSharedHint': 'per-workspace 下按工作区连接数计上限；留空（自动）= 不设上限，填 0 = 按需（不常驻），填正数 = 最多 N 个工作区连接。',
       'summary.maxProcsRecommend': '你的电脑：{cpu} 核 / 可用 {mem} GB → 推荐最多 {rec} 个（默认 {def} 个）。',
       'summary.maxProcsEffective': '当前生效：{n} 个',
       'summary.maxProcsOnDemand': '当前：按需模式，不常驻进程',
+      'summary.maxProcsAuto': '自动（不限）',
+      'summary.maxProcsSharedEffective': '当前生效：最多 {n} 个工作区连接',
       'summary.idleRecycle': '空闲回收时间（分钟）',
-      'summary.idleRecycleHint': '超过这么久没用到 codegraph 工具，就释放该会话的 MCP 进程。下次在那个会话里发消息时按当时的规则自动重挂——但那条消息里模型可能还看不到工具，下一条才恢复。填 0 关闭回收，最低 30 分钟。',
+      'summary.idleRecycleHint': '正在工作的会话不会被回收：计时从该会话停止工作（agent 状态变为 idle）开始，不是从最后一次使用工具算起。空闲超过这么久后释放该会话的 codegraph 挂载（per-workspace 下共享连接在最后一个会话释放后才退出）；下次该会话被唤醒（收到消息、后台任务返回等）时按当时的规则自动重挂——当回合模型可能还看不到工具，下一条才恢复。填 0 关闭回收，最低 {min} 分钟。',
       'summary.idleRecycleValue': '当前：{n} 分钟',
       'summary.runtimeSection': '运行状况',
       'summary.cliOk': 'codegraph CLI 可用',
@@ -561,6 +587,10 @@ window.__ModuleLoader__.load({
       'panel.perAgentFallback': '⚠ per-agent is not in effect; fell back to managed: {reason}{tail}',
       'panel.perAgentActiveTitle': 'One separate codegraph MCP process per agent; agents whose session directory has no usable index do not mount one (so they cannot pick up another project’s context)',
       'panel.perAgentActive': 'per-agent is active: {count} agents have their own MCP process. The global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
+      'panel.sharedTitle': 'Share MCP per workspace (index root): every session and subagent in the same workspace shares one codegraph MCP connection; each different workspace gets its own. Mounting has the same condition as per-agent: the session directory must have a usable index, otherwise nothing is mounted.',
+      'panel.sharedFallback': '⚠ per-workspace is not in effect; fell back to managed: {reason}{tail}',
+      'panel.sharedActiveTitle': 'Per-workspace MCP sharing is active: sessions and subagents in the same workspace reuse one MCP server; different workspaces stay isolated',
+      'panel.sharedActive': 'per-workspace is active: {connections} shared MCP connection(s) serve {agents} sessions. The global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
       'panel.adoptionTitle': 'In-memory counters from the host (session/event tool/call), reset when the host restarts; projects are merged by index root. “File exploration” = tools like grep/glob/read that codegraph could have handled; bash and friends are not counted',
       'btn.cancel': 'Cancel',
       'btn.setDefault': 'Set as default project',
@@ -586,6 +616,7 @@ window.__ModuleLoader__.load({
       'check.announce': 'Announce capabilities to the agent',
       'check.guidance': 'Inject usage guidance',
       'check.perAgent': 'per-agent MCP isolation',
+      'check.shared': 'Share MCP per workspace',
       'hint.queryButtons': 'Search = symbol list (click through to details) · Explore = relevant symbol sources + call chains · Context = assemble context for a task · all three use the keyword on the left',
       'list.statusEmpty': 'Index status has not been read yet.',
       'list.noIndexHint': 'This directory has no index yet: click “Initialize index” below to run `codegraph init` once here (it only creates .codegraph/ and leaves source files alone; `codegraph uninit` removes it).',
@@ -693,7 +724,8 @@ window.__ModuleLoader__.load({
       'msg.followOn': 'Now following the current project',
       'msg.followOff': 'Following turned off; the managed row uses the default project',
       'msg.mcpScopePerAgent': 'Switched to per-agent: new sessions each mount a separate MCP process (open sessions are backfilled too)',
-      'msg.mcpScopeManaged': 'Switched back to managed: the global managed row is restored and per-agent mounts are reclaimed',
+      'msg.mcpScopeShared': 'Switched to per-workspace: sessions and subagents in the same workspace share one MCP connection (open sessions are backfilled by workspace)',
+      'msg.mcpScopeManaged': 'Switched back to managed: the global managed row is restored and scoped (per-agent / per-workspace) mounts are reclaimed',
       'msg.settingUpdated': 'Setting updated',
       'msg.reprobeOk': 'Reprobe succeeded: the CLI is available and both systemPrompt sections are injected.',
       'msg.reprobeFailed': 'Reprobe finished: the CLI is still unavailable — see the reason below.',
@@ -734,6 +766,20 @@ window.__ModuleLoader__.load({
       'summary.processesNone': 'No resident process for this project',
       'summary.processesHint': 'Closing them takes the codegraph tools away from those sessions immediately; the next time a session opens, they are mounted again under the rules in force then.',
       'summary.processesMeta': '{n} processes',
+      'summary.processesSharedTitle': 'Shared MCP connections',
+      'summary.processesSharedCount': 'This project has {n} workspace-shared MCP connection(s) running, with {m} session(s) attached',
+      'summary.processesSharedCountBare': 'This project has {n} workspace-shared MCP connection(s) running',
+      'summary.processesSharedNone': 'No shared MCP connection for this project (no sessions attached)',
+      'summary.processesSharedHint': 'Releasing one session only removes its codegraph tools; the shared connection stays while another session in the same workspace is still using it. After the last session is released the connection exits, and CodeGraph’s own index daemon exits after about 5 minutes idle. The next message in that session reattaches automatically (that turn may still not see the tools; the following one will).',
+      'summary.processesSharedMeta': '{n} shared connections',
+      'summary.closeShared': 'Close shared connection',
+      'summary.closeSharedConfirm': 'Close this project’s shared MCP connection? Its {m} attached session(s) will be released too.',
+      'summary.closeSharedConfirmBare': 'Close this project’s shared MCP connection?',
+      'summary.closeOneShared': 'Release',
+      'summary.closeOneSharedConfirm': 'Release this session’s mount?',
+      'summary.confirmRelease': 'Release it',
+      'summary.closeOneSharedDone': 'Released {n} session mount(s)',
+      'summary.closeSharedDone': 'Released {n} session(s); shared connection closed',
       'summary.closeProcesses': 'Close processes',
       'summary.closeConfirm': 'Close these {n} processes?',
       'summary.closeYes': 'Close them',
@@ -903,13 +949,18 @@ window.__ModuleLoader__.load({
       'summary.checkGuidanceHint': 'Injects the CodeGraph usage guidance: when to prefer it and how to fall back when it fails.',
       'summary.checkPerAgent': 'per-agent MCP isolation',
       'summary.checkPerAgentHint': 'One separate MCP process per agent, so parallel projects no longer share a directory.',
+      'summary.checkShared': 'Share MCP per workspace',
+      'summary.checkSharedHint': 'One MCP connection per workspace, shared by the workspace’s sessions and subagents; different workspaces do not share it.',
       'summary.maxProcs': 'Max resident MCP processes',
       'summary.maxProcsHint': 'How many MCP subprocesses stay resident. 0 = on demand: nothing stays resident, the tool starts per call and exits afterwards (zero idle processes, about 1 second slower per call). Lowering it only affects future mounts — running processes are not killed.',
+      'summary.maxProcsSharedHint': 'Under per-workspace this caps workspace connections: leave empty (auto) for no limit, 0 = on demand (nothing resident), a positive number = at most N workspace connections.',
       'summary.maxProcsRecommend': 'Your machine: {cpu} cores / {mem} GB free → up to {rec} recommended ({def} by default).',
       'summary.maxProcsEffective': 'Effective now: {n}',
       'summary.maxProcsOnDemand': 'On demand: nothing stays resident',
+      'summary.maxProcsAuto': 'Auto (unlimited)',
+      'summary.maxProcsSharedEffective': 'Effective now: up to {n} workspace connections',
       'summary.idleRecycle': 'Idle recycle (minutes)',
-      'summary.idleRecycleHint': 'When the codegraph tools have not been used for this long, the session’s MCP process is released. It is mounted again the next time that session sends a message, under the rules in force then — that message may still not see the tools; the following one will. 0 disables recycling; minimum 30.',
+      'summary.idleRecycleHint': 'A session that is working is never reclaimed: the clock starts when it stops working (the agent becomes idle), not at its last tool use. After this much idle time the session’s codegraph mount is released (under per-workspace the shared connection exits only after the last session is released). The next time that session wakes (a message, a background task returning, etc.) it reattaches under the rules in force then — that turn may still not see the tools; the following one will. 0 disables recycling; minimum {min} minutes.',
       'summary.idleRecycleValue': 'Current: {n} minutes',
       'summary.runtimeSection': 'Runtime',
       'summary.cliOk': 'codegraph CLI is available',
@@ -2387,7 +2438,9 @@ window.__ModuleLoader__.load({
             followSession: value ? t('msg.followOn') : t('msg.followOff'),
             mcpScope: value === 'per-agent'
               ? t('msg.mcpScopePerAgent')
-              : t('msg.mcpScopeManaged'),
+              : value === 'per-workspace'
+                ? t('msg.mcpScopeShared')
+                : t('msg.mcpScopeManaged'),
           }[key] || t('msg.settingUpdated'))
         } catch (err) {
           setError(err.message)
@@ -3246,24 +3299,41 @@ window.__ModuleLoader__.load({
                       // defaultInfo.mcpScope；探测结果没回来时无从渲染，preview-card 的
                       // null 探测用例盯的就是这条）。
                       defaultInfo
-                        ? jsx('label', {
-                          className: 'cg_check',
-                          // 不给「未开启」挂 data-off 灰显：勾选框本身已经表达了
-                          // 「没勾 = 关」，再叠 55% 透明度会被读成**禁用**（用户实测
-                          // 截图：看起来点不了，实际能点）。它只在状态未加载时禁用
-                          // （下面的 disabled）。data-off 语义保留给真正不可用的开关
-                          // ——CLI 探测失败的那两个（灰 = 确实注不了入）。
-                          title: t('panel.perAgentTitle'),
+                        ? jsxs(React.Fragment, {
                           children: [
-                            jsx('input', {
-                              type: 'checkbox',
-                              checked: defaultInfo.mcpScope === 'per-agent',
-                              disabled: !defaultInfo,
-                              onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'per-agent' : 'managed'),
-                            }),
-                            t('check.perAgent'),
+                            // 不给「未开启」挂 data-off 灰显：勾选框本身已经表达了
+                            // 「没勾 = 关」，再叠 55% 透明度会被读成**禁用**（用户实测
+                            // 截图：看起来点不了，实际能点）。它只在状态未加载时禁用
+                            // （下面的 disabled）。data-off 语义保留给真正不可用的开关
+                            // ——CLI 探测失败的那两个（灰 = 确实注不了入）。
+                            jsx('label', {
+                              className: 'cg_check',
+                              title: t('panel.perAgentTitle'),
+                              children: [
+                                jsx('input', {
+                                  type: 'checkbox',
+                                  checked: defaultInfo.mcpScope === 'per-agent',
+                                  disabled: !defaultInfo,
+                                  onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'per-agent' : 'managed'),
+                                }),
+                                t('check.perAgent'),
+                              ],
+                            }, 'perAgent'),
+                            jsx('label', {
+                              className: 'cg_check',
+                              title: t('panel.sharedTitle'),
+                              children: [
+                                jsx('input', {
+                                  type: 'checkbox',
+                                  checked: defaultInfo.mcpScope === 'per-workspace',
+                                  disabled: !defaultInfo,
+                                  onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'per-workspace' : 'managed'),
+                                }),
+                                t('check.shared'),
+                              ],
+                            }, 'shared'),
                           ],
-                        })
+                        }, 'scopeChecks')
                         : null,
                   }),
                   // 退回提示：只在「用户要 per-agent、实际不是」时出现。
@@ -3276,11 +3346,30 @@ window.__ModuleLoader__.load({
                       }),
                     })
                     : null,
+                  defaultInfo && defaultInfo.mcpScope === 'per-workspace' && defaultInfo.effectiveMcpScope !== 'per-workspace'
+                    ? jsx('p', {
+                      className: 'cg_warn',
+                      children: t('panel.sharedFallback', {
+                        reason: defaultInfo.mcpScopeReason || t('panel.perAgentReason'),
+                        tail: t('panel.perAgentTail'),
+                      }),
+                    })
+                    : null,
                   defaultInfo && defaultInfo.effectiveMcpScope === 'per-agent'
                     ? jsx('p', {
                       className: 'cg_mcpMeta',
                       title: t('panel.perAgentActiveTitle'),
                       children: t('panel.perAgentActive', { count: String(defaultInfo.agentMounts) }),
+                    })
+                    : null,
+                  defaultInfo && defaultInfo.effectiveMcpScope === 'per-workspace'
+                    ? jsx('p', {
+                      className: 'cg_mcpMeta',
+                      title: t('panel.sharedActiveTitle'),
+                      children: t('panel.sharedActive', {
+                        agents: String(defaultInfo.agentMounts ?? 0),
+                        connections: String(defaultInfo.sharedConnections ?? 0),
+                      }),
                     })
                     : null,
                   // P1 采纳率：模型到底用不用 codegraph。放在开关下面——它是「配置对不对」
@@ -3603,6 +3692,17 @@ window.__ModuleLoader__.load({
         ? 'cgs_healthDotOk'
         : (healthTone === 'warn' ? 'cgs_healthDotWarn' : '')
 
+      // per-workspace 下 processes 是共享连接数、agents 是会话数；文案口径统一在这里算，
+      // 免得「1 个连接」和「2 个会话」被拼成「2 个进程」。
+      const processData = actions.processes ?? { kind: 'idle' }
+      const processReady = processData.kind === 'ready'
+      const processView = processSectionCopy(
+        processReady ? processData.mode : '',
+        processReady ? processData.processes : 0,
+        processReady && Array.isArray(processData.agents) ? processData.agents.length : 0,
+        t,
+      )
+
       return jsxs(React.Fragment, {
         children: [
           jsx('div', {
@@ -3716,25 +3816,23 @@ window.__ModuleLoader__.load({
               jsx('p', { className: 'cgs_muted', children: t('summary.indexedAt', { time: fmtTime(status.lastIndexed) }) }),
             ],
           }), 'health'),
-          summarySection(t('summary.processes'), jsxs('div', {
+          summarySection(processView.title, jsxs('div', {
             children: [
               jsx('p', {
                 className: 'cgs_text',
-                children: (actions.processes.kind === 'ready' && actions.processes.processes > 0)
-                  ? t('summary.processesCount', { n: fmtNum(actions.processes.processes) })
-                  : t('summary.processesNone'),
+                children: processView.count,
               }),
-              // 每个进程对应哪个会话：名称 + 工作目录 + 挂载时刻。「有 2 个」这种数字
-              // 单看没法判断是谁，必须能对上号。
-              actions.processes.kind === 'ready'
-                && Array.isArray(actions.processes.agents)
-                && actions.processes.agents.length > 0
+              // 每一行对应一个挂载的会话：名称 + 工作目录 + 挂载时刻。per-agent 下它
+              // 就是单独进程，per-workspace 下这些行共用同一个连接。
+              processReady
+                && Array.isArray(processData.agents)
+                && processData.agents.length > 0
                 ? jsx('div', {
                   className: 'cgs_agentList',
-                  children: actions.processes.agents.map((agent) => {
+                  children: processData.agents.map((agent) => {
                     const agentId = String(agent.id ?? '')
                     const title = sessionTitleOf(agentId)
-                    // 行内二次确认：点「关闭」先变成「确定关闭这个进程？」，再点一次才真的发。
+                    // 行内二次确认：点关闭/释放后先出确认文案，再点一次才真的发。
                     const pending = actions.pendingAgentId === agentId
                     return jsxs('div', {
                       className: 'cgs_agentRow',
@@ -3750,12 +3848,12 @@ window.__ModuleLoader__.load({
                           ? jsxs('span', {
                             className: 'cgs_agentActions',
                             children: [
-                              jsx('span', { children: t('summary.closeOneConfirm') }),
+                              jsx('span', { children: processView.closeOneConfirm }),
                               jsx('button', {
                                 type: 'button',
                                 className: 'cgs_agentBtn',
                                 onClick: actions.onConfirmCloseOne,
-                                children: t('summary.confirm'),
+                                children: processView.closeOneYes,
                               }),
                               jsx('button', {
                                 type: 'button',
@@ -3776,7 +3874,7 @@ window.__ModuleLoader__.load({
                                 type: 'button',
                                 className: 'cgs_agentBtn',
                                 onClick: () => actions.onRequestCloseOne(agentId),
-                                children: t('summary.closeOne'),
+                                children: processView.closeOne,
                               }),
                             ],
                           }),
@@ -3785,13 +3883,13 @@ window.__ModuleLoader__.load({
                   }),
                 })
                 : null,
-              jsx('p', { className: 'cgs_checkHint', children: t('summary.processesHint') }),
+              jsx('p', { className: 'cgs_checkHint', children: processView.hint }),
               actions.confirmClose === true
                 ? jsxs('div', {
                   children: [
                     jsx('p', {
                       className: 'cgs_msgErr',
-                      children: t('summary.closeConfirm', { n: fmtNum(actions.processes.processes ?? 0) }),
+                      children: processView.closeAllConfirm,
                     }),
                     jsxs('div', {
                       className: 'cgs_foot',
@@ -3818,9 +3916,9 @@ window.__ModuleLoader__.load({
                   children: jsx('button', {
                     type: 'button',
                     className: 'cgs_footBtn',
-                    disabled: !(actions.processes.kind === 'ready' && actions.processes.processes > 0),
+                    disabled: !(processReady && processData.processes > 0),
                     onClick: actions.onRequestClose,
-                    children: t('summary.closeProcesses'),
+                    children: processView.closeAll,
                   }),
                 }),
               actions.closeMessage === undefined
@@ -3830,8 +3928,8 @@ window.__ModuleLoader__.load({
                   children: actions.closeMessage.text,
                 }),
             ],
-          }), 'processes', actions.processes.kind === 'ready'
-            ? t('summary.processesMeta', { n: fmtNum(actions.processes.processes) })
+          }), 'processes', processReady
+            ? processView.meta
             : undefined),
           jsx('p', { className: 'cgs_muted', children: t('summary.note') }),
         ],
@@ -5054,18 +5152,32 @@ window.__ModuleLoader__.load({
     function SummaryMaxProcs(props) {
       // 未设置（-1）时框里显示**具体数字**（本机推荐值的一半）——这不是占位符：
       // 用户看到的 8 就是当前真正生效的值，不需要理解「自动 / 负数」这回事。
+      // per-workspace 的自动语义不同：未设置 = 不设上限，没有可显示的推荐数字，留空并
+      // 以占位符说明；此时输入任意正数才会变成显式上限。
+      const autoUnlimited = props.mode === 'per-workspace' && props.configured < 0
       const shown = props.configured >= 0 ? props.configured : props.effective
-      const [draft, setDraft] = React.useState(String(shown))
+      const shownText = autoUnlimited ? '' : String(shown)
+      const [draft, setDraft] = React.useState(shownText)
       // 外部值变了（保存后刷新、别处改过）要同步回来，否则输入框停在旧数字。
-      React.useEffect(() => { setDraft(String(shown)) }, [shown])
+      React.useEffect(() => { setDraft(shownText) }, [shownText])
       const commit = () => {
-        const parsed = Number(draft)
+        const raw = draft.trim()
+        // per-workspace：清空 = 恢复自动（不限）；per-agent 仍以具体数字表示自动值。
+        if (raw === '') {
+          if (props.mode === 'per-workspace') {
+            if (props.configured >= 0) props.onCommit(-1)
+          } else {
+            setDraft(String(shown))
+          }
+          return
+        }
+        const parsed = Number(raw)
         if (Number.isInteger(parsed) && parsed >= 0) {
-          if (parsed !== shown) props.onCommit(parsed)
+          if (parsed !== props.configured || autoUnlimited) props.onCommit(parsed)
           return
         }
         // 非法输入（空 / 小数 / 负数）直接回到当前值，不把垃圾写进配置。
-        setDraft(String(shown))
+        setDraft(shownText)
       }
       return jsxs('div', {
         className: 'cgs_numberRow',
@@ -5081,6 +5193,7 @@ window.__ModuleLoader__.load({
                 min: 0,
                 max: 16,
                 value: draft,
+                placeholder: autoUnlimited ? t('summary.maxProcsAuto') : undefined,
                 'aria-label': t('summary.maxProcs'),
                 onChange: (event) => setDraft(event.target.value),
                 onBlur: commit,
@@ -5090,24 +5203,33 @@ window.__ModuleLoader__.load({
               }),
             ],
           }),
-          jsx('span', { className: 'cgs_checkHint', children: t('summary.maxProcsHint') }),
           jsx('span', {
             className: 'cgs_checkHint',
-            children: t('summary.maxProcsRecommend', {
-              cpu: fmtNum(props.cpuCount),
-              // MB → GB，保留 1 位小数
-              mem: (Math.round(props.freeMemMB / 102.4) / 10).toFixed(1),
-              rec: fmtNum(props.recommended),
-              def: fmtNum(props.defaultValue),
-            }),
+            children: t(props.mode === 'per-workspace' ? 'summary.maxProcsSharedHint' : 'summary.maxProcsHint'),
           }),
+          props.mode === 'per-workspace'
+            ? null
+            : jsx('span', {
+              className: 'cgs_checkHint',
+              children: t('summary.maxProcsRecommend', {
+                cpu: fmtNum(props.cpuCount),
+                // MB → GB，保留 1 位小数
+                mem: (Math.round(props.freeMemMB / 102.4) / 10).toFixed(1),
+                rec: fmtNum(props.recommended),
+                def: fmtNum(props.defaultValue),
+              }),
+            }),
           jsx('span', {
             className: 'cgs_checkHint',
             // 这里只报**上限**。运行中的进程数属于「项目」视角，放在概览页的
             // 「进程情况」里按项目显示——全局设置里报合计会让人以为插件自己占了几个。
             children: props.effective === 0
               ? t('summary.maxProcsOnDemand')
-              : t('summary.maxProcsEffective', { n: fmtNum(props.effective) }),
+              : autoUnlimited
+                ? t('summary.maxProcsAuto')
+                : props.mode === 'per-workspace'
+                  ? t('summary.maxProcsSharedEffective', { n: fmtNum(props.configured) })
+                  : t('summary.maxProcsEffective', { n: fmtNum(props.effective) }),
           }),
         ],
       }, 'maxProcs')
@@ -5116,20 +5238,24 @@ window.__ModuleLoader__.load({
     /**
      * 「空闲回收时间」输入控件。
      *
-     * 0 = 关闭回收；否则不低于 30 分钟。低于 30 时反复 spawn + 握手比常驻更费时间，
-     * 所以下限是硬约束而不是建议。
+     * 0 = 关闭回收；否则不低于服务端下发的下限（目前 5 分钟）。检测到 agent 是否在工作后，
+     * 短 TTL 不会误回收长任务，所以下限已经放开；具体值由 /status 的
+     * idleRecycleMinMinutes 决定，避免前后端各写一个数字。
      */
     function SummaryIdleRecycle(props) {
       const shown = props.value
+      const minMinutes = Number.isFinite(Number(props.minMinutes)) && Number(props.minMinutes) > 0
+        ? Number(props.minMinutes)
+        : 5
       const [draft, setDraft] = React.useState(String(shown))
       React.useEffect(() => { setDraft(String(shown)) }, [shown])
       const commit = () => {
         const parsed = Number(draft)
-        if (Number.isInteger(parsed) && (parsed === 0 || parsed >= 30)) {
+        if (Number.isInteger(parsed) && (parsed === 0 || parsed >= minMinutes)) {
           if (parsed !== shown) props.onCommit(parsed)
           return
         }
-        // 非法值（空 / 小数 / 1~29）回到当前值，不把坏数字写进配置。
+        // 非法值（空 / 小数 / 1~下限-1）回到当前值，不把坏数字写进配置。
         setDraft(String(shown))
       }
       return jsxs('div', {
@@ -5143,7 +5269,7 @@ window.__ModuleLoader__.load({
                 className: 'cgs_numInput',
                 type: 'number',
                 min: 0,
-                step: 30,
+                step: 1,
                 value: draft,
                 'aria-label': t('summary.idleRecycle'),
                 onChange: (event) => setDraft(event.target.value),
@@ -5154,7 +5280,7 @@ window.__ModuleLoader__.load({
               }),
             ],
           }),
-          jsx('span', { className: 'cgs_checkHint', children: t('summary.idleRecycleHint') }),
+          jsx('span', { className: 'cgs_checkHint', children: t('summary.idleRecycleHint', { min: fmtNum(minMinutes) }) }),
           jsx('span', {
             className: 'cgs_checkHint',
             children: t('summary.idleRecycleValue', { n: fmtNum(shown) }),
@@ -5214,6 +5340,18 @@ window.__ModuleLoader__.load({
       }
       const data = state.data ?? {}
       const perAgent = data.effectiveMcpScope === 'per-agent'
+      const perWorkspace = data.effectiveMcpScope === 'per-workspace'
+      const scopeFallback = data.mcpScope === 'per-agent' && !perAgent
+        ? t('panel.perAgentFallback', {
+          reason: data.mcpScopeReason || t('panel.perAgentReason'),
+          tail: t('panel.perAgentTail'),
+        })
+        : data.mcpScope === 'per-workspace' && !perWorkspace
+          ? t('panel.sharedFallback', {
+            reason: data.mcpScopeReason || t('panel.perAgentReason'),
+            tail: t('panel.perAgentTail'),
+          })
+          : ''
       // 采纳率：取「已索引项目」那一组的窄口径（discoveryRate 才是该看的数，见
       // AdoptionSummary 的注释；宽口径被 read 调用稀释到 2% 量级，没有参考价值）。
       const indexedGroup = (state.metrics && state.metrics.grouped && state.metrics.grouped.indexed) || {}
@@ -5260,6 +5398,11 @@ window.__ModuleLoader__.load({
                 data.usageGuidance, false, (value) => handlers.patch({ usageGuidance: value })),
               summaryCheck('cgs-peragent', t('summary.checkPerAgent'), t('summary.checkPerAgentHint'),
                 perAgent, false, (value) => handlers.patch({ mcpScope: value ? 'per-agent' : 'managed' })),
+              summaryCheck('cgs-perworkspace', t('summary.checkShared'), t('summary.checkSharedHint'),
+                perWorkspace, false, (value) => handlers.patch({ mcpScope: value ? 'per-workspace' : 'managed' })),
+              scopeFallback !== ''
+                ? jsx('p', { className: 'cgs_msgErr', children: scopeFallback })
+                : null,
               jsx(SummaryMaxProcs, {
                 configured: typeof data.maxMcpProcessesConfigured === 'number' ? data.maxMcpProcessesConfigured : 0,
                 effective: Number(data.maxMcpProcesses ?? 0),
@@ -5267,10 +5410,12 @@ window.__ModuleLoader__.load({
                 defaultValue: Math.max(1, Math.floor(Number(data.recommendedMaxMcpProcesses ?? 1) / 2)),
                 cpuCount: Number(data.hostCpuCount ?? 0),
                 freeMemMB: Number(data.hostFreeMemMB ?? 0),
+                mode: perWorkspace ? 'per-workspace' : 'per-agent',
                 onCommit: (value) => handlers.patch({ maxMcpProcesses: value }),
               }, 'maxProcs'),
               jsx(SummaryIdleRecycle, {
                 value: typeof data.idleRecycleMinutes === 'number' ? data.idleRecycleMinutes : 60,
+                minMinutes: Number(data.idleRecycleMinMinutes ?? 5),
                 onCommit: (value) => handlers.patch({ idleRecycleMinutes: value }),
               }, 'idleRecycle'),
             ],
@@ -5631,6 +5776,7 @@ window.__ModuleLoader__.load({
             if (!cancelled) {
               setProcessState({
                 kind: 'ready',
+                mode: String(data.mode ?? ''),
                 processes: Number(data.processes ?? 0),
                 agents: Array.isArray(data.agents) ? data.agents : [],
               })
@@ -5695,9 +5841,12 @@ window.__ModuleLoader__.load({
           .finally(() => setProbing(false))
       }
 
-      /** 关闭单个会话的进程（行内二次确认后调用）。只影响这一个会话。 */
+      /** 释放单个会话的挂载（行内二次确认后调用）。per-agent 下是关闭它的独立进程；
+       * per-workspace 下只摘掉这个会话，连接在最后一个会话释放时才退出。 */
       const closeOneProcess = (agentId) => {
         if (agentId === '') return
+        const closeCopy = processSectionCopy(
+          processState.kind === 'ready' ? processState.mode : '', 0, 0, t)
         setCloseMessage(undefined)
         api('/api/dsh-codegraph/summary/processes/close', {
           method: 'POST',
@@ -5706,7 +5855,7 @@ window.__ModuleLoader__.load({
         })
           .then((data) => {
             setPendingAgentId('')
-            setCloseMessage({ ok: true, text: t('summary.closeDone', { n: fmtNum(data.closed ?? 0) }) })
+            setCloseMessage({ ok: true, text: closeCopy.closeOneDone(Number(data.closed ?? 0)) })
             setProcessReload((count) => count + 1)
           })
           .catch((error) => setCloseMessage({
@@ -5715,9 +5864,11 @@ window.__ModuleLoader__.load({
           }))
       }
 
-      /** 关闭本项目进程：先弹确认，确认后才真的 POST。 */
+      /** 关闭/释放本项目下的全部挂载（per-workspace 下即关闭共享连接）：先弹确认，确认后才真的 POST。 */
       const closeProcesses = () => {
         if (selectedPath === '') return
+        const closeCopy = processSectionCopy(
+          processState.kind === 'ready' ? processState.mode : '', 0, 0, t)
         setClosing(true)
         setCloseMessage(undefined)
         api('/api/dsh-codegraph/summary/processes/close', {
@@ -5727,7 +5878,7 @@ window.__ModuleLoader__.load({
         })
           .then((data) => {
             setConfirmClose(false)
-            setCloseMessage({ ok: true, text: t('summary.closeDone', { n: fmtNum(data.closed ?? 0) }) })
+            setCloseMessage({ ok: true, text: closeCopy.closeAllDone(Number(data.closed ?? 0)) })
             setProcessReload((count) => count + 1)
           })
           .catch((error) => setCloseMessage({

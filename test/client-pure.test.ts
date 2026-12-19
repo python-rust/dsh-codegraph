@@ -17,6 +17,7 @@ import {
   moduleKindOf,
   nextRetryDelayMs,
   positiveIntText,
+  processSectionCopy,
   queryOutputEmpty,
   seenAgoText,
   shortPath,
@@ -1398,6 +1399,54 @@ describe('功能树：审查回归', () => {
   })
 })
 
+describe('项目汇总：per-workspace 的「进程情况」按连接与会话计数', () => {
+  it('per-workspace：连接数用 processes，挂载行按 agents（会话）计，不把会话说成进程', () => {
+    const view = processSectionCopy('per-workspace', 1, 2, t)
+    expect(view.title).toBe('summary.processesSharedTitle')
+    expect(view.count).toBe('summary.processesSharedCount(n=1,m=2)')
+    expect(view.meta).toBe('summary.processesSharedMeta(n=1)')
+    expect(view.hint).toBe('summary.processesSharedHint')
+    expect(view.closeOne).toBe('summary.closeOneShared')
+    expect(view.closeOneConfirm).toBe('summary.closeOneSharedConfirm')
+    expect(view.closeOneYes).toBe('summary.confirmRelease')
+    expect(view.closeAll).toBe('summary.closeShared')
+    expect(view.closeAllConfirm).toBe('summary.closeSharedConfirm(m=2)')
+    expect(view.closeOneDone(1)).toBe('summary.closeOneSharedDone(n=1)')
+    expect(view.closeAllDone(2)).toBe('summary.closeSharedDone(n=2)')
+  })
+
+  it('per-workspace：连接还在但会话数为 0 时不用「0 个会话」的句子', () => {
+    const view = processSectionCopy('per-workspace', 1, 0, t)
+    expect(view.count).toBe('summary.processesSharedCountBare(n=1)')
+    expect(view.closeAllConfirm).toBe('summary.closeSharedConfirmBare')
+  })
+
+  it('per-workspace：没有连接时明确说没有共享连接，而不是列出会话', () => {
+    const view = processSectionCopy('per-workspace', 0, 0, t)
+    expect(view.count).toBe('summary.processesSharedNone')
+    expect(view.meta).toBe('summary.processesSharedMeta(n=0)')
+  })
+
+  it('per-agent：保持原来的进程文案与计数', () => {
+    const view = processSectionCopy('per-agent', 2, 2, t)
+    expect(view.title).toBe('summary.processes')
+    expect(view.count).toBe('summary.processesCount(n=2)')
+    expect(view.meta).toBe('summary.processesMeta(n=2)')
+    expect(view.hint).toBe('summary.processesHint')
+    expect(view.closeOne).toBe('summary.closeOne')
+    expect(view.closeOneConfirm).toBe('summary.closeOneConfirm')
+    expect(view.closeOneYes).toBe('summary.confirm')
+    expect(view.closeAll).toBe('summary.closeProcesses')
+    expect(view.closeAllConfirm).toBe('summary.closeConfirm(n=2)')
+    expect(view.closeOneDone(1)).toBe('summary.closeDone(n=1)')
+    expect(view.closeAllDone(2)).toBe('summary.closeDone(n=2)')
+  })
+
+  it('per-agent：没有进程时仍是原来的「没有常驻进程」', () => {
+    expect(processSectionCopy('per-agent', 0, 0, t).count).toBe('summary.processesNone')
+  })
+})
+
 
 /*
  * 评审回归（2026-12-07）：跨项目临时态必须随「选中的项目」复位。
@@ -1434,4 +1483,3 @@ describe('项目汇总：跨项目临时态必须复位（2026-12-07 评审回�
     expect(src, '缺少 danger 配方的样式规则').toContain('.cgs_btnDanger:hover:not(:disabled)')
   })
 })
-

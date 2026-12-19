@@ -1,5 +1,10 @@
 # P0：agent 侧改 per-agent scoped MCP 挂载
 
+> **2026-12 本地 fork 补注**：新增 `mcpScope: 'per-workspace'`（同一索引根下的会话/子代理共享一个
+> `dsh-mcp-client` 连接，工具定义与 server instructions 复制进各 agent scope）。默认值仍为
+> `'per-agent'`；设计、边界与本机验证见包 README 的「按工作区共享 MCP（per-workspace）」一节与
+> `scripts/verify-codegraph-per-workspace.mjs`。下文是 per-agent 的原始设计记录。
+
 > 2026-09-22。状态：**已实现**（默认 `managed`，`mcpScope: 'per-agent'` 显式开启）。
 >
 > **2026-10-24 补注（口径已变，原文保留）**：默认值已从 `managed` **翻成 `'per-agent'`**
@@ -264,4 +269,3 @@ P0 的其余收益是**非并发**的，且仍然成立：
 
 **一句话**：机制已实测证实（10/10），实现完成且默认关闭；per-agent 换来的是「多项目并发时不再共享一个全局 cwd」
 与「不再写盘热切换」，代价是每 agent 一个进程（约 40MB）——属于口味问题，所以交给你显式开启。
-

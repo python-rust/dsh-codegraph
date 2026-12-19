@@ -38,9 +38,14 @@
  * `foldToolCall` / `syncManagedMcpRow` 同样的理由），真机契约另由
  * `scripts/verify-codegraph-host-contract.mjs` 验证。
  */
-/** MCP 挂载模式。'managed' = 现状（托管行 + per-project 热切换）；'per-agent' = 每 agent 一进程。 */
-export type McpScopeMode = 'managed' | 'per-agent';
-/** 两种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
+/**
+ * MCP 挂载模式。
+ *   · 'managed' = 旧模式：一行全局托管 + 按会话热切换；
+ *   · 'per-agent' = 每个 agent 一个独立 MCP 进程（上游 0.8.x 的默认值）；
+ *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用。
+ */
+export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace';
+/** 三种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
 export declare const MCP_SCOPE_MODES: readonly McpScopeMode[];
 /**
  * 默认模式：**per-agent**（2026-10-24 从 managed 翻过来，披露面收口）。
@@ -139,6 +144,8 @@ export interface AgentLike {
         };
     } | undefined;
     ctx?: unknown;
+    /** 宿主 dsh-agent 的生命周期状态：idle / running；空闲回收用它判断是否在工作。 */
+    status?: unknown;
 }
 /** Cordis 的 `ctx.plugin()` 返回值：thenable（可 await 到「启动完成」）+ 继承自 fiber 的 dispose。 */
 export interface PluginFiberLike {
@@ -221,14 +228,30 @@ export interface AgentMounter {
     /**
      * 按 agent id 关闭单个挂载；返回是否真的关了一个。
      *
-     * 空闲回收用这个：它只回收**某一个会话**的进程，不影响同项目的其他会话。
+     * 手动关闭/agent 销毁用这个：工具定义与 instructions 一并注销。
      */
     detachByAgentId(id: string): boolean;
+    /**
+     * 空闲回收专用：尽量释放 MCP 连接但保留工具代理（下次调用/唤醒自动重挂）。
+     *
+     * 未实现时调用方回退到 `detachByAgentId`（per-agent 挂载器的现状）。per-workspace
+     * 共享挂载器实现它，用来消除「空闲后首步工具表缺少 codegraph 工具」的竞态。
+     */
+    reclaimIdleByAgentId?(id: string): boolean;
     /** 当前挂载记录快照（按 agent id）。 */
     records(): AgentMountRecord[];
     /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */
     liveCount(): number;
+    /**
+     * 当前实际运行的 MCP 服务器连接数（可按索引根过滤）。
+     *
+     * per-agent 模式下每条挂载一个连接；per-workspace 模式下每个索引根一个连接，
+     * 所以多个 agent 的挂载记录只对应一个进程。缺省时调用方回落到已挂载记录数。
+     */
+    processCount?(root?: string): number;
 }
+/** 取 agent id：`agent.id` 与 `session.id` 是同值（dsh-agent 的 enter() 会校验）。 */
+export declare function agentIdOf(agent: AgentLike): string | undefined;
 /**
  * 创建 per-agent 挂载器。
  *

@@ -120,6 +120,57 @@ export function adoptionText(summary, t = identityT) {
 }
 
 /**
+ * 「项目汇总 → 进程情况」与关闭动作的文案/计数口径。
+ *
+ * per-workspace 下 `/summary/processes` 返回的 `processes` 是**共享连接数**，
+ * `agents` 才是挂在连接上的**会话**；per-agent 下两者仍是一一对应的进程。
+ * 之前 UI 在 per-workspace 里把 `processes` 行叫「进程」、把关闭单个会话叫
+ * 「关闭这个进程」、批量关闭又混用连接数与会话数。模式判断收在这里，计数与
+ * 文案只算一次，单测也能直接断言用的是哪套键，不再靠点界面发现。
+ */
+export function processSectionCopy(mode, processes, agentCount, t = identityT) {
+  const shared = mode === 'per-workspace'
+  const n = Number.isFinite(Number(processes)) ? Number(processes) : 0
+  const m = Number.isFinite(Number(agentCount)) ? Number(agentCount) : 0
+  if (shared) {
+    return {
+      shared: true,
+      title: t('summary.processesSharedTitle'),
+      count: n > 0
+        ? (m > 0
+          ? t('summary.processesSharedCount', { n: fmtNum(n), m: fmtNum(m) })
+          : t('summary.processesSharedCountBare', { n: fmtNum(n) }))
+        : t('summary.processesSharedNone'),
+      meta: t('summary.processesSharedMeta', { n: fmtNum(n) }),
+      hint: t('summary.processesSharedHint'),
+      closeOne: t('summary.closeOneShared'),
+      closeOneConfirm: t('summary.closeOneSharedConfirm'),
+      closeOneYes: t('summary.confirmRelease'),
+      closeAll: t('summary.closeShared'),
+      closeAllConfirm: m > 0
+        ? t('summary.closeSharedConfirm', { m: fmtNum(m) })
+        : t('summary.closeSharedConfirmBare'),
+      closeOneDone: (closed) => t('summary.closeOneSharedDone', { n: fmtNum(Number(closed)) }),
+      closeAllDone: (closed) => t('summary.closeSharedDone', { n: fmtNum(Number(closed)) }),
+    }
+  }
+  return {
+    shared: false,
+    title: t('summary.processes'),
+    count: n > 0 ? t('summary.processesCount', { n: fmtNum(n) }) : t('summary.processesNone'),
+    meta: t('summary.processesMeta', { n: fmtNum(n) }),
+    hint: t('summary.processesHint'),
+    closeOne: t('summary.closeOne'),
+    closeOneConfirm: t('summary.closeOneConfirm'),
+    closeOneYes: t('summary.confirm'),
+    closeAll: t('summary.closeProcesses'),
+    closeAllConfirm: t('summary.closeConfirm', { n: fmtNum(n) }),
+    closeOneDone: (closed) => t('summary.closeDone', { n: fmtNum(Number(closed)) }),
+    closeAllDone: (closed) => t('summary.closeDone', { n: fmtNum(Number(closed)) }),
+  }
+}
+
+/**
  * P2 项目列表：把绝对路径缩短到「读者还能分辨」的程度。
  *
  * 为什么不全显示：项目路径动辄 60+ 字符，而卡片一行要放好几个按钮——全显示会挤成

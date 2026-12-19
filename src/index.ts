@@ -50,15 +50,27 @@ import yaml from 'js-yaml'
 import {
   DEFAULT_MCP_SCOPE,
   MCP_SCOPE_MODES,
+  agentIdOf,
   createAgentMounter,
   defaultMaxMcpProcesses,
   normalizeMcpScope,
   recommendMaxMcpProcesses,
   resolveScopeMode,
 } from './scope.js'
-import type { AgentLike, AgentMounter, McpScopeMode, ScopeModeDecision } from './scope.js'
+import type { AgentLike, AgentMounter, AgentMounterDeps, McpScopeMode, ScopeModeDecision } from './scope.js'
+import { combineMounters, createWorkspaceMounter } from './shared-scope.js'
+import type { ToolRegistryLike } from './shared-scope.js'
 import { whenEnvReady } from './env-gate.js'
 import type { EnvGateContext } from './env-gate.js'
+import {
+  IDLE_RECYCLE_DEFAULT_MINUTES,
+  IDLE_RECYCLE_MIN_MINUTES,
+  effectiveIdleRecycleMinutes,
+  isAgentWorking,
+  scanIdleAgent,
+} from './idle-policy.js'
+import { shouldKillOrphanMcp } from './process-cleanup.js'
+import { loadHostModule } from './host-deps.js'
 
 export type { McpScopeMode } from './scope.js'
 
@@ -85,6 +97,19 @@ function isOnDemandMcp(configured: number | undefined): boolean {
   return typeof configured === 'number' && configured === 0
 }
 
+/**
+ * per-workspace 模式的连接上限。
+ *
+ * 自动（未设置 / 负数）不设上限：这个模式下每个**工作区**至多一个连接，工作区数由用户
+ * 自己开出来的项目和 CodeGraph daemon 按需承担，不该沿用 per-agent 的「推荐值一半」把
+ * 第三个工作区静默挡在门外。显式 `0` 保持按需语义，显式正数仍按工作区连接数限制。
+ */
+function sharedMaxMcpProcesses(configured: number | undefined): number {
+  if (isOnDemandMcp(configured)) return 0
+  if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) return Math.floor(configured)
+  return Number.POSITIVE_INFINITY
+}
+
 export interface Config {
   /** 关闭整个插件（不注册路由、不发布提示）。默认开。 */
   enabled?: boolean
@@ -108,12 +133,13 @@ export interface Config {
    * 回落到 defaultPath。关：始终用 defaultPath（「设为默认项目」会把这一项关掉，
    * 因为那是一次显式指定）。
    *
-   * 注意：`mcpScope: 'per-agent'` 生效时本项无意义——那种模式下每个 agent 直连自己的
-   * MCP 进程，没有「跟谁走」这回事（预设值仍原样保留，切回 managed 即恢复）。
+   * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` 时本项无意义——这两种模式下
+   * MCP 连接按 agent 或按工作区直连，没有「跟谁走」这回事（预设值仍原样保留，切回
+   * managed 即恢复）。
    */
   followSession?: boolean
   /**
-   * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**）。
+   * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'`）。
    *
    * - `'managed'`：在 `~/.dsh/cordis.patch.yml` 里维护**一行**托管，cwd 按会话热切换。
    *   时分复用：一台 MCP 服务器同一时刻只服务一个项目，且这行建在**根 scope** 上——
@@ -124,6 +150,12 @@ export interface Config {
    *   语义不再随全局 cwd 漂移、也不再写盘热重载；且**会话目录没有可用索引时该 agent
    *   不挂**（不回落）——于是「没有索引的会话拿不到 codegraph 工具」成了默认行为。
    *   代价是每个已索引会话一个子进程（实测空 Node 基线 ~40MB，见 docs/p0-plan.md）。
+   * - `'per-workspace'`（本地 fork 新增）：按**索引根**共享一个 `dsh-mcp-client` 连接——
+   *   同一工作区的所有会话和子代理（同 cwd 继承）复用同一个 MCP 服务器，不同工作区各自
+   *   一个。没有 `.codegraph/` 索引的会话仍不挂。连接由插件在私有 scope 中持有，工具按
+   *   agent scope 注册，因此工具名仍是 `mcp__codegraph__*`，也不会出现在无关会话里。
+   *   常驻上限在这个模式下按「同时存在的工作区连接数」计，`0` 仍表示按需；未设置（自动）
+   *   不再按推荐值的一半设限，避免会话数/工作区数被默认值悄悄截断。
    *
    * 前提不成立时（宿主没有 agent 事件面 / 存在区块外手工 codegraph 行 / MCP 总开关关闭）
    * 会**退回 managed 并在卡片上说明原因**，不会静默降级——退回后行为与旧版一致（全局
@@ -131,15 +163,16 @@ export interface Config {
    */
   mcpScope?: McpScopeMode
   /**
-   * per-agent 模式下允许常驻的 MCP 子进程上限，三档语义见 `effectiveMaxMcpProcesses`：
-   * 未设置 / `-1` = 自动（本机推荐值的一半）、`0` = 按需（不常驻）、`N > 0` = 上限。
+   * scoped 模式下允许常驻的 MCP 连接上限：未设置 / `-1` = 自动（per-agent 用本机推荐值
+   * 的一半；per-workspace 不设默认上限）、`0` = 按需（不常驻）、`N > 0` = 上限
+   * （per-workspace 按工作区连接数计）。
    */
   maxMcpProcesses?: number
   /** 是否让 AI 写项目描述（默认开）。 */
   summaryAi?: boolean
   /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
   summaryIntervalHours?: number
-  /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。volatile：改完立即生效。 */
+  /** 空闲回收分钟数（默认 60，最低 5，0 = 关闭回收；按 agent 是否在工作计时）。volatile：改完立即生效。 */
   idleRecycleMinutes?: number
   /**
    * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。
@@ -229,10 +262,11 @@ export const Config: z = z.object({
   mcpIntegration: z.boolean().default(true).volatile(),
   /** 托管行 cwd 是否跟随活动会话。默认开。 */
   followSession: z.boolean().default(true).volatile(),
-  /** MCP 挂载模式（`managed` / `per-agent`）。默认 `per-agent`（见 DEFAULT_MCP_SCOPE）。 */
+  /** MCP 挂载模式（`managed` / `per-agent` / `per-workspace`）。默认 `per-agent`（见 DEFAULT_MCP_SCOPE）。 */
   mcpScope: z.string().default(DEFAULT_MCP_SCOPE).volatile(),
   /**
-   * 常驻 MCP 子进程数。三档语义（见 `effectiveMaxMcpProcesses`）：
+   * 常驻 MCP 连接上限。三档语义（per-agent 见 `effectiveMaxMcpProcesses`；
+   * per-workspace 见 `sharedMaxMcpProcesses`）：
    *   · 未设置 / `-1` → 自动，本机推荐值的一半（界面上直接显示这个数字）；
    *   · `0` → 按需：不常驻，工具每次调用临时起 `codegraph` CLI、用完退出；
    *   · `N > 0` → 常驻 N 个上限。
@@ -251,12 +285,12 @@ export const Config: z = z.object({
   /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
   summaryIntervalHours: z.natural().default(24),
   /**
-   * 空闲回收：超过 N 分钟没用到 codegraph 工具，就释放该会话的 MCP 进程。
-   *
-   * 默认 60 分钟，**最低 30**（回收集得太勤反而会因为反复 spawn+握手把体验弄差）。
-   * `0` = 关闭回收，进程常驻到会话结束。
+   * 空闲回收：agent 停止工作（idle）且空闲 N 分钟后，释放该会话的 codegraph 挂载；
+   * 仍在工作（running）的会话不回收。默认 60 分钟，最低 5 分钟（有工作态检测后，
+   * 不再需要用长 TTL 兜住「长时间在工作但没再用工具」的会话）。
+   * `0` = 关闭回收，挂载常驻到会话结束。
    */
-  idleRecycleMinutes: z.natural().default(60).volatile(),
+  idleRecycleMinutes: z.natural().default(IDLE_RECYCLE_DEFAULT_MINUTES).volatile(),
   /** codegraph CLI 命令，默认 `codegraph`。 */
   command: z.string().default('codegraph'),
   /** 查询类命令超时毫秒数，默认 60000。 */
@@ -1516,8 +1550,8 @@ export function syncManagedMcpRow(lines: string[], decision: McpSyncDecision): M
         indexed,
         indexState: state,
         note: suspended || dryRun
-          ? 'per-agent 模式生效：全局 codegraph 行已挂起（disabled: true）；切回 managed 会自动恢复'
-          : 'per-agent 模式生效：即将挂起全局 codegraph 行（disabled: true），切回 managed 会自动恢复',
+          ? '隔离模式（per-agent / per-workspace）生效：全局 codegraph 行已挂起（disabled: true）；切回 managed 会自动恢复'
+          : '隔离模式（per-agent / per-workspace）生效：即将挂起全局 codegraph 行（disabled: true），切回 managed 会自动恢复',
       }
     } else {
       // 切回 managed：先把上次挂起的行还原（只认本插件写下的标记——用户自己停用的
@@ -1571,9 +1605,9 @@ export function syncManagedMcpRow(lines: string[], decision: McpSyncDecision): M
         if (!dryRun) {
           replacements.push({ kind: 'block', range: ownRange, text: renderBlockLines(ownRange, ownRows.filter((row) => !isCodegraphServerRow(row)), carriageReturn, ownRange.end >= lines.length) })
         }
-        status = { mode: 'none', indexed, indexState: state, note: 'per-agent 模式生效：已撤销本插件托管行（切回 managed 会自动重新托管）' }
+        status = { mode: 'none', indexed, indexState: state, note: '隔离模式（per-agent / per-workspace）生效：已撤销本插件托管行（切回 managed 会自动重新托管）' }
       } else {
-        status = { mode: 'none', indexed, indexState: state, note: 'per-agent 模式生效：全局托管行未启用' }
+        status = { mode: 'none', indexed, indexState: state, note: '隔离模式（per-agent / per-workspace）生效：全局托管行未启用' }
       }
     } else if (!decision.manageEnabled) {
       if (ownRowIndex !== -1 && ownRange) {
@@ -2825,17 +2859,20 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * 杀掉「父进程已消失」的 MCP 进程，返回被杀的 PID。
+ * 杀掉「父进程已消失」的 MCP **代理**进程，返回被杀的 PID。
  *
  * 判据只有一条：**父进程不存在**。活着的会话一定有一个活着的客户端进程当父；
  * 父没了就说明没有任何客户端能再连上它（stdio 管道另一端已断），它只是还在占内存。
  * 这条判据刻意保守——宁可漏杀，也不误杀正在被使用的进程。
+ *
+ * 注意：`serve --mcp --path <root>` 的 CodeGraph daemon 是 detached 启动的，ppid=1 是
+ * 设计；它由 CodeGraph 自己按客户端数/空闲超时退出，不归这里清理（否则在测试或第二个
+ * 宿主里会误杀正在服务的 daemon，见 process-cleanup.ts）。
  */
 async function killOrphanMcpProcesses(log: (message: string) => void): Promise<number[]> {
   const killed: number[] = []
   for (const proc of await listCodegraphMcpProcesses()) {
-    if (proc.pid === process.pid) continue
-    if (isProcessAlive(proc.ppid)) continue
+    if (!shouldKillOrphanMcp(proc, process.pid, isProcessAlive)) continue
     try {
       process.kill(proc.pid, 'SIGKILL')
       killed.push(proc.pid)
@@ -3266,6 +3303,19 @@ function makeRoutes(
       return false
     }
     return true
+  }
+
+  /**
+   * 当前挂载快照：mounts 是「已挂上工具的 agent 数」，connections 是「实际常驻的 MCP
+   * 连接数」（per-agent 等于挂载数；per-workspace 按索引根计，通常小于 mounts）。
+   */
+  const mounterSnapshot = (): { mounts: number; connections: number } => {
+    const mounter = agentScope()?.mounter
+    const records = mounter?.records?.() ?? []
+    return {
+      mounts: records.filter((record) => record.mounted).length,
+      connections: mounter?.processCount?.() ?? 0,
+    }
   }
 
   /**
@@ -3881,7 +3931,7 @@ function makeRoutes(
             follow: true,
             mcpScope: DEFAULT_MCP_SCOPE,
             maxMcpProcesses: -1,
-            idleRecycleMinutes: 60,
+            idleRecycleMinutes: IDLE_RECYCLE_DEFAULT_MINUTES,
           }
           // 卡片关心的是「托管行实际用哪个目录」：indexState 一律针对生效路径，
           // defaultPath 只是跟随关闭/会话目录无索引时的回落值。
@@ -3891,7 +3941,7 @@ function makeRoutes(
           // describeMcpToolState 的注释——CG69 现场两份各自正确的字段被读成「已托管」）。
           const mcp = snapshotMcpStatus(cli.command, rt, mcpPatchFile())
           const effectiveScope = rt?.scopeDecision?.mode ?? current.mcpScope
-          const mounts = rt?.mounter?.liveCount() ?? 0
+          const { mounts, connections } = mounterSnapshot()
           writeJson(res, 200, {
             ok: true,
             defaultPath: current.defaultPath,
@@ -3909,9 +3959,11 @@ function makeRoutes(
             mcpScope: current.mcpScope,
             effectiveMcpScope: effectiveScope,
             mcpScopeReason: rt?.scopeDecision?.reason,
-            /** per-agent 已挂载的 agent 数（仅 per-agent 模式有意义，卡片显示进度/台账）。 */
+            /** 已挂上工具的 agent 数（per-agent 下每个 agent 一个进程；per-workspace 下共享连接）。 */
             agentMounts: mounts,
-            /** 常驻子进程上限的**生效值**（用户显式值，或「本机推荐值的一半」）。 */
+            /** per-workspace 模式下当前活跃的工作区连接数；其它模式为 0。 */
+            sharedConnections: connections,
+            /** 常驻上限的**生效值**（per-agent 用显式值或「本机推荐值的一半」；状态仅供卡片提示）。 */
             maxMcpProcesses: effectiveMaxMcpProcesses(current.maxMcpProcesses),
             /** 用户在设置里显式填的值；-1 = 未设置（走自动）。 */
             maxMcpProcessesConfigured: typeof current.maxMcpProcesses === 'number'
@@ -3922,7 +3974,7 @@ function makeRoutes(
             /** 空闲回收分钟数（0 = 关闭回收）。 */
             idleRecycleMinutes: current.idleRecycleMinutes,
             /** 该设置的下限（界面据此限制输入）。 */
-            idleRecycleMinMinutes: 30,
+            idleRecycleMinMinutes: IDLE_RECYCLE_MIN_MINUTES,
             /** 按本机配置算出的推荐上限，界面用它做「推荐最多 N 个」的提示。 */
             recommendedMaxMcpProcesses: recommendMaxMcpProcesses(cpus().length, freemem()),
             /**
@@ -3953,7 +4005,7 @@ function makeRoutes(
              * 按会话挂的（per-agent）或全局共享的（managed），但**两种情况下它都可能
              * 是 0**，而「托管行看起来在」是最容易让人以为工具也在的那种状态。
              */
-            mcpTools: describeMcpToolState({ status: mcp, mode: effectiveScope, mounts }),
+            mcpTools: describeMcpToolState({ status: mcp, mode: effectiveScope, mounts, connections }),
           })
           return
         }
@@ -4028,7 +4080,8 @@ function makeRoutes(
           mcpTools: describeMcpToolState({
             status: outcome.status,
             mode: rt.scopeDecision?.mode ?? outcome.current.mcpScope,
-            mounts: rt.mounter?.liveCount() ?? 0,
+            mounts: mounterSnapshot().mounts,
+            connections: mounterSnapshot().connections,
           }),
         })
       },
@@ -4112,10 +4165,11 @@ function makeRoutes(
           patch.maxMcpProcesses = value
         }
         if (body.idleRecycleMinutes !== undefined) {
-          // 0 = 关闭回收；否则最低 30（低于这个值反复 spawn+握手比常驻更费时间）。
+          // 0 = 关闭回收；否则最低 5（有工作态检测后，短 TTL 不会误回收长任务）。
           const value = body.idleRecycleMinutes
-          if (typeof value !== 'number' || !Number.isInteger(value) || (value !== 0 && value < 30)) {
-            writeJson(res, 400, { error: 'idleRecycleMinutes 必须是 0（关闭）或不小于 30 的整数' })
+          if (typeof value !== 'number' || !Number.isInteger(value) || (value !== 0 && value < IDLE_RECYCLE_MIN_MINUTES)) {
+            writeJson(res, 400, { error: 'idleRecycleMinutes 必须是 0（关闭）或不小于 '
+              + IDLE_RECYCLE_MIN_MINUTES + ' 的整数' })
             return
           }
           patch.idleRecycleMinutes = value
@@ -4167,7 +4221,8 @@ function makeRoutes(
           mcpTools: describeMcpToolState({
             status: outcome.status,
             mode: decision?.mode ?? outcome.current.mcpScope,
-            mounts: rt.mounter?.liveCount() ?? 0,
+            mounts: mounterSnapshot().mounts,
+            connections: mounterSnapshot().connections,
           }),
         })
       },
@@ -4528,7 +4583,7 @@ function makeRoutes(
       kind: 'exact',
       path: '/api/dsh-codegraph/summary/processes',
       handler: async (req, res) => {
-        // 「这个项目现在有几个 MCP 子进程」——纯只读，数据来自 per-agent 挂载台账。
+        // 「这个项目现在有几个 MCP 子进程」——纯只读，按 agent 挂载台账统计。
         // `path` 省略时统计全部（管理页用）；给了就只数 root 匹配的那些。
         if (!guard(req, res, 'GET')) return
         const params = queryString(req.url)
@@ -4538,10 +4593,13 @@ function makeRoutes(
         const matches = records.filter((record) => record.mounted === true
           && (target === ''
             || (typeof record.root === 'string' && record.root.toLowerCase() === target.toLowerCase())))
+        const mounter = scope?.mounter
         writeJson(res, 200, {
           ok: true,
           path: target,
-          processes: matches.length,
+          // per-workspace：同一索引根的多个会话共享一个连接，按连接数报；per-agent 仍然
+          // 每个挂载一个进程。processCount 缺省时回落到匹配到的挂载记录数。
+          processes: mounter?.processCount?.(target) ?? matches.length,
           agents: matches.map((record) => ({ id: record.id, cwd: record.cwd ?? null, at: record.at })),
           mode: scope?.decision?.mode ?? 'managed',
         })
@@ -4567,7 +4625,7 @@ function makeRoutes(
         }
         const mounter = agentScope()?.mounter
         if (mounter === undefined || typeof mounter.detachByRoot !== 'function') {
-          writeJson(res, 409, { error: '当前不是 per-agent 模式（managed 下没有按项目独立的进程）' })
+          writeJson(res, 409, { error: '当前不是 per-agent / per-workspace 模式（managed 下没有按项目独立的进程）' })
           return
         }
         if (agentId !== '') {
@@ -4583,7 +4641,7 @@ function makeRoutes(
       kind: 'exact',
       path: '/api/dsh-codegraph/agents',
       handler: async (req, res) => {
-        // P0：per-agent MCP 挂载台账（只读）。回答的是「每个 agent 到底挂上了没、挂在哪个
+        // scoped MCP 挂载台账（只读）：per-agent / per-workspace 共用。回答的是「每个 agent 到底挂上了没、挂在哪个
         // 目录、为什么没挂」——没这个界面时，per-agent 出问题只能靠翻宿主日志。
         if (!guard(req, res, 'GET')) return
         const rt = runtime()
@@ -4597,8 +4655,10 @@ function makeRoutes(
           requested: rt?.current.mcpScope ?? DEFAULT_MCP_SCOPE,
           fallback: decision !== undefined && rt !== undefined && decision.mode !== rt.current.mcpScope,
           mounted: records.filter((record) => record.mounted).length,
-          // 已挂 fiber 数：正常应等于 mounted；不等说明有 fiber 没回收（记录与实例不一致）。
+          // 已挂 fiber 数（= 活跃连接数）：per-agent 下正常应等于 mounted；per-workspace 下
+          // 一个工作区一条，所以会小于 mounted。
           live: agentScope()?.mounter?.liveCount() ?? 0,
+          connections: agentScope()?.mounter?.processCount?.() ?? 0,
           agents: records,
         })
       },
@@ -4631,16 +4691,17 @@ function snapshotMcpStatus(command: string, rt: RuntimeSync | undefined, patchFi
   // P0：per-agent 生效时盘上就是「已挂起」，快照必须报同一件事，否则卡片会显示
   // 「已在托管」而实际服务器没挂（诊断包也会给出错误的下一步）。
   const perAgent = rt?.scopeDecision?.mode === 'per-agent'
+  const perWorkspace = rt?.scopeDecision?.mode === 'per-workspace'
   const status = syncManagedMcpRow(lines, {
     serverName: MCP_SERVER_NAME,
     command,
     targetCwd: effectiveProjectPath(rt),
     manageEnabled: current.manage,
-    suspendGlobal: perAgent,
+    suspendGlobal: perAgent || perWorkspace,
     dryRun: true,
   }).status
   // 空态自证：托管行为空时 note 要说清「为什么空 / 下一步」（见 withEmptyStateNote）。
-  return withEmptyStateNote(status, { perAgent, manageEnabled: current.manage, lines })
+  return withEmptyStateNote(status, { perAgent, perWorkspace, manageEnabled: current.manage, lines })
 }
 
 /**
@@ -4666,7 +4727,7 @@ function snapshotMcpStatus(command: string, rt: RuntimeSync | undefined, patchFi
  */
 export function withEmptyStateNote(
   status: McpSyncStatus,
-  input: { perAgent: boolean; manageEnabled: boolean; lines: readonly string[] },
+  input: { perAgent: boolean; perWorkspace?: boolean; manageEnabled: boolean; lines: readonly string[] },
 ): McpSyncStatus {
   if (status.mode !== 'none') return status
   if (!input.manageEnabled) return status
@@ -4677,6 +4738,9 @@ export function withEmptyStateNote(
   if (ownParsed?.error !== undefined) return status
   if (input.perAgent) {
     return { ...status, note: 'per-agent 模式生效中，托管行已挂起（工具按 agent 挂载）' }
+  }
+  if (input.perWorkspace === true) {
+    return { ...status, note: 'per-workspace 模式生效中，托管行已挂起（同一工作区的会话与子代理共享一个 MCP 连接）' }
   }
   if (ownParsed !== undefined && ownParsed.rows.length === 0 && !status.indexed) {
     return { ...status, note: '没有已索引的默认项目，托管行为空——把当前项目设为默认项目后会自动写入' }
@@ -4717,8 +4781,24 @@ export function describeMcpToolState(input: {
   mode: McpScopeMode
   /** per-agent 已挂载的 agent 数。 */
   mounts: number
+  /** per-workspace 模式下的活跃连接数（每个索引根一个）。 */
+  connections?: number
 }): McpToolState {
-  const { status, mode, mounts } = input
+  const { status, mode, mounts, connections } = input
+  if (mode === 'per-workspace') {
+    if (mounts > 0) {
+      return {
+        tools: 1,
+        reason: `per-workspace 生效中：${mounts} 个会话共享 ${Math.max(connections ?? 1, 1)} 个按索引根挂载的 MCP 连接（同一工作区的会话与子代理复用；没有 .codegraph/ 索引的会话按设计不挂）`,
+      }
+    }
+    return {
+      tools: 0,
+      reason: 'per-workspace 生效中，但当前没有任何会话挂上按工作区共享的 MCP 连接（还没有已索引的会话，或会话尚未创建）'
+        + '；刚切换模式时补挂是异步的，稍后再刷新一次',
+      nextStep: '在已索引的项目里开一个会话；或在该项目上点「设为默认项目」再开新会话',
+    }
+  }
   if (mode === 'per-agent') {
     if (mounts > 0) {
       return {
@@ -4929,8 +5009,63 @@ const plugin = definePlugin<Config>({
      */
     let maxMcpProcessesNow: number | undefined = config.maxMcpProcesses
     /** 空闲回收分钟数的镜像：与 `maxMcpProcessesNow` 同源，每次解析后刷新。 */
-    let idleRecycleNow: number = typeof config.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : 60
+    let idleRecycleNow: number = typeof config.idleRecycleMinutes === 'number'
+      ? config.idleRecycleMinutes
+      : IDLE_RECYCLE_DEFAULT_MINUTES
     const getMounter = (): AgentMounter | undefined => mounter
+
+    /**
+     * 空闲回收的两个状态表（按 agent id）：
+     * - idleSince：最近一次进入空闲（agent 停止工作）的时刻；running 时清掉，不计时；
+     * - idleReclaimed：因空闲被释放过挂载的 agent，下一次唤醒时自动重挂。
+     */
+    const idleSince = new Map<string, number>()
+    const idleReclaimed = new Set<string>()
+
+    /** 读活的 agent；拿不到（服务缺席 / 已 dispose）返回 undefined，不抛。 */
+    const readHostAgent = (sessionId: string): AgentLike | undefined => {
+      if (sessionId === '') return undefined
+      try {
+        const service = (ctx as unknown as { get?(name: string): unknown }).get?.('agents') as
+          { get?: (id: string) => unknown } | undefined
+        const agent = service?.get?.(sessionId)
+        return agent !== null && typeof agent === 'object' ? agent as AgentLike : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 每次真正调用 mounter.attach 后记一次基准：工作中的 agent 没有空闲起点；
+     * 空闲中的 agent 从挂载这一刻起算（不能用很久以前的历史 idle 时刻，否则刚挂上
+     * 就会被回收）。同时清掉旧的「已被空闲回收」标记。
+     */
+    const noteMountClock = (agent: AgentLike): void => {
+      const id = agentIdOf(agent)
+      if (id === undefined) return
+      idleReclaimed.delete(id)
+      if (isAgentWorking(agent)) idleSince.delete(id)
+      else idleSince.set(id, Date.now())
+    }
+
+    /**
+     * 被空闲回收过的会话被唤醒时，按当时的规则重挂。
+     * 不只依赖 user/message：后台子任务返回、自动续跑等唤醒只有 agent/status 会变 running；
+     * 这两种入口都会进来，标记保证只触发一次。
+     */
+    const requestIdleReattach = (sessionId: string, agent: AgentLike | undefined, trigger: string): void => {
+      if (sessionId === '' || !idleReclaimed.has(sessionId)) return
+      const target = agent ?? readHostAgent(sessionId)
+      if (target === undefined) return
+      idleReclaimed.delete(sessionId)
+      whenEnvReady(ctx as unknown as EnvGateContext, () => {
+        const mounter = getMounter()
+        if (mounter === undefined) return
+        mounter.attach(target, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
+        noteMountClock(target)
+        console.log('[dsh-codegraph] 空闲回收后重新挂载（' + trigger + '）：' + sessionId)
+      })
+    }
 
     /**
      * 读 agent 服务；拿不到（含「提供者还没 ACTIVE」）一律返回 undefined，不抛。
@@ -4958,28 +5093,46 @@ const plugin = definePlugin<Config>({
     }
     let agentEventsAvailable = readAgentSurface() !== undefined
 
-    mounter = createAgentMounter({
+    const readToolsService = (): ToolRegistryLike | undefined => {
+      const context = ctx as unknown as { get?(name: string): unknown }
+      try {
+        const service = context.get?.('tools') as Partial<ToolRegistryLike> | undefined
+        return service !== undefined && typeof service.getAll === 'function'
+          ? service as ToolRegistryLike
+          : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const mounterDeps: AgentMounterDeps = {
       // 可选依赖：宿主没装 dsh-mcp-client 时 undefined（走 managed 的宿主本来也就没有它）。
-      // 用变量式 specifier 而不是字面量 import()，让打包器别把它内联进产物——
-      // 这个包在本包的 peerDependenciesMeta 里是 optional。
-      //
       // **必须是宿主那一份**（不是「随便一份」）：`dsh-mcp-client` 的 serverName 占用、
-      // 工具注册、scope 判定都经 `dsh-scope` 的 `kScope`，而那是**模块内局部 Symbol**
-      // （`dsh-scope/lib/index.js:229`）。解析到第二份 dsh-scope 副本时，所有 `scopeOf()`
-      // 都返回 undefined，per-agent 隔离会**静默退化成「都算根 scope」**——两个 agent
-      // 抢同一个 serverName，第二个必失败。实测本仓库的链接（plugins → 运行时 store）
-      // 两侧解析到同一个文件；`scripts/link-dsh-runtime.mjs` 负责维持这件事，所以
-      // 加依赖后必须重跑它（它按目录里已存在的包名遍历）。
-      loadClient: async () => {
-        try {
-          const specifier = '@deepseek-ai/dsh-mcp-client'
-          return await import(specifier)
-        } catch (error) {
-          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-mcp-client 失败（per-agent 不可用，可切回 managed）：'
-            + (error instanceof Error ? error.message : String(error)))
-          return undefined
+      // 工具注册、scope 判定都经 `dsh-scope` 的 `kScope`，而那是**模块内局部 Symbol**。
+      // 解析到第二份 dsh-scope 副本时，所有 `scopeOf()` 都返回 undefined，隔离会**静默
+      // 退化成「都算根 scope」**。桌面版 DSH 的包在 app.asar 里，裸 import 会落到仓库旧
+      // devDependency；`host-deps.ts` 显式解析宿主路径（DSH_INSTALL_DIR / resourcesPath /
+      // argv）并 import 同一份文件 URL，保证与宿主 mcp-client 共用模块实例。宿主路径不可用
+      // 时（纯 Node 开发/测试）才回退裸 import，并逐次告警一次。
+      loadClient: (() => {
+        let warned = false
+        return async () => {
+          try {
+            const loaded = await loadHostModule('@deepseek-ai/dsh-mcp-client', {
+              onWarn: (message) => {
+                if (warned) return
+                warned = true
+                console.warn(message)
+              },
+            })
+            return loaded.module
+          } catch (error) {
+            console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-mcp-client 失败（agent 级 MCP 挂载不可用，可切回 managed）：'
+              + (error instanceof Error ? error.message : String(error)))
+            return undefined
+          }
         }
-      },
+      })(),
       serverName: MCP_SERVER_NAME,
       command,
       cliAvailable: () => cliProbeState.available,
@@ -4988,7 +5141,40 @@ const plugin = definePlugin<Config>({
       // volatile：每次挂载现读当前设置，改完不用重挂插件就生效。
       maxMounts: () => effectiveMaxMcpProcesses(maxMcpProcessesNow),
       logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
+    }
+
+    const perAgentMounter = createAgentMounter(mounterDeps)
+    /**
+     * 按工作区共享的挂载器。依赖 `@deepseek-ai/dsh-scope` 的 createScope 建立私有 scope；
+     * 与 mcp-client 一样用变量式 import，让未装可选依赖的宿主仍能加载本插件（共享模式不可用
+     * 时会给出挂载失败原因，不会影响 managed / per-agent）。
+     */
+    const workspaceMounter = createWorkspaceMounter({
+      ...mounterDeps,
+      maxMounts: () => sharedMaxMcpProcesses(maxMcpProcessesNow),
+      hostContext: ctx,
+      loadScope: (() => {
+        let warned = false
+        return async () => {
+          try {
+            const loaded = await loadHostModule('@deepseek-ai/dsh-scope', {
+              onWarn: (message) => {
+                if (warned) return
+                warned = true
+                console.warn(message)
+              },
+            })
+            return loaded.module
+          } catch (error) {
+            console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-scope 失败（per-workspace 不可用）：'
+              + (error instanceof Error ? error.message : String(error)))
+            return undefined
+          }
+        }
+      })(),
+      getTools: readToolsService,
     })
+    mounter = combineMounters(perAgentMounter, workspaceMounter)
 
     /**
      * agent 事件接线。刻意**不 await**挂载：agent/created 是 serial 派发
@@ -5013,13 +5199,42 @@ const plugin = definePlugin<Config>({
         // env 的同步预注入必须先于 per-agent 子进程 spawn（射程与实测边界见 env-gate.ts）。
         whenEnvReady(ctx as unknown as EnvGateContext, () => {
           mounter.attach(agent, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
+          noteMountClock(agent)
         })
       })
       on.call(ctx, 'agent/disposed', (...args: unknown[]) => {
         const agent = (args[0] as { agent?: AgentLike } | undefined)?.agent
         if (agent === undefined) return
         getMounter()?.detach(agent)
+        const id = agentIdOf(agent)
+        if (id !== undefined) {
+          idleSince.delete(id)
+          idleReclaimed.delete(id)
+        }
       })
+      // 工作态：running 不回收，只有 idle 才开始计时；running 同时可能意味着被回收的
+      // 会话被后台子任务/自动续跑唤醒（不只用户消息），在这里补重挂。
+      try {
+        on.call(ctx, 'agent/status', (...args: unknown[]) => {
+          const payload = args[0] as { agent?: AgentLike; status?: unknown } | undefined
+          const agent = payload?.agent
+          if (agent === undefined) return
+          const id = agentIdOf(agent)
+          if (id === undefined) return
+          const working = typeof payload?.status === 'string'
+            ? payload.status === 'running'
+            : isAgentWorking(agent)
+          if (working) {
+            idleSince.delete(id)
+            requestIdleReattach(id, agent, 'agent/status=running')
+          } else {
+            idleSince.set(id, Date.now())
+          }
+        })
+      } catch (error) {
+        console.warn('[dsh-codegraph] 订阅 agent/status 失败（空闲回收退化为轮询，用户消息仍可重挂）：'
+          + (error instanceof Error ? error.message : String(error)))
+      }
     } catch (error) {
       agentEventsAvailable = false
       console.warn('[dsh-codegraph] agent 事件订阅失败（per-agent 模式不可用，保持 managed）：'
@@ -5322,15 +5537,13 @@ const plugin = definePlugin<Config>({
     /* ================== 空闲回收（MCP 进程） ================== */
 
     /**
-     * agent id → 最后一次真正用到 codegraph 工具的时刻。
+     * 被回收过的会话又发消息了 → 立即尝试重挂。
      *
-     * 常驻进程要把整个索引装进内存，占用量远高于空 Node 基线——所以「不用了就把
-     * 内存还回去」比任何时候都重要。
+     * 主路径是 agent/status 变 running（连后台唤醒也覆盖）；user/message 通常更早，
+     * 两个入口都调用 requestIdleReattach，标记保证只触发一次。时序代价：这条事件与
+     * 宿主组装工具列表谁先谁后不由插件决定，所以**这一回合**模型可能仍看不到
+     * codegraph 工具，下一条消息才恢复；不做「假装工具还在」的假象。
      */
-    const lastCodegraphUse = new Map<string, number>()
-    /** 被空闲回收过的 agent id：下次它发消息时要按当时的规则重新挂上。 */
-    const idleReclaimed = new Set<string>()
-
     ctx.effect(() => {
       const on = (ctx as unknown as { on?(name: string, listener: (...args: unknown[]) => unknown): unknown }).on
       if (typeof on !== 'function') return () => {}
@@ -5340,39 +5553,12 @@ const plugin = definePlugin<Config>({
           const session = args[0] as { id?: unknown } | undefined
           const sessionId = typeof session?.id === 'string' ? session.id : ''
           if (sessionId === '') return
-          const event = args[1] as { type?: unknown; data?: { name?: unknown } } | undefined
-          if (event === null || typeof event !== 'object') return
-
-          // 「用过」的判据：MCP 工具叫 `mcp__codegraph__*`，按需档的原生工具叫
-          // `codegraph_*`——两种都要算，否则切到按需档后回收计时永远不动。
-          if (event.type === 'tool/call') {
-            const name = typeof event.data?.name === 'string' ? event.data.name : ''
-            if (name.startsWith('mcp__codegraph__') || name.startsWith('codegraph_')) {
-              lastCodegraphUse.set(sessionId, Date.now())
-            }
-            return
-          }
-
-          // 被回收过的会话又发消息了 → 按**当时的规则**重新挂。
-          //
-          // 时序代价：这条事件与「宿主组装工具列表」谁先谁后不由插件决定，所以**本回合**
-          // 模型可能仍看不到 codegraph 工具，下一条消息才恢复。这是空闲回收的固有代价，
-          // 不做「假装工具还在」的假象。
-          if (event.type !== 'user/message') return
-          if (!idleReclaimed.has(sessionId)) return
-          idleReclaimed.delete(sessionId)
-          const agents = getHostService('agents') as { get?(id: string): unknown } | undefined
-          const agent = agents?.get?.(sessionId)
-          if (agent === undefined || agent === null) return
-          whenEnvReady(ctx as unknown as EnvGateContext, () => {
-            const mounter = getMounter()
-            if (mounter === undefined) return
-            mounter.attach(agent as AgentLike, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
-            console.log('[dsh-codegraph] 空闲回收后重新挂载：' + sessionId)
-          })
+          const event = args[1] as { type?: unknown } | undefined
+          if (event === null || typeof event !== 'object' || event.type !== 'user/message') return
+          requestIdleReattach(sessionId, undefined, 'user/message')
         })
       } catch (error) {
-        console.warn('[dsh-codegraph] 订阅 session/event 失败（空闲回收不可用）：'
+        console.warn('[dsh-codegraph] 订阅 session/event 失败（用户消息触发的冗余重挂不可用；agent/status 唤醒重挂仍生效）：'
           + (error instanceof Error ? error.message : String(error)))
         return () => {}
       }
@@ -5382,31 +5568,47 @@ const plugin = definePlugin<Config>({
     })
 
     /**
-     * 每分钟扫一次挂载表，回收「超过 N 分钟没用过」的会话。
+     * 每 30 秒扫一次挂载表，回收「已停止工作（idle）且空闲超过 N 分钟」的会话。
      *
-     * 一分钟一轮是**检查频率**，真正多久回收由 `idleRecycleNow` 决定（默认 60 分钟，
-     * 最低 30）。检查本身只遍历几十条记录，开销可以忽略。
+     * 工作态取宿主公开的 agent.status（running / idle），不再用「最后一次 codegraph
+     * 工具调用」：长任务中间可能几小时没用工具，但 agent 一直在工作。只有 running → idle
+     * 后空闲起点才开始计时。默认 60 分钟，最低 5 分钟（有工作态检测后无需靠长 TTL
+     * 兜底）。检查只遍历几十条记录，开销可以忽略。
      */
     ctx.effect(() => {
       const timer = setInterval(() => {
-        // 0 = 关闭回收；其它值下限 30——低于 30 反复 spawn+握手比常驻更费时间。
-        const minutes = idleRecycleNow === 0 ? 0 : Math.max(30, Number(idleRecycleNow) || 60)
+        const minutes = effectiveIdleRecycleMinutes(idleRecycleNow)
         if (minutes === 0) return
         const mounter = getMounter()
         if (mounter === undefined) return
         const now = Date.now()
         for (const record of mounter.records()) {
           if (record.mounted !== true) continue
-          // 从没用过时按「挂载时刻」起算，刚挂上的不会立刻被回收。
-          const last = Math.max(lastCodegraphUse.get(record.id) ?? 0, record.at)
-          if (now - last < minutes * 60_000) continue
-          if (!mounter.detachByAgentId(record.id)) continue
+          const agent = readHostAgent(record.id)
+          const decision = scanIdleAgent({
+            working: agent !== undefined && isAgentWorking(agent),
+            idleSince: idleSince.get(record.id),
+            now,
+            thresholdMinutes: minutes,
+          })
+          if (decision.kind === 'working') {
+            idleSince.delete(record.id)
+            continue
+          }
+          idleSince.set(record.id, decision.idleSince)
+          if (decision.kind !== 'reclaim') continue
+          // 共享挂载器保留工具代理、只释放连接引用（避免下一回合首步工具表出现空窗）；
+          // per-agent 未实现 reclaimIdleByAgentId，回退到原来的直接 detach。
+          const reclaimed = typeof mounter.reclaimIdleByAgentId === 'function'
+            ? mounter.reclaimIdleByAgentId(record.id)
+            : mounter.detachByAgentId(record.id)
+          if (!reclaimed) continue
           idleReclaimed.add(record.id)
-          lastCodegraphUse.delete(record.id)
-          console.log('[dsh-codegraph] 空闲回收：' + record.id + ' 已 '
-            + Math.round((now - last) / 60_000) + ' 分钟未用 codegraph，MCP 进程已释放')
+          idleSince.delete(record.id)
+          console.log('[dsh-codegraph] 空闲回收：' + record.id + ' 已停止工作 '
+            + Math.round((now - decision.idleSince) / 60_000) + ' 分钟，已释放该会话的 codegraph MCP 连接（工具代理保留）')
         }
-      }, 60_000)
+      }, 30_000)
       ;(timer as { unref?: () => void }).unref?.()
       return () => clearInterval(timer)
     })
@@ -5441,8 +5643,8 @@ const plugin = definePlugin<Config>({
     })
 
     /**
-     * 模式切换的副作用：per-agent 生效时**已经活着**的 agent 也要补挂（不是只对之后
-     * 创建的 agent 生效），切回 managed 时立刻回收全部 scope 挂载。
+     * 模式切换的副作用：per-agent / per-workspace 生效时**已经活着**的 agent 也要补挂
+     * （不是只对之后创建的 agent 生效），切回 managed 时立刻回收全部 scope 挂载。
      *
      * 只对「模式真的变了」动手：settings/updated 每次都调 sync，而补挂是幂等的但回收不是
      * ——每次都 detachAll 会让 managed 模式下**刚刚**挂上的 agent 被反复拆掉。
@@ -5457,25 +5659,31 @@ const plugin = definePlugin<Config>({
       appliedScopeMode = effective
       const active = getMounter()
       if (active === undefined) return
-      if (effective === 'per-agent') {
-        // 补挂已存在的 agent。用 agent 服务（而不是 sessions）：per-agent 要的是
-        // **活的 agent**（agent.ctx 才有 scope），会话列表里可能含没有 agent 的会话。
-        // 等 env 的同步注入就绪再挂：per-agent 子进程要继承它注入的环境变量。
+      const scoped = effective === 'per-agent' || effective === 'per-workspace'
+      if (scoped) {
+        // 补挂已存在的 agent。用 agent 服务（而不是 sessions）：要的是**活的 agent**
+        // （agent.ctx 才有 scope），会话列表里可能含没有 agent 的会话。
+        // 换 scoped 模式时先把另一种模式的挂载拆掉，避免同一 agent 同时持有两份工具。
+        if (previous === 'per-agent' || previous === 'per-workspace') active.detachAll()
+        // 等 env 的同步注入就绪再挂：scoped MCP 子进程要继承它注入的环境变量。
         whenEnvReady(ctx as unknown as EnvGateContext, () => {
-          // 等待期间模式可能已被改回 managed：过期回调不许再挂。
-          if (appliedScopeMode !== 'per-agent') return
+          // 等待期间模式可能已被改掉：过期回调不许再挂。
+          if (appliedScopeMode !== effective) return
           try {
-            for (const agent of readAgentSurface()?.list?.() ?? []) active.attach(agent, wanted)
+            for (const agent of readAgentSurface()?.list?.() ?? []) {
+              active.attach(agent, effective)
+              noteMountClock(agent)
+            }
           } catch (error) {
             console.warn('[dsh-codegraph] 补挂已有 agent 失败（之后新建的 agent 不受影响）：'
               + (error instanceof Error ? error.message : String(error)))
           }
-          console.log('[dsh-codegraph] per-agent 模式已生效：' + decision.reason)
+          console.log(`[dsh-codegraph] ${effective} 模式已生效：` + decision.reason)
         })
       } else {
         active.detachAll()
-        if (previous === 'per-agent') {
-          console.log('[dsh-codegraph] 已切回 managed，per-agent 挂载已全部回收')
+        if (previous === 'per-agent' || previous === 'per-workspace') {
+          console.log('[dsh-codegraph] 已切回 managed，scoped MCP 挂载已全部回收')
         }
       }
     }
@@ -5799,7 +6007,7 @@ const plugin = definePlugin<Config>({
               : (typeof config?.maxMcpProcesses === 'number' ? config.maxMcpProcesses : -1),
             idleRecycleMinutes: typeof stored?.idleRecycleMinutes === 'number'
               ? stored.idleRecycleMinutes
-              : (typeof config?.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : 60),
+              : (typeof config?.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : IDLE_RECYCLE_DEFAULT_MINUTES),
           }
         }
         const logOutcome = (changed: boolean, status: McpSyncStatus) => {
@@ -5832,7 +6040,7 @@ const plugin = definePlugin<Config>({
             command,
             targetCwd: effectivePath,
             manageEnabled: resolved.manage,
-            suspendGlobal: decision.mode === 'per-agent',
+            suspendGlobal: decision.mode !== 'managed',
           }, patchPath(ctx))
           logOutcome(changed, status)
           // 提示词开关也随这次解析值走：卡片里改完即生效，不用重启宿主。
@@ -5867,7 +6075,9 @@ const plugin = definePlugin<Config>({
         follow: followDefault,
         mcpScope: mcpScopeDefault,
         maxMcpProcesses: typeof config?.maxMcpProcesses === 'number' ? config.maxMcpProcesses : -1,
-        idleRecycleMinutes: typeof config?.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : 60,
+        idleRecycleMinutes: typeof config?.idleRecycleMinutes === 'number'
+          ? config.idleRecycleMinutes
+          : IDLE_RECYCLE_DEFAULT_MINUTES,
       }
       maxMcpProcessesNow = resolved.maxMcpProcesses
       idleRecycleNow = resolved.idleRecycleMinutes
@@ -5909,7 +6119,7 @@ const plugin = definePlugin<Config>({
             command,
             targetCwd: effectivePath,
             manageEnabled: next.manage,
-            suspendGlobal: decision.mode === 'per-agent',
+            suspendGlobal: decision.mode !== 'managed',
           }, patchPath(ctx))
           refreshGuidance()
           return { defaultPath: next.defaultPath, effectivePath, status: result.status, current: next }
@@ -5933,7 +6143,7 @@ const plugin = definePlugin<Config>({
         command,
         targetCwd: resolved.defaultPath,
         manageEnabled: resolved.manage,
-        suspendGlobal: fallbackDecision.mode === 'per-agent',
+        suspendGlobal: fallbackDecision.mode !== 'managed',
       }, patchPath(ctx))
       console.log(`[dsh-codegraph] mcp integration (config fallback): mode=${status.mode}, cwd=${status.cwd ?? '(未托管)'}${changed ? ' (patch updated)' : ''}${status.note ? ' — ' + status.note : ''}`)
       return () => {
