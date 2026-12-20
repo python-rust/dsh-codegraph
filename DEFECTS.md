@@ -182,10 +182,9 @@ README 开发节整块是仓库根相对路径，引用成立。
 单测与静态检查（修复后全绿）：
 
 ```bash
-npx tsc --noEmit -p packages/codegraph/tsconfig.json   # 干净
-npx vitest run packages/codegraph                      # 110 tests / 5 files
-npx vitest run                                         # 全仓 618 tests / 40 files（kit 的 POSIX 收杀测试在内）
-node scripts/client-lint.mjs                           #（在包目录里跑）对 client-src/index.js 跑 tsc --checkJs
+pnpm typecheck                                         # tsc --noEmit + client lint
+pnpm test                                              # vitest（test/**/*.test.ts）
+pnpm build && git diff --exit-code -- lib client.js    # 产物 = 源码闸
 ```
 
 真机 CLI 实测（审计时点标 `实测` 的每条都可这样复跑；本机 `codegraph 1.6.0`）。

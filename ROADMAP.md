@@ -1210,11 +1210,9 @@ query 族的 argv 校验、`CG27`、`CG65` 各若干）。**共同点**：每条
 改完任一项后，本包的最低门槛（当前全绿，见上方「基线」表的 **2026-09-25 复测**行）：
 
 ```bash
-npx tsc --noEmit -p packages/codegraph/tsconfig.json
-npx vitest run packages/codegraph
-npx vitest run                                   # 全仓，防跨包回归
-pnpm -r build && git diff --exit-code -- 'packages/*/client.js' ':(glob)packages/*/lib/**'   # 产物 = 源码闸（CG28）
-node scripts/check-dsh-home.mjs                  # 两条判据：① DSH_HOME 推导只允许一份（CG35，秒级）；② 整轮测试跑在**空的哨兵 home** 上、跑完该目录必须还是空的（CG68 补记，会重跑一整轮 vitest，本机 25s）
+pnpm typecheck
+pnpm test
+pnpm build && git diff --exit-code -- lib client.js   # 产物 = 源码闸（CG28）
 ```
 
 > ⚠️ **`lib/` 那半边必须带 `:(glob)`**——pathspec 的坑、实测命中数与「pre-commit 已正确、CI 未正确」

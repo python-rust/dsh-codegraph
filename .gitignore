@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+.idea/
+
+# 预览与真机验收产物
+.preview/
+.smoke/
+.playwright-mcp/
+.dsh/
+coverage/
+
+# lib/ 与 client.js 是入库构建产物；scripts/lib/ 是共享源码模块，均不忽略

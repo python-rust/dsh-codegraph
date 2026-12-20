@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs'
  *
  * **2026-09-30 隔离引导抽取后的两处变化**（迁移说明）：
  *   1. 隔离正文（临时目录 / 隔离 home / profile 播种 / 补丁比对 / 运行时同源解析）现在只有
- *      一份，住在 [`scripts/lib/live-harness.mjs`](../../../scripts/lib/live-harness.mjs)；
+ *      一份，住在 [`scripts/lib/live-harness.mjs`](../scripts/lib/live-harness.mjs)；
  *      于是这里的断言从「源码里有没有 mkdtemp / cpSync」改成「有没有调用 harness 的对应能力」，
  *      而 **harness 自身的性质由 L0 的 `scripts/test/live-scripts-safety.test.ts` 钉住**（跨包 → L0；
  *      与「defects-ledger.test.ts 管包内 + defects-table.test.ts 管跨包」同一分工）。
@@ -25,13 +25,13 @@ import { readFileSync } from 'node:fs'
  *      命中的是声明、`/未被改动|逐字节/` 命中的是文件头一句注释），本轮把比对补上并改钉
  *      「真的调用了 `verifyRealPatchUnchanged(harness.patch)`」——静态守卫不该能被注释满足。
  */
-const HARNESS_URL = new URL('../../../scripts/lib/live-harness.mjs', import.meta.url)
+const HARNESS_URL = new URL('../scripts/lib/live-harness.mjs', import.meta.url)
 const HARNESS = readFileSync(HARNESS_URL, 'utf8')
 /** 读一个真机脚本的源码。 */
 const src = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
 describe('P0：agent-scope 机制脚本不得碰用户配置与真实仓库', () => {
-  const scopeSrc = src('../../../scripts/verify-codegraph-agent-scope.mjs')
+  const scopeSrc = src('../scripts/verify-codegraph-agent-scope.mjs')
 
   it('只在自己的临时目录里造项目（前缀可识别，不在真实仓库上跑 codegraph init）', () => {
     expect(scopeSrc, '临时目录要走公共引导并带上本脚本原有的前缀').toContain("createTempWorkDir('dsh-cg-agent-scope-')")
@@ -61,7 +61,7 @@ describe('P0：agent-scope 机制脚本不得碰用户配置与真实仓库', ()
 })
 
 describe('P0：agent-integration 集成脚本必须隔离 DSH_HOME（它会挂真插件）', () => {
-  const integrationSrc = src('../../../scripts/verify-codegraph-agent-integration.mjs')
+  const integrationSrc = src('../scripts/verify-codegraph-agent-integration.mjs')
 
   it('挂真插件前就把 DSH_HOME 指向隔离目录', () => {
     // 这个脚本与 agent-scope 的关键区别：它挂的是**真插件**，所以 apply() 会去写
@@ -69,7 +69,7 @@ describe('P0：agent-integration 集成脚本必须隔离 DSH_HOME（它会挂�
     // EPERM 拦下才发现）——所以这条断言必须钉住「隔离赋值发生在 import 插件之前」。
     expect(integrationSrc).toContain('process.env.DSH_HOME = isolatedHome')
     const assignAt = integrationSrc.indexOf('process.env.DSH_HOME = isolatedHome')
-    const importAt = integrationSrc.indexOf("import(pathToFileURL(join(repoRoot, 'packages', 'codegraph', 'lib', 'index.js'))")
+    const importAt = integrationSrc.indexOf("import(pathToFileURL(join(repoRoot, 'lib', 'index.js'))")
     expect(assignAt, '找不到隔离赋值').toBeGreaterThan(-1)
     expect(importAt, '找不到插件 import').toBeGreaterThan(-1)
     expect(assignAt, 'DSH_HOME 必须在 import 插件之前设置').toBeLessThan(importAt)
@@ -100,7 +100,7 @@ describe('P0：agent-integration 集成脚本必须隔离 DSH_HOME（它会挂�
 })
 
 describe('per-agent 检查器：对**正在跑的宿主**，必须只读', () => {
-  const src2 = readFileSync(new URL('../../../scripts/check-codegraph-per-agent.mjs', import.meta.url), 'utf8')
+  const src2 = readFileSync(new URL('../scripts/check-codegraph-per-agent.mjs', import.meta.url), 'utf8')
 
   it('不写任何文件、不发任何写请求', () => {
     // 它对着用户正在用的实例跑，只许读：写配置会改用户状态，而它的职责只是「看」
@@ -143,7 +143,7 @@ describe('per-agent 检查器：对**正在跑的宿主**，必须只读', () =>
 })
 
 describe('CG49：真浏览器 UI 脚本（自起隔离宿主 + 真 Chrome）', () => {
-  const uiSrc = src('../../../scripts/verify-codegraph-client-ui.mjs')
+  const uiSrc = src('../scripts/verify-codegraph-client-ui.mjs')
 
   it('隔离 DSH_HOME，且拷 profile 前先清空目标（CG48 的教训）', () => {
     expect(uiSrc, 'spawn 必须用 harness 的隔离 env').toContain('harness.hostEnv()')
@@ -178,7 +178,7 @@ describe('CG45：两个起真宿主的脚本必须走 harness 的隔离 env，�
   ]
 
   for (const [file, prefix] of SCRIPTS) {
-    const scriptSrc = src(`../../../scripts/${file}`)
+    const scriptSrc = src(`../scripts/${file}`)
 
     it(`${file}：spawn 被测宿主时经 harness 显式传入隔离的 DSH_HOME`, () => {
       // spawn 的 env 必须覆盖 DSH_HOME（否则继承真实值 → 写真实补丁）；

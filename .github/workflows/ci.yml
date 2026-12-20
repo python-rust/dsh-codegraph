@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.30.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+
+      - name: build artifacts must match committed files
+        run: git diff --exit-code -- lib client.js
+
+      - name: windows spawn-heavy suite alone
+        if: runner.os == 'Windows'
+        run: pnpm exec vitest run test/cli-route.test.ts
+
+      - name: tests
+        run: pnpm test
+        env:
+          DSH_SKIP_CLI_ROUTE: ${{ runner.os == 'Windows' && '1' || '' }}

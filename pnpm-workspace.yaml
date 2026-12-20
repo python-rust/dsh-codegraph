@@ -1,0 +1,6 @@
+packages:
+  - .
+
+# 本地开发不装完整的 DSH CLI（真机 smoke 用 scripts/link-dsh-runtime.mjs 链到宿主运行时）。
+overrides:
+  '@deepseek-ai/dsh': link:scripts/dsh-peer-stub

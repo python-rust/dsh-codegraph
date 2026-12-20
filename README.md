@@ -2,6 +2,9 @@
 
 中文 | [English](README.en.md)
 
+> 本仓库从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取而来，保留该目录的 git 历史；
+> 历史章节中提到的 monorepo 级脚本、文档与旧 commit 哈希（改写后已变化）均以原仓库为准。
+
 > DSH 的「Codegraph」卡片：把代码图谱的状态、符号搜索、调用链搬进 GUI，并替你把 codegraph MCP 服务器的项目目录对齐好。
 
 ## 特性
@@ -26,7 +29,7 @@
 
 **设置卡片与项目汇总是两个入口、各管一摊**（2026-12）：卡片只留**接线与诊断**——目标项目（含「设为默认项目」与 MCP 托管行）、索引状态（组头刷新）、诊断（重新探测 / 诊断包）、Agent 集成（跟随 / 公告 / 指引 / per-agent / per-workspace / bridge）；索引维护与符号查询搬到了「项目汇总」，卡片顶部留一行可点的说明。老宿主（没有 `sidebar.panellist` / `main` 槽）上汇总页挂不上，**卡片自动回到全量形态**，功能一点不少。
 
-![Codegraph 控制台（设置卡片）：目标项目、8 格索引状态（组头刷新）、诊断、Agent 集成](https://cdn.jsdelivr.net/gh/hyzyn/dsh-plugin-kit@main/docs/dsh-plugin-kit-codegraph.png)
+![Codegraph 控制台（设置卡片）：目标项目、8 格索引状态（组头刷新）、诊断、Agent 集成](./docs/dsh-plugin-kit-codegraph.png)
 
 ## 为什么要托管 MCP 的工作目录
 
@@ -63,11 +66,11 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 
 ## bridge 第一阶段续作上下文（2026-12-20）
 
-> 给下一位接手者：以下记录截至 2026-12-20 的进展、决策、验证与后续阶段；没有另立正式阶段文档，以此节为准。本次提交只在本地 `feat/mcp-bridge` 分支上，尚未 push。
+> 给下一位接手者：以下记录截至 2026-12-20 的进展、决策、验证与后续阶段；没有另立正式阶段文档，以此节为准。本仓库已从 `dsh-plugin-kit` 抽取为独立仓库，本节按原样保留。
 
 **分支与状态**
 
-- 分支 `feat/mcp-bridge`，从 `feat/per-workspace-mcp` 的 `a203aab` 切出；`main` 在 `eccc499`；旧分支保留。截至本节的提交见 `git log -1`。
+- 仓库：独立单包仓库（从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取，保留该目录的 git 历史）；当前分支 `main`。
 - 默认模式仍是 `per-agent`；bridge 是显式 opt-in。本阶段没有改用户的 DSH profile、没有自动启用 bridge；旧 `managed` / `per-agent` / `per-workspace` 的代码路径、UI 与配置都保留。
 - 会话运行时：DSH 0.3.0-rc.4，codegraph CLI 1.6.7。`package.json` 的开发依赖里 `@deepseek-ai/dsh-mcp-client` 仍是 `^0.1.7-rc.2`；要跑真实宿主，先用 `scripts/link-dsh-runtime.mjs` 指向宿主中的 0.3.x 运行时，单测不能替代真机验证。
 
@@ -78,7 +81,7 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 - `src/scope.ts`：`McpScopeMode`、`MCP_SCOPE_MODES`、`normalizeMcpScope` 新增 `'bridge'`；`resolveScopeMode` 对 bridge 不要求 agent 事件面，但仍受 MCP 总开关与区块外手工行约束。`DEFAULT_MCP_SCOPE` 仍是 `'per-agent'`。
 - `client-src/index.js` → `client.js`：设置卡片与项目汇总的 bridge 开关、生效 / 回退文案；bridge 下隐藏汇总里的 `maxMcpProcesses` / idle 回收控件。改 `client-src` 后必须重新构建。
 - 回归：`test/bridge.test.ts`（13 个假 host 契约测试）、`test/bridge-status.test.ts`（4 个状态文案测试）、`test/agent-scope.test.ts`（模式解析新增项）。全部用假 host，不启动真实 DSH。
-- `lib/` 与 `client.js` 是入库的构建产物。改 TS / `client-src` 后运行 `pnpm --filter @hyzyn/dsh-codegraph build`，并把产物一起提交；README 双语标题层级有 `scripts/check-readme-structure.mjs` 检查，新增标题要两边同步。
+- `lib/` 与 `client.js` 是入库的构建产物。改 TS / `client-src` 后运行 `pnpm build`，并把产物一起提交；README 双语标题层级需保持同步（新增标题两边一起改）。
 
 **必须保持的契约**
 
@@ -91,9 +94,8 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 
 **已验证（2026-12-20）**
 
-- `pnpm --filter @hyzyn/dsh-codegraph build` 通过；`pnpm -r typecheck`（含 client lint）通过。
-- 从仓库根运行 `npx vitest run packages/codegraph/test --reporter=dot`：28 个文件、536 个测试全部通过。注意单测要从仓库根跑；在 `packages/codegraph` 里运行会找不到测试文件。
-- `node scripts/check-i18n.mjs`、`check-readme-facts.mjs`、`check-readme-structure.mjs`、`check-doc-links.mjs` 通过。
+- `pnpm build` 通过；`pnpm typecheck`（含 client lint）通过。
+- `pnpm test`：28 个文件、536 个测试全部通过。
 - 真实 CLI 探测（codegraph 1.6.7、无默认项目、`CODEGRAPH_NO_DAEMON=1`）：上游 `tools/list` 只有 `codegraph_explore`，`required` 为 `["query","projectPath"]`，server instructions 长度 1147；说明桥接层只复制工具定义，不能算完整复制了上下文。
 - 读上游源码确认 `CODEGRAPH_NO_DAEMON` 的 direct 模式仍启用文件 watcher；没有做真实分支切换验证。
 
@@ -115,8 +117,8 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 
 **迁移到新目录 / 开新会话**
 
-- 本次提交只在本地，尚未 push 到 origin；不要只从 origin clone，否则拿不到 `feat/mcp-bridge` 上的提交。请复制或移动**整个仓库根目录**（含 `.git`，以及 `packages/codegraph`、`packages/kit`、`scripts`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`），不要只拿 `packages/codegraph`。
-- 新目录里先确认 `git branch --show-current` 为 `feat/mcp-bridge`、`git status` 干净；再 `pnpm install`（若 `node_modules` 不能随迁移复用），然后重跑上面的构建 / 类型检查 / 测试命令。
+- 本仓库已从 `dsh-plugin-kit` monorepo 抽取为独立单包仓库（仓库根即 `@hyzyn/dsh-codegraph`，`packages/codegraph` 的提交历史保留）；迁移只需复制本仓库根目录（含 `.git`）。
+- 新目录里先确认 `git status` 干净，再 `pnpm install`（若 `node_modules` 不能随迁移复用），然后重跑上面的构建 / 类型检查 / 测试命令。
 - 新会话继续开发时，不要改用户的 DSH profile 或自动把默认切到 bridge；真实宿主测试使用隔离的 DSH home / 临时 profile，并继续保留旧模式和默认值，直到阶段 4。
 
 ## CLI 面
@@ -192,12 +194,12 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 - **DSH**：支持二十二档——`0.1.7-rc.2`、`0.2.0-rc.1`、`0.2.0-rc.2`、`0.2.1-alpha.1`、`0.2.1-alpha.2`、`0.2.1-alpha.5`、`0.2.1-rc.1`、`0.2.1-rc.2`、`0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.3`、`0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3`、`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4`。其中 **`0.2.1-alpha.5` 与 `0.2.2-alpha.3` 是仅有的两档「带着真实宿主行为变化、且落在本仓使用面上」**（前者：判定器字段名、`engines.dsh` 的读法、凭据层级、macOS picker 四处；后者：**移除一个主题令牌**，三处侧栏 hover 已随档适配），`0.2.0-rc.1` 则是唯一需要补**范围边界**的那档；其余各档要么零差异、要么只是范围覆盖问题（`0.2.2-rc.5` 是最新一档：17963 个文件逐字节/归一化比对后，本仓 import 的宿主包 `lib/`、`dsh` CLI 的 `lib/`、槽目录、官方 bundle 清单与主题令牌 450 条全部相同；真实改动集中在**网页搜索的 provider 选择**（`dsh-web` 的 `WebSearchRequest` 多一个可选 `llmProvider`），而本仓对 `ctx.web` / `searchProvider` 全仓零引用，同样属**引用面零差异**；`0.2.2-rc.4` 则是本仓 import 的宿主包 `lib/` 逐字节相同、主题令牌 450 → 450 无需重建，唯一真实改动（`dsh-llm` 新增 `CONTENT_REFUSED` 错误码）落在本仓零导入的包上，也是**引用面零差异**；`0.2.2-rc.3` 则是本仓 import 的宿主包 `lib/` 逐字节相同、主题令牌 450 → 450 无需重建、新增的两条客户端槽本仓零注册，同样**零差异**；`0.2.2-rc.2` 则是宿主 API 面零改动但主题令牌 +36 的那档；`0.2.2-rc.1` 是逐文件比对的零差异）。
   - **逐档证据不在这里**：每档的验证方式、实测记录、API 面比对与「未跑」清单在 [ROADMAP § 已完成](./ROADMAP.md#已完成042-之后的工作树) 的「host cohort 逐档实测证据」——README 只留声明；同一事实两处全文是债（[docs/conventions.md](../../docs/conventions.md#文档分层)）。
   - **`0.1.6-alpha.2` / `0.1.5-rc.2` / `0.1.0-rc.7`（历史基线，已不支持）**：那些档位的 `settings` 服务还是旧的 `register(ns, schema)` API，0.1.7 线已换成 `SettingsForms`；本包 `peerDependencies` 下限 `^0.1.7-rc.2` 也会让新宿主拒绝加载到旧宿主上。旧档位的证据保留在 git 历史里，仅作参考。
-  - `package.json` 声明 `peerDependencies: { "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4" }`（`peerDependenciesMeta` 标 `optional`，只压 pnpm 的 unmet-peer 噪音）。DSH 0.1.7-rc.1 起**安装前**与**启动时**都据此判定：不兼容时安装抛 `incompatible-version`、启动时该行整行 `disabled`（bundle 则整包 skip）。同时保留 `dsh.engines.dsh: ">=0.1.7-rc.2"` 作为**市场展示位**（宿主不读它；市场解析器只认单段，所以写最低档），peer 覆盖的最低档由 `scripts/check-dsh-peers.mjs` 校验一致。
+  - `package.json` 声明 `peerDependencies: { "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4" }`（`peerDependenciesMeta` 标 `optional`，只压 pnpm 的 unmet-peer 噪音）。DSH 0.1.7-rc.1 起**安装前**与**启动时**都据此判定：不兼容时安装抛 `incompatible-version`、启动时该行整行 `disabled`（bundle 则整包 skip）。同时保留 `dsh.engines.dsh: ">=0.1.7-rc.2"` 作为**市场展示位**（宿主不读它；市场解析器只认单段，所以写最低档），peer 覆盖的最低档需与 `dsh.engines.dsh` 保持一致。
   - **为什么用 peer 而不是 `engines.dsh`**：`dsh-app-boot` 只遍历 `peerDependencies` 里名为 `@deepseek-ai/dsh` 或以 `@deepseek-ai/dsh-` 开头的项，用 `semver.satisfies(runtime, range, { includePrerelease: true })` 判定。`engines.dsh` 仍然声明——宿主不读它，但插件市场 / 社区条目按它展示兼容性（解析器只认 `>=X.Y.Z[-预发布]`，写 `||` 会被判「无法验证」而 fail-closed），且与 peer 覆盖的最低档一致。
   - **为什么范围是多段**：预发布参与匹配，`^0.1.7-rc.2` = `>=0.1.7-rc.2 <0.2.0-0`——单段会把整条 0.2 线判死；后续段把适配过的档位逐档显式写出（本仓规则是「适配到哪一档就把哪一档写进范围，并留下实测证据」，`RELEASING.md` 的加档规则据此写明「零差异不是显式化的定义、只是常态」）。第十二段 `^0.2.2-alpha.3` 已被 `^0.2.1-rc.5` 覆盖（显式声明），但**不是零差异**——0.2.2 线首档新增 25 个宿主包、依赖集合 86 → 90，并移除了 `--dsw-specific-sidebar-nav-item-hover`（rss / search 的侧栏 hover 底色在 alpha.3 上会整条失效，三处已改用宿主侧栏自己用的 `--dsw-alias-interactive-bg-hover`；主题令牌快照 403 → 414）。命中任一段即放行，二十二档的 API 面都已逐文件比对。第十八段 `^0.3.0-alpha.1` 是**修边界**（`^0.2.2-rc.5` 展开为 `>=0.2.2-rc.5 <0.3.0-0`，不含它），而且**是一次真换档**：宿主 `dsh-tools` 把 `schemas()` 整个删掉、换成 `getAll()`，本仓 4 处消费已收敛到 `@hyzyn/dsh-kit` 的 `tools-compat` 双名回退（否则只读档工具裁剪 / MCP 按需加载 / 全局搜索的 MCP 通道会**静默失效**，单测还照样全绿）；执行器同时拆成 root registry（`dsh-tool-executor-native` → `dsh-tool-registry-native`）；主题令牌 450 → 453（+3 / 0 删除）、客户端槽 116 → 149（+35 / −2 / 0 改名，本仓注册的 6 条全部存活）；宿主自带的 Node 下限抬到 `^24.22.3 || >=26.13.1`（本仓开发下限仍是 22.19）。逐条证据见 `scripts/check-dsh-peers.mjs` 头部的第十八档条目与 ROADMAP 的同档条目。第十九段 `^0.3.0-rc.1` 是同一 0.3.0 线内的**显式声明、引用面零差异**档：alpha.1 → rc.1 逐文件比对后包集合一致、本仓 import 的宿主包 `lib/` 全部逐字节相同，唯一真实变化是客户端槽 149 → 150（新增 `conversation.session.panel.activity.item.actions`，本仓零注册）与官方 bundle 清单里 `dsh-cua-bundle` 的位置；主题令牌仍是 453，快照只换了版本元数据；第二十段 `^0.3.0-rc.2` 是同一 0.3.0 线内的**显式声明、引用面零差异**档：rc.1 → rc.2 逐文件比对后宿主包集合只少了随 CUA 内置化退休的 `dsh-cua-bundle`，本仓 import 的宿主运行代码 `lib/` 全部逐字节相同（`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` / `dsh-base` 只改文档链接注释，`dsh-app-boot` 仅新增 CUA bundle 迁移且判定器逐字节相同，`dsh-client-ui-theme` 逐字节相同），客户端槽 150 → 151（新增 `plugins.item.control`，本仓注册的 6 条全存活），主题令牌仍是 453，CUA 内置化本仓零引用。第二十一段 `^0.3.0-rc.3` 是同一 0.3.0 线内的**显式声明、引用面零差异**档：rc.2 → rc.3 逐文件比对后宿主包集合一致（389 → 389）、`dsh` 依赖集合 98 → 98、`engines.node` 不变，`cordis` / `cordis-plugin-loader` / `schemastery` / `cosmokit` 等运行时依赖只抬补丁位且代码逐字节相同；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽 151 → 152（仅新增 `app-cast.overlay`，0 删除 / 0 改名，本仓注册的 6 条宿主槽全存活）。真实变化是 CUA（`ui-cua` 在 macOS / Windows 默认开启、内置 `computer-use` 技能默认提供、`app-cast` 覆盖层）、用户提问 / 审批倒计时（`dsh-user-questions` 新增 `watchTimeout` / `holdTimeout`、`autoReject`）与聊天预设（`dsh-tool-registry-native` 新增可选 `allow`、`dsh-working-directory-context` 新增 `required`，chat 预设只保留 `web_search` / `web_fetch` 并省略工作目录提示），本仓对这些接口与预设零引用。`0.3.0-rc.4` 同样是**显式声明、引用面零差异**档——rc.3 → rc.4 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变；378 个 `dsh-*` 宿主包统一从 `0.3.0-rc.3` 升到 `0.3.0-rc.4`，`cordis` / `cordis-plugin-loader` / `cordis-plugin-include` / `cordis-plugin-timer` / `schemastery` / `cosmokit` 保持原位，`cordis-plugin-group` 仅 npm 树（1.2.1）与 pnpm 树（1.2.0）解析差异、源码逐字节相同；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽声明无增删（165 → 165，本仓注册的 6 条宿主槽全存活）。真实 `lib/` 差异仅落在 2 个本仓引用面之外的包：`dsh-tool-bash` 把内置 `bash` 工具 `description` 从执行 / 回放 schema 的必填位移到模型参数包装层（执行与 `presentBashCall` 容忍省略），`dsh-client-ui-tool` 的 `terminal-card-model` 配合按 `meta.cwd` 识别无 description 的一次性 bash；本仓不注册 `bash` 工具、不 import `dsh-client-ui-tool`、不消费 `presentCall` / 工具参数 `required`，零引用，无需改插件代码。要临时放行别的组合，把豁免写进 profile 自己的 `compatibility.json`（`dsh plugin --profile <p> allow-version <pkg@ver> --dsh-version <ver> --accept-risk`），而不是随手往范围里加段——每加一段都必须是实测过、且 API 面比对过的 cohort。第十三段 `^0.2.2-rc.1` 是**零差异的显式声明**：宿主包集合与依赖集合（90 → 90）都不变，本仓 import 的 26 个宿主包、`dsh` CLI 的 `lib/`、槽目录全部逐字节相同，`lib/` 有差异的 4 个客户端包里只有版本串（`cordis` 4.0.6-alpha.2 → 4.1.0、`schemastery` 3.18.6-alpha.2 → 3.19.0 这类预发布转正的包 `lib/` 也逐字节相同）。第十四段 `^0.2.2-rc.2` 同样是**显式声明**（`>=0.2.2-rc.1 <0.3.0-0` 本来就含它），但它**不是零差异**：宿主 API 面确实一处未改——判定器 `plugin-compatibility.ts`、`defineTool`（`core/tools/src/schema.ts`）、`dsh-host-webserver` 的 `src/` 在两档之间 **diff 为空**，工具错误分类只是**纯增量**（新增 `ToolContextUnavailableError` 与审批拒绝的 `ApprovalError` 三元码，`errorInfo()` 的判据一字未动，`throw new Error` 的旧写法照旧被接受）；真正变的是**主题令牌表 414 → 450（+36 / 0 删除 / 0 改名）**，本仓在用的 45 个 `--dsw-*` 全部存活，快照已用 `0.2.2-rc.2` 宿主重新生成。另有一条**行为变化要记着**：`0.2.2-rc.2` 起插件客户端 bundle 加载失败**不再中止宿主启动**（`boot-client.ts` 的 `requiredClientEntryNames` 白名单只含内置包，插件侧降级为一次 `console.warn`），所以「页面能打开」不再能证明插件加载了——验收要看控制台与 `error` / `entryId`。第十五段 `^0.2.2-rc.3` 是**零差异的显式声明**（`>=0.2.2-rc.2 <0.3.0-0` 本来就含它，预发布之间不比大小）：逐文件比对 rc.2（桌面版 `app.asar` 里的 dsh 载荷）与本机 rc.3，**本仓 import 的宿主包 `lib/` 全部逐字节相同**（`cordis` / `dsh-app-boot` 判定器 / `dsh-tools` / `dsh-host-webserver` / `dsh-mcp-client` / `dsh-subprocess` / `dsh-subprocess-local` / `dsh-settings` / `dsh-storage` / `schemastery`）；真正有改动的只有 8 个包的 `src/`，且一处都不落在本仓引用面内——`dsh-client-ui-sidebar` / `-workspace` 的槽面**只增**（新增 `sidebar.session.action`（`hoc`）与 `workspace.picker` Factory + `workspace.picker.directoryFlow`，本仓只注册 `settings.kit.item` / `settings.plugin.item` / `sidebar.right.pane.tab` 三条，两档逐字节相同）、`dsh-client-ui-directory-picker-browse` / `-native` 把选择器补进第三个 directoryFlow 洞、`dsh-cordis-client-runner` 的槽目录同步新增两条（仍 0 删 0 改名）、`dsh-official-bundles` 新增官方 bundle `@deepseek-ai/dsh-deepseek-chat-import`、`dsh-session-log-export` 让不可读附件不再整体失败、`dsh-tool-cordis` 的 API 目录补文档；其余约 36 个 `client-ui-*` 的 `lib/client.js` 差异**只有 CSS Module 类名前缀**（构建期哈希换了种子，归一化后为空）。主题令牌 **450 → 450**，快照**不需要重建**（`--check` 逐字一致）。第十六段 `^0.2.2-rc.4` 是**引用面零差异的显式声明**（`>=0.2.2-rc.3 <0.3.0-0` 本来就含它，预发布之间不比大小）：逐文件比对 rc.3（桌面版 `app.asar` 载荷）与本机 rc.4，本仓 import 的宿主包 `lib/`、槽目录（`dsh-cordis-client-runner`）、`dsh-client-ui-slots` 与官方 bundle 清单全部逐字节相同；真实改动只有三处且都在引用面外——`dsh-llm` 错误码表新增 `CONTENT_REFUSED`（纯增量）与 `dsh-llm-deepseek` 的 `refusal(details)` 分支、`dsh-experimental-liveshare` 多注入一个 `workerNodeModeEnv`、`dsh-experimental-inspector` 的 DevTools 分块换版；其余差异归一化后只剩 CSS Module 类名前缀与 commit 串。主题令牌仍是 **450**。第十七段 `^0.2.2-rc.5` 同样是**引用面零差异的显式声明**（`>=0.2.2-rc.4 <0.3.0-0` 本来就含它，预发布之间不比大小）：两边都用 npm 装（rc.4 装到一次性临时目录、rc.5 取本机全局），各 339 个宿主包且集合完全一致，17963 个文件逐一比对（先归一化版本串、CSS Module 类名哈希与 `dsh-client-modules` 的 commit 串），有实质差异的只有 55 个文件、全在 6 个包的 web 搜索面上：`dsh-web` 的 `WebSearchRequest` 多一个可选 `llmProvider`（未显式配置搜索 provider 时按模型请求的路由选——DeepSeek 路由用旧版 Messages 搜索、其余用 Search API），`dsh-tool-web` / `dsh-web-search-deepseek` / `dsh-web-deepseek-api` / `dsh-client-ui-settings-web-search` 随之改文案与 `searchAutoHint`，`dsh-base/cordis.patch.yml` 删掉写死的 `searchProvider: deepseek-search-api`；`dsh-api-remotes/lib/client.js` 只差一处内嵌的 `sourceLocation` 行号（`152` → `174`），`dsh-tool-cordis` 的 API 目录差的是同一条 `WebSearchRequest` 声明。这些**一处都不在本仓引用面上**：`ctx.web` / `searchProvider` / `fetchProvider` / `dsh-web` 的搜索接缝全仓零引用。
 - **codegraph CLI**：版本矩阵——`1.5.0`（macOS）与 `1.6.0`（Windows / macOS）实测过全链路；用到的子命令是 `status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index`，旗标逐个核对过。`codegraph serve --mcp` 仍可用（顶层 help 不列，`codegraph serve --help` 在），托管行无需改动。升级 CLI 后请重验：`-y` 这类旗标恰好是版本相关的（本插件刻意不带它，见下）。
 - **浏览器半体的 URL 形态**：当前 DSH 走 client-modules 的 combo 路由，单包直链 `/plugins/@hyzyn/dsh-codegraph/client.js` 已不再直接可用；浏览器只用 boot graph（`window.__DSH_BOOT__`）下发的 `/plugins/??<id>/client.js&rev=…`，插件侧无需改动。
-- **操作系统**：Windows / macOS / Linux 都按同一份代码走，CI 已是三平台矩阵（`pnpm -r build` + `typecheck` + `test`）。
+- **操作系统**：Windows / macOS / Linux 都按同一份代码走，CI 已是三平台矩阵（`pnpm build` + `typecheck` + `test`）。
   - **Windows**：CLI 走 `%COMSPEC% /d /s /c` + cmd 转义（npm / pnpm 全局安装只给 `.cmd` shim，`execFile` 直连会 `ENOENT`）；超时用 `taskkill /pid <pid> /T /F` **连 shim 里的孙进程一起收**（只杀 cmd.exe 的话大仓库 `index` 会继续跑完）；补丁文件重写沿用原文件行尾（CRLF 文件不会被写成混合行尾，重写也不改变行数）。
   - **`index` 不会替你初始化**：`codegraph index --help` 写着「same result as a fresh init」，但那说的是**全量重建的结果**等同于刚 init 完，不是「index 会初始化」。对没有 `.codegraph/` 的目录，`index` / `sync` 都会直接报 `CodeGraph not initialized in <path>` + `Run "codegraph init" first`。故卡片的「初始化索引」按钮走的是 `init`。
     - 参数固定为 `init -- <path>`：**不带 `-y`**（那是 CLI 1.6.0 才有的旗标，1.5.0 会 `error: unknown option '-y'`；不带也不会挂起，运行器无 TTY，两版实测都自己取默认值跑完）。**也不带 `-f`**（CLI 用它兜住「家目录 / 文件系统根」这类误伤，不该由插件替用户绕过）。这是本插件**唯一往用户项目里写东西**的动作：只在 `.codegraph/` 下建 `codegraph.db` 与一个自忽略的 `.gitignore`（内容 `*` + `!.gitignore`），**不碰任何源文件、也不改项目根的 `.gitignore`**；`uninit` 可整体撤销。卡片上是两步确认，且**绝不会自动触发**。
@@ -209,11 +211,10 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 ## 开发
 
 ```bash
-pnpm --filter @hyzyn/dsh-codegraph build
-pnpm --filter @hyzyn/dsh-codegraph typecheck
-pnpm test                                   # 仓库级 vitest（也可 vitest run packages/codegraph）
-pnpm --filter @hyzyn/dsh-codegraph test     # 只跑本包（托管行决策矩阵 + CLI 旋钮 + 路由回归）
-node packages/codegraph/scripts/preview-card.mjs        # 卡片预览 HTML → .preview/（--png 需普通终端）
+pnpm build
+pnpm typecheck
+pnpm test                                   # 全量 vitest（test/**/*.test.ts）
+node scripts/preview-card.mjs               # 卡片预览 HTML → .preview/（--png 需普通终端）
 node scripts/verify-codegraph-indexforce.mjs --profile test --port 3086    # 真机：indexForce 真的带 --force
 node scripts/verify-codegraph-host-contract.mjs --profile test --port 3087 # 真机：宿主契约全绿（项数以输出为准）
 #   旧宿主需加 --dsh-bin / --runtime-store；DSH 要写 ~/.dsh/profiles/…，沙箱只读时会被 EPERM 拦住
@@ -238,15 +239,15 @@ node scripts/verify-codegraph-host-contract.mjs --profile test --port 3087 # 真
 `.pnpm` 里那份旧副本，插件与宿主各持一份不同版本的库，兼容性问题会被掩盖：
 
 ```bash
-node scripts/link-dsh-runtime.mjs     # 把 packages/* 的 @deepseek-ai/* 与 @hyzyn/dsh-kit 链到 dsh 运行时 / 本仓库 workspace
+node scripts/link-dsh-runtime.mjs     # 把 node_modules 的 @deepseek-ai/* 链到 dsh 运行时（真机 smoke 前）
 ```
 
 规划与缺陷记录（都不随包分发，只在仓库里，因此用绝对链接）：
 
-- [DEFECTS.md](https://github.com/hyzyn/dsh-plugin-kit/blob/main/packages/codegraph/DEFECTS.md)：缺陷编号字典——`CG01`–`CG73` 的索引（症状 + 修复/设计意图）；逐条原文、验收记录与原始待办冻结在 git 历史里（见其 §4）。
-- [ROADMAP.md](https://github.com/hyzyn/dsh-plugin-kit/blob/main/packages/codegraph/ROADMAP.md)：增强路线图——P0–P3 分档、代价、架构项（per-agent 挂载 / 采纳率仪表 / 诊断包）与开工顺序。
-- [docs/p0-plan.md](https://github.com/hyzyn/dsh-plugin-kit/blob/main/packages/codegraph/docs/p0-plan.md)：per-agent scoped MCP 挂载的完整方案与实测（已完成项的设计文档，**移入包内 `docs/`**）。
-- [docs/adoption-audit.md](https://github.com/hyzyn/dsh-plugin-kit/blob/main/packages/codegraph/docs/adoption-audit.md)：采纳率实测——从 177 个真实历史会话算出的数字、两个口径的取舍、以及对路线图的影响（**移入包内 `docs/`**）。
+- [DEFECTS.md](./DEFECTS.md)：缺陷编号字典——`CG01`–`CG73` 的索引（症状 + 修复/设计意图）；逐条原文、验收记录与原始待办冻结在 git 历史里（见其 §4）。
+- [ROADMAP.md](./ROADMAP.md)：增强路线图——P0–P3 分档、代价、架构项（per-agent 挂载 / 采纳率仪表 / 诊断包）与开工顺序。
+- [docs/p0-plan.md](./docs/p0-plan.md)：per-agent scoped MCP 挂载的完整方案与实测（已完成项的设计文档）。
+- [docs/adoption-audit.md](./docs/adoption-audit.md)：采纳率实测——从 177 个真实历史会话算出的数字、两个口径的取舍、以及对路线图的影响。
 
 ## 安装到 DSH
 

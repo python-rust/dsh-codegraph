@@ -7,19 +7,19 @@
  * 亮色 token 补齐，得到的就是卡片本身，而不是手写的近似 mock。
  *
  * 用法：
- *   node packages/codegraph/scripts/preview-card.mjs            # 写 .preview/codegraph-card.html
- *   node packages/codegraph/scripts/preview-card.mjs --png      # 再调本机 Chrome 渲染成 PNG
- *   node packages/codegraph/scripts/preview-card.mjs --per-agent # 预览 P0 per-agent 生效态的卡片
- *   node packages/codegraph/scripts/preview-card.mjs --fallback  # 预览 P0「要 per-agent 但退回 managed」的卡片
- *   node packages/codegraph/scripts/preview-card.mjs --busy      # 预览忙碌态（/status 挂住 → 标题行指示器）
- *   node packages/codegraph/scripts/preview-card.mjs --png --tall # 截更高的图（860×1500），看折叠线以下的按钮分组
- *   node packages/codegraph/scripts/preview-card.mjs --result    # 点一次「文件」，看结果区（页签）带内容的样子
- *   node packages/codegraph/scripts/preview-card.mjs --feedback  # 点「重新探测」「诊断包」，看反馈区与脚注的顺序
- *   node packages/codegraph/scripts/preview-card.mjs --alert     # 让 CLI 探测失败，看页面最前的「问题区」
- *   node packages/codegraph/scripts/preview-card.mjs --adoption  # 给采纳率一份真实数据，看那行会不会被截断
- *   node packages/codegraph/scripts/preview-card.mjs --summary   # 「项目汇总」整页（默认功能页签）
- *   node packages/codegraph/scripts/preview-card.mjs --summary --tab structure --png  # 其它页签 + 截图
- *   DSH_PREVIEW_LOCALE=en node packages/codegraph/scripts/preview-card.mjs  # 预览英文界面（i18n）
+ *   node scripts/preview-card.mjs            # 写 .preview/codegraph-card.html
+ *   node scripts/preview-card.mjs --png      # 再调本机 Chrome 渲染成 PNG
+ *   node scripts/preview-card.mjs --per-agent # 预览 P0 per-agent 生效态的卡片
+ *   node scripts/preview-card.mjs --fallback  # 预览 P0「要 per-agent 但退回 managed」的卡片
+ *   node scripts/preview-card.mjs --busy      # 预览忙碌态（/status 挂住 → 标题行指示器）
+ *   node scripts/preview-card.mjs --png --tall # 截更高的图（860×1500），看折叠线以下的按钮分组
+ *   node scripts/preview-card.mjs --result    # 点一次「文件」，看结果区（页签）带内容的样子
+ *   node scripts/preview-card.mjs --feedback  # 点「重新探测」「诊断包」，看反馈区与脚注的顺序
+ *   node scripts/preview-card.mjs --alert     # 让 CLI 探测失败，看页面最前的「问题区」
+ *   node scripts/preview-card.mjs --adoption  # 给采纳率一份真实数据，看那行会不会被截断
+ *   node scripts/preview-card.mjs --summary   # 「项目汇总」整页（默认功能页签）
+ *   node scripts/preview-card.mjs --summary --tab structure --png  # 其它页签 + 截图
+ *   DSH_PREVIEW_LOCALE=en node scripts/preview-card.mjs  # 预览英文界面（i18n）
  *
  * 注意：无头 Chrome 在 DSH 文件沙箱里起不来（它要初始化自己的 sandbox），--png 需要在
  * 普通终端里跑；也可以直接打开 HTML 手动截图。产物目录 .preview/ 已在 .gitignore 里。
@@ -28,7 +28,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describeChromeSearch, findChrome, playwrightChromeCandidates } from '../../../scripts/chrome-path.mjs'
+import { describeChromeSearch, findChrome, playwrightChromeCandidates } from './chrome-path.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const pkgRoot = resolve(here, '..')

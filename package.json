@@ -4,7 +4,8 @@
   "description": "DSH Web GUI 的 Codegraph 集成插件：提供 Codegraph 状态、符号搜索、callers/callees/impact 查看与一键 sync/index，托管 codegraph MCP 服务器项目目录并向 agent 注入能力提示。",
   "type": "module",
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22.19.0",
+    "pnpm": ">=10"
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -52,24 +53,27 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/cordis": "4.0.4",
     "@deepseek-ai/dsh-mcp-client": "^0.1.7-rc.2",
+    "@deepseek-ai/dsh-scope": "0.1.7-rc.2",
     "@types/node": "^22.20.0",
     "react": "^18.2.0",
-    "typescript": "~5.9.3"
+    "typescript": "~5.9.3",
+    "vitest": "^3.2.7"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
-    "typecheck": "tsc --noEmit && node ../../scripts/client-lint.mjs",
-    "lint:client": "node ../../scripts/client-lint.mjs",
+    "typecheck": "tsc --noEmit && node scripts/client-lint.mjs",
+    "lint:client": "node scripts/client-lint.mjs",
     "test": "vitest run",
-    "agent-scope-smoke": "node ../../scripts/verify-codegraph-agent-scope.mjs",
-    "agent-integration-smoke": "node ../../scripts/verify-codegraph-agent-integration.mjs",
-    "per-workspace-smoke": "node ../../scripts/verify-codegraph-per-workspace.mjs",
-    "indexforce-smoke": "node ../../scripts/verify-codegraph-indexforce.mjs",
-    "host-contract-smoke": "node ../../scripts/verify-codegraph-host-contract.mjs",
-    "client-ui-smoke": "node ../../scripts/verify-codegraph-client-ui.mjs",
-    "cg69-real-cordis-smoke": "node ../../scripts/verify-cg69-real-cordis.mjs"
+    "test:watch": "vitest",
+    "agent-scope-smoke": "node scripts/verify-codegraph-agent-scope.mjs",
+    "agent-integration-smoke": "node scripts/verify-codegraph-agent-integration.mjs",
+    "per-workspace-smoke": "node scripts/verify-codegraph-per-workspace.mjs",
+    "indexforce-smoke": "node scripts/verify-codegraph-indexforce.mjs",
+    "host-contract-smoke": "node scripts/verify-codegraph-host-contract.mjs",
+    "client-ui-smoke": "node scripts/verify-codegraph-client-ui.mjs",
+    "cg69-real-cordis-smoke": "node scripts/verify-cg69-real-cordis.mjs"
   },
   "files": [
     "lib",
@@ -79,15 +83,7 @@
     "README.en.md"
   ],
   "license": "Apache-2.0",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/hyzyn/dsh-plugin-kit.git",
-    "directory": "packages/codegraph"
-  },
-  "homepage": "https://github.com/hyzyn/dsh-plugin-kit/tree/main/packages/codegraph#readme",
-  "bugs": {
-    "url": "https://github.com/hyzyn/dsh-plugin-kit/issues"
-  },
+  "packageManager": "pnpm@10.30.3",
   "publishConfig": {
     "access": "public"
   }
