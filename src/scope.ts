@@ -47,14 +47,15 @@
  * MCP 挂载模式。
  *   · 'managed' = 旧模式：一行全局托管 + 按会话热切换；
  *   · 'per-agent' = 每个 agent 一个独立 MCP 进程（上游 0.8.x 的默认值）；
- *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用。
+ *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用；
+ *   · 'bridge' = 插件宿主进程里的单例 MCP 桥接：一个没有默认项目的上游连接 + 一套宿主 root 稳定代理工具。
  */
 import type { IdleReclaimResult } from './idle-policy.js'
 
-export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace'
+export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace' | 'bridge'
 
-/** 三种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
-export const MCP_SCOPE_MODES: readonly McpScopeMode[] = ['managed', 'per-agent', 'per-workspace']
+/** 四种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
+export const MCP_SCOPE_MODES: readonly McpScopeMode[] = ['managed', 'per-agent', 'per-workspace', 'bridge']
 
 /**
  * 默认模式：**per-agent**（2026-10-24 从 managed 翻过来，披露面收口）。
@@ -78,7 +79,9 @@ export const DEFAULT_MCP_SCOPE: McpScopeMode = 'per-agent'
 
 /** 把任意输入规范化成模式；非法值回落 fallback（不抛：配置面永远不该让插件起不来）。 */
 export function normalizeMcpScope(value: unknown, fallback: McpScopeMode = DEFAULT_MCP_SCOPE): McpScopeMode {
-  return value === 'per-agent' || value === 'per-workspace' || value === 'managed' ? value : fallback
+  return value === 'per-agent' || value === 'per-workspace' || value === 'managed' || value === 'bridge'
+    ? value
+    : fallback
 }
 
 export interface ScopeModeInput {
@@ -114,14 +117,14 @@ export interface ScopeModeDecision {
  * 纯函数：解析**生效**的 MCP 挂载模式。
  *
  * 用户要 per-agent 但前提不成立时**不静默降级**：一律退回 managed 并给出具体原因，
- * 让卡片能说清「你以为开了、实际没开」。四条前提缺一不可（总开关开着 / 有 agent 事件面 /
- * 无区块外手工行 / 模式值合法），其中外部手工行那条见
- * {@link ScopeModeInput.externalRow} 的注释。
+ * 让卡片能说清「你以为开了、实际没开」。前提是总开关开着 / 无区块外手工行 / 模式值合法；
+ * per-agent 与 per-workspace 另需 agent 事件面，bridge 是 root 级单例、不依赖它。
+ * 外部手工行那条见 {@link ScopeModeInput.externalRow} 的注释。
  */
 export function resolveScopeMode(input: ScopeModeInput): ScopeModeDecision {
   const wanted = normalizeMcpScope(input.stored ?? input.config, DEFAULT_MCP_SCOPE)
   if (!input.manageEnabled) {
-    return { mode: 'managed', reason: 'MCP 集成总开关已关闭，两种模式都不挂载' }
+    return { mode: 'managed', reason: 'MCP 集成总开关已关闭，各模式都不挂载' }
   }
   if (wanted === 'managed') {
     // 默认值翻成 per-agent 之后，这条分支只会因为**显式写了 managed** 而进入（normalize
@@ -134,7 +137,7 @@ export function resolveScopeMode(input: ScopeModeInput): ScopeModeDecision {
         : 'managed（回退：托管行 + 按会话热切换）',
     }
   }
-  if (!input.agentEvents) {
+  if (wanted !== 'bridge' && !input.agentEvents) {
     // CG69：这条分支的输入必须是**已确认**的事实，而不是 apply 期的一次抽样。
     // 宿主 loader 并发创建 entry，`ctx.get('agents')` 有真实的 LOADING 窗口；把它当成
     // 「宿主没有 agent 事件面」会让 per-agent 永久退回 managed（而 managed 的托管行在
@@ -149,6 +152,12 @@ export function resolveScopeMode(input: ScopeModeInput): ScopeModeDecision {
     return {
       mode: 'managed',
       reason: `要 ${wanted} 但检测到区块外手工配置的 codegraph MCP 行；插件无权顶掉用户的显式配置，已退回 managed`,
+    }
+  }
+  if (wanted === 'bridge') {
+    return {
+      mode: 'bridge',
+      reason: 'bridge（单例 MCP 桥接：所有会话与子代理共享一个上游连接；每次调用必须显式传绝对 projectPath）',
     }
   }
   if (wanted === 'per-workspace') {

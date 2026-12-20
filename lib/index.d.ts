@@ -19,6 +19,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { McpScopeMode } from './scope.js';
+import type { BridgeStatus } from './bridge.js';
 export type { McpScopeMode } from './scope.js';
 export interface Config {
     /** 关闭整个插件（不注册路由、不发布提示）。默认开。 */
@@ -43,13 +44,13 @@ export interface Config {
      * 回落到 defaultPath。关：始终用 defaultPath（「设为默认项目」会把这一项关掉，
      * 因为那是一次显式指定）。
      *
-     * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` 时本项无意义——这两种模式下
-     * MCP 连接按 agent 或按工作区直连，没有「跟谁走」这回事（预设值仍原样保留，切回
+     * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` / `'bridge'` 时本项无意义——
+     * 这些模式下 MCP 连接不按会话跟随，没有「跟谁走」这回事（预设值仍原样保留，切回
      * managed 即恢复）。
      */
     followSession?: boolean;
     /**
-     * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'`）。
+     * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'` / `'bridge'`）。
      *
      * - `'managed'`：在 `~/.dsh/cordis.patch.yml` 里维护**一行**托管，cwd 按会话热切换。
      *   时分复用：一台 MCP 服务器同一时刻只服务一个项目，且这行建在**根 scope** 上——
@@ -66,10 +67,15 @@ export interface Config {
      *   agent scope 注册，因此工具名仍是 `mcp__codegraph__*`，也不会出现在无关会话里。
      *   常驻上限在这个模式下按「同时存在的工作区连接数」计，`0` 仍表示按需；未设置（自动）
      *   不再按推荐值的一半设限，避免会话数/工作区数被默认值悄悄截断。
+     * - `'bridge'`（本地 fork 新增，第一阶段实验模式）：插件宿主内单例 MCP 桥接——唯一
+     *   一条没有默认项目的上游 + 宿主 root scope 稳定代理工具；每次调用必须显式传绝对
+     *   `projectPath`。它不依赖 agent 事件面，工具对所有会话/子代理可见；`maxMcpProcesses`
+     *   不作用于它。维护（全量 index / uninit）走桥接的暂停/重启窗口。
      *
      * 前提不成立时（宿主没有 agent 事件面 / 存在区块外手工 codegraph 行 / MCP 总开关关闭）
      * 会**退回 managed 并在卡片上说明原因**，不会静默降级——退回后行为与旧版一致（全局
-     * 那行照常服务所有会话）。回滚就是显式写 `'managed'`。
+     * 那行照常服务所有会话）。bridge 不需要 agent 事件面，但仍受手工行与总开关约束。
+     * 回滚就是显式写 `'managed'`。
      */
     mcpScope?: McpScopeMode;
     /**
@@ -641,6 +647,7 @@ export interface MetricsAccess {
 export declare function withEmptyStateNote(status: McpSyncStatus, input: {
     perAgent: boolean;
     perWorkspace?: boolean;
+    perBridge?: boolean;
     manageEnabled: boolean;
     lines: readonly string[];
 }): McpSyncStatus;
@@ -663,7 +670,7 @@ export declare function withEmptyStateNote(status: McpSyncStatus, input: {
  * 真变多时这个数字要跟着改——它是**对外承诺**，不是估算。
  */
 export interface McpToolState {
-    /** 一个会话能拿到的 `mcp__codegraph__*` 工具数（0 或 1）。 */
+    /** 一个会话能拿到的 `mcp__codegraph__*` 工具数。 */
     tools: number;
     /** 一句话解释为什么是这个数（卡片直接渲染，不用再拼）。 */
     reason: string;
@@ -678,5 +685,7 @@ export declare function describeMcpToolState(input: {
     mounts: number;
     /** per-workspace 模式下的活跃连接数（每个索引根一个）。 */
     connections?: number;
+    /** bridge 模式的状态；非 bridge 模式可省略。 */
+    bridge?: BridgeStatus;
 }): McpToolState;
 export declare const name: string, inject: string[] | undefined, apply: (ctx: Context, config?: Config | undefined) => void;

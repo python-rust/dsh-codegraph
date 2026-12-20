@@ -42,11 +42,12 @@
  * MCP 挂载模式。
  *   · 'managed' = 旧模式：一行全局托管 + 按会话热切换；
  *   · 'per-agent' = 每个 agent 一个独立 MCP 进程（上游 0.8.x 的默认值）；
- *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用。
+ *   · 'per-workspace' = 每个索引根（工作区）一个共享 MCP 连接，同工作区的所有会话与子代理复用；
+ *   · 'bridge' = 插件宿主进程里的单例 MCP 桥接：一个没有默认项目的上游连接 + 一套宿主 root 稳定代理工具。
  */
 import type { IdleReclaimResult } from './idle-policy.js';
-export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace';
-/** 三种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
+export type McpScopeMode = 'managed' | 'per-agent' | 'per-workspace' | 'bridge';
+/** 四种模式的规范值（卡片与配置校验共用，避免两处字面量漂移）。 */
 export declare const MCP_SCOPE_MODES: readonly McpScopeMode[];
 /**
  * 默认模式：**per-agent**（2026-10-24 从 managed 翻过来，披露面收口）。
@@ -100,9 +101,9 @@ export interface ScopeModeDecision {
  * 纯函数：解析**生效**的 MCP 挂载模式。
  *
  * 用户要 per-agent 但前提不成立时**不静默降级**：一律退回 managed 并给出具体原因，
- * 让卡片能说清「你以为开了、实际没开」。四条前提缺一不可（总开关开着 / 有 agent 事件面 /
- * 无区块外手工行 / 模式值合法），其中外部手工行那条见
- * {@link ScopeModeInput.externalRow} 的注释。
+ * 让卡片能说清「你以为开了、实际没开」。前提是总开关开着 / 无区块外手工行 / 模式值合法；
+ * per-agent 与 per-workspace 另需 agent 事件面，bridge 是 root 级单例、不依赖它。
+ * 外部手工行那条见 {@link ScopeModeInput.externalRow} 的注释。
  */
 export declare function resolveScopeMode(input: ScopeModeInput): ScopeModeDecision;
 export interface AgentMountInput {

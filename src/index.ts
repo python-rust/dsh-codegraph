@@ -60,6 +60,8 @@ import {
 import type { AgentLike, AgentMounter, AgentMounterDeps, McpScopeMode, ScopeModeDecision } from './scope.js'
 import { combineMounters, createWorkspaceMounter } from './shared-scope.js'
 import type { ToolRegistryLike } from './shared-scope.js'
+import { createBridge } from './bridge.js'
+import type { BridgeService, BridgeStatus, BridgeToolRegistry } from './bridge.js'
 import { whenEnvReady } from './env-gate.js'
 import type { EnvGateContext } from './env-gate.js'
 import {
@@ -135,13 +137,13 @@ export interface Config {
    * 回落到 defaultPath。关：始终用 defaultPath（「设为默认项目」会把这一项关掉，
    * 因为那是一次显式指定）。
    *
-   * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` 时本项无意义——这两种模式下
-   * MCP 连接按 agent 或按工作区直连，没有「跟谁走」这回事（预设值仍原样保留，切回
+   * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` / `'bridge'` 时本项无意义——
+   * 这些模式下 MCP 连接不按会话跟随，没有「跟谁走」这回事（预设值仍原样保留，切回
    * managed 即恢复）。
    */
   followSession?: boolean
   /**
-   * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'`）。
+   * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'` / `'bridge'`）。
    *
    * - `'managed'`：在 `~/.dsh/cordis.patch.yml` 里维护**一行**托管，cwd 按会话热切换。
    *   时分复用：一台 MCP 服务器同一时刻只服务一个项目，且这行建在**根 scope** 上——
@@ -158,10 +160,15 @@ export interface Config {
    *   agent scope 注册，因此工具名仍是 `mcp__codegraph__*`，也不会出现在无关会话里。
    *   常驻上限在这个模式下按「同时存在的工作区连接数」计，`0` 仍表示按需；未设置（自动）
    *   不再按推荐值的一半设限，避免会话数/工作区数被默认值悄悄截断。
+   * - `'bridge'`（本地 fork 新增，第一阶段实验模式）：插件宿主内单例 MCP 桥接——唯一
+   *   一条没有默认项目的上游 + 宿主 root scope 稳定代理工具；每次调用必须显式传绝对
+   *   `projectPath`。它不依赖 agent 事件面，工具对所有会话/子代理可见；`maxMcpProcesses`
+   *   不作用于它。维护（全量 index / uninit）走桥接的暂停/重启窗口。
    *
    * 前提不成立时（宿主没有 agent 事件面 / 存在区块外手工 codegraph 行 / MCP 总开关关闭）
    * 会**退回 managed 并在卡片上说明原因**，不会静默降级——退回后行为与旧版一致（全局
-   * 那行照常服务所有会话）。回滚就是显式写 `'managed'`。
+   * 那行照常服务所有会话）。bridge 不需要 agent 事件面，但仍受手工行与总开关约束。
+   * 回滚就是显式写 `'managed'`。
    */
   mcpScope?: McpScopeMode
   /**
@@ -264,7 +271,7 @@ export const Config: z = z.object({
   mcpIntegration: z.boolean().default(true).volatile(),
   /** 托管行 cwd 是否跟随活动会话。默认开。 */
   followSession: z.boolean().default(true).volatile(),
-  /** MCP 挂载模式（`managed` / `per-agent` / `per-workspace`）。默认 `per-agent`（见 DEFAULT_MCP_SCOPE）。 */
+  /** MCP 挂载模式（`managed` / `per-agent` / `per-workspace` / `bridge`）。默认 `per-agent`（见 DEFAULT_MCP_SCOPE）。 */
   mcpScope: z.string().default(DEFAULT_MCP_SCOPE).volatile(),
   /**
    * 常驻 MCP 连接上限。三档语义（per-agent 见 `effectiveMaxMcpProcesses`；
@@ -272,6 +279,8 @@ export const Config: z = z.object({
    *   · 未设置 / `-1` → 自动，本机推荐值的一半（界面上直接显示这个数字）；
    *   · `0` → 按需：不常驻，工具每次调用临时起 `codegraph` CLI、用完退出；
    *   · `N > 0` → 常驻 N 个上限。
+   *
+   * bridge 模式不使用这个上限：它永远只维护一个上游连接（按需工具也会让位）。
    *
    * volatile：改完立即生效，不需要重挂插件——但只约束**之后**的挂载，已在跑的进程
    * 不强杀（强杀会让正用着它的会话当场失去 mcp__codegraph__*）。
@@ -1848,7 +1857,7 @@ interface ResolvedSettings {
   usage: boolean
   /** 托管行 cwd 是否跟随活动会话（settings: followSession）。 */
   follow: boolean
-  /** MCP 挂载模式（settings: mcpScope）。'per-agent' 时托管行被挂起。 */
+  /** MCP 挂载模式（settings: mcpScope）。scoped / bridge 模式时托管行被挂起。 */
   mcpScope: McpScopeMode
   /** 常驻 MCP 子进程上限（settings: maxMcpProcesses）；0 = 按需（不常驻）。 */
   maxMcpProcesses: number
@@ -1874,6 +1883,11 @@ interface RuntimeSync {
    * P0：per-agent 生效时的模式裁决（含「你要 per-agent 但前提不成立」的降级原因）。
    */
   scopeDecision?: ScopeModeDecision
+  /**
+   * bridge 模式的单例服务（插件实例级）。路由与 /status 经它读取上游连接和 root
+   * 代理工具的状态；它是 McpScopeMode 的第四条路，不复用 per-agent mounter。
+   */
+  bridge?: BridgeService
   /** 应用一次（可带 settings 覆盖值），返回落盘后的默认路径、生效路径、托管状态与生效值。 */
   sync(stored?: Record<string, unknown>): {
     defaultPath: string
@@ -3280,7 +3294,7 @@ function makeRoutes(
    * P0：per-agent 挂载状态访问口（`/agents` 读它）。与 runtime / metrics 同理走闭包：
    * 挂载器在 apply 里创建，而路由注册可能早于/晚于它。
    */
-  agentScope: () => { mounter?: AgentMounter; decision?: ScopeModeDecision } | undefined,
+  agentScope: () => { mounter?: AgentMounter; decision?: ScopeModeDecision; bridge?: BridgeService } | undefined,
   /**
    * CG70：本实例写托管行的那个 patch 文件（走闭包的理由同 runtime / metrics——
    * 它是 `patchPath(ctx)` 的结果，路由注册期拿不到 ctx）。
@@ -3319,6 +3333,9 @@ function makeRoutes(
       connections: mounter?.processCount?.() ?? 0,
     }
   }
+
+  /** bridge 模式的状态快照；非 bridge 模式为 undefined。 */
+  const bridgeSnapshot = (): BridgeStatus | undefined => agentScope()?.bridge?.status()
 
   /**
    * 当前生效的默认项目路径：settings 里保存过的值优先，其次插件配置 / 进程 cwd。
@@ -3429,6 +3446,22 @@ function makeRoutes(
       return { ok: true, output, data: { raw: output } }
     }
     return { ok: true, output, data }
+  }
+
+  /**
+   * 全量 index 会拿 codegraph 的 writer lock；bridge 生效时它正被唯一上游持有。这里让
+   * 全量 index 走桥接的维护窗口（暂停新 MCP 调用、关闭上游、跑完再重开），而不是让
+   * 用户看到一个 writer lock 冲突。sync / 只读查询不需要走这条路（实测 sync 可在
+   * 上游持锁时成功，且上游 watcher 会自动增量同步）。
+   */
+  const withBridgeMaintenance = async <T>(work: () => Promise<T>): Promise<T> => {
+    const bridge = agentScope()?.bridge
+    if (bridge === undefined) return work()
+    const state = bridge.status().state
+    // starting / restarting 时 runMaintenance 会排在生命周期队列后面，等上游就绪再执行；
+    // failed / stopped 没有可释放的上游（也没有 writer lock），直接跑 CLI 即可。
+    if (state === 'failed' || state === 'stopped') return work()
+    return bridge.runMaintenance(work)
   }
 
   /**
@@ -3689,7 +3722,8 @@ function makeRoutes(
         const untrack = trackRun(cwd, controller)
         abortOnDisconnect(res, controller)
         try {
-          const { output } = await run(indexArgs(cwd, cli.indexForce), cwd, cli.indexTimeoutMs, controller.signal)
+          const { output } = await withBridgeMaintenance(() =>
+            run(indexArgs(cwd, cli.indexForce), cwd, cli.indexTimeoutMs, controller.signal))
           writeJson(res, 200, { ok: true, path: cwd, output })
         } catch (error) {
           failIndex(res, cwd, error)
@@ -3860,7 +3894,9 @@ function makeRoutes(
         const untrackTarget = target === cwd ? undefined : trackRun(target, controller)
         abortOnDisconnect(res, controller)
         try {
-          const { output } = await run(uninitArgs(target), target, cli.indexTimeoutMs, controller.signal)
+          // uninit 删除索引，同样不能让 bridge 的唯一上游仍持有这个项目的 writer lock。
+          const { output } = await withBridgeMaintenance(() =>
+            run(uninitArgs(target), target, cli.indexTimeoutMs, controller.signal))
           // 索引没了 → 托管行决策跟着变（同 init 的反向）：不重算的话，卡片会继续
           // 显示「已托管」，而 MCP 服务器指着一个不存在的索引。
           const rt = runtime()
@@ -3971,8 +4007,8 @@ function makeRoutes(
             maxMcpProcessesConfigured: typeof current.maxMcpProcesses === 'number'
               ? current.maxMcpProcesses
               : -1,
-            /** 是否处于「按需」档（0）：此时由原生 tool 提供能力，MCP 不常驻。 */
-            mcpOnDemand: isOnDemandMcp(current.maxMcpProcesses),
+            /** 是否处于「按需」档（0）：此时由原生 tool 提供能力，MCP 不常驻。bridge 下总是 false。 */
+            mcpOnDemand: isOnDemandMcp(current.maxMcpProcesses) && effectiveScope !== 'bridge',
             /** 空闲回收分钟数（0 = 关闭回收）。 */
             idleRecycleMinutes: current.idleRecycleMinutes,
             /** 该设置的下限（界面据此限制输入）。 */
@@ -4007,7 +4043,9 @@ function makeRoutes(
              * 按会话挂的（per-agent）或全局共享的（managed），但**两种情况下它都可能
              * 是 0**，而「托管行看起来在」是最容易让人以为工具也在的那种状态。
              */
-            mcpTools: describeMcpToolState({ status: mcp, mode: effectiveScope, mounts, connections }),
+            mcpTools: describeMcpToolState({ status: mcp, mode: effectiveScope, mounts, connections, bridge: bridgeSnapshot() }),
+            /** bridge 模式的上游连接 / 稳定代理工具状态；其它模式省略。 */
+            ...(bridgeSnapshot() === undefined ? {} : { bridge: bridgeSnapshot() }),
           })
           return
         }
@@ -4084,7 +4122,9 @@ function makeRoutes(
             mode: rt.scopeDecision?.mode ?? outcome.current.mcpScope,
             mounts: mounterSnapshot().mounts,
             connections: mounterSnapshot().connections,
+            bridge: bridgeSnapshot(),
           }),
+          ...(bridgeSnapshot() === undefined ? {} : { bridge: bridgeSnapshot() }),
         })
       },
     },
@@ -4225,7 +4265,9 @@ function makeRoutes(
             mode: decision?.mode ?? outcome.current.mcpScope,
             mounts: mounterSnapshot().mounts,
             connections: mounterSnapshot().connections,
+            bridge: bridgeSnapshot(),
           }),
+          ...(bridgeSnapshot() === undefined ? {} : { bridge: bridgeSnapshot() }),
         })
       },
     },
@@ -4694,16 +4736,17 @@ function snapshotMcpStatus(command: string, rt: RuntimeSync | undefined, patchFi
   // 「已在托管」而实际服务器没挂（诊断包也会给出错误的下一步）。
   const perAgent = rt?.scopeDecision?.mode === 'per-agent'
   const perWorkspace = rt?.scopeDecision?.mode === 'per-workspace'
+  const perBridge = rt?.scopeDecision?.mode === 'bridge'
   const status = syncManagedMcpRow(lines, {
     serverName: MCP_SERVER_NAME,
     command,
     targetCwd: effectiveProjectPath(rt),
     manageEnabled: current.manage,
-    suspendGlobal: perAgent || perWorkspace,
+    suspendGlobal: perAgent || perWorkspace || perBridge,
     dryRun: true,
   }).status
   // 空态自证：托管行为空时 note 要说清「为什么空 / 下一步」（见 withEmptyStateNote）。
-  return withEmptyStateNote(status, { perAgent, perWorkspace, manageEnabled: current.manage, lines })
+  return withEmptyStateNote(status, { perAgent, perWorkspace, perBridge, manageEnabled: current.manage, lines })
 }
 
 /**
@@ -4729,7 +4772,7 @@ function snapshotMcpStatus(command: string, rt: RuntimeSync | undefined, patchFi
  */
 export function withEmptyStateNote(
   status: McpSyncStatus,
-  input: { perAgent: boolean; perWorkspace?: boolean; manageEnabled: boolean; lines: readonly string[] },
+  input: { perAgent: boolean; perWorkspace?: boolean; perBridge?: boolean; manageEnabled: boolean; lines: readonly string[] },
 ): McpSyncStatus {
   if (status.mode !== 'none') return status
   if (!input.manageEnabled) return status
@@ -4743,6 +4786,9 @@ export function withEmptyStateNote(
   }
   if (input.perWorkspace === true) {
     return { ...status, note: 'per-workspace 模式生效中，托管行已挂起（同一工作区的会话与子代理共享一个 MCP 连接）' }
+  }
+  if (input.perBridge === true) {
+    return { ...status, note: 'bridge 模式生效中，托管行已挂起（工具由单例 MCP 桥接统一提供，调用必须显式传绝对 projectPath）' }
   }
   if (ownParsed !== undefined && ownParsed.rows.length === 0 && !status.indexed) {
     return { ...status, note: '没有已索引的默认项目，托管行为空——把当前项目设为默认项目后会自动写入' }
@@ -4769,7 +4815,7 @@ export function withEmptyStateNote(
  * 真变多时这个数字要跟着改——它是**对外承诺**，不是估算。
  */
 export interface McpToolState {
-  /** 一个会话能拿到的 `mcp__codegraph__*` 工具数（0 或 1）。 */
+  /** 一个会话能拿到的 `mcp__codegraph__*` 工具数。 */
   tools: number
   /** 一句话解释为什么是这个数（卡片直接渲染，不用再拼）。 */
   reason: string
@@ -4785,8 +4831,35 @@ export function describeMcpToolState(input: {
   mounts: number
   /** per-workspace 模式下的活跃连接数（每个索引根一个）。 */
   connections?: number
+  /** bridge 模式的状态；非 bridge 模式可省略。 */
+  bridge?: BridgeStatus
 }): McpToolState {
-  const { status, mode, mounts, connections } = input
+  const { status, mode, mounts, connections, bridge } = input
+  if (mode === 'bridge') {
+    const registered = bridge?.registeredTools ?? 0
+    const bridgeState = bridge?.state ?? 'missing'
+    if (registered > 0) {
+      const pending = bridgeState === 'ready' ? '' : `（上游状态 ${bridgeState}，调用会排队到恢复）`
+      return {
+        tools: registered,
+        reason: `bridge 生效中：所有会话与子代理共享 1 条上游 MCP 连接，已注册 ${registered} 个稳定代理工具${pending}；每次调用必须显式传绝对 projectPath`,
+      }
+    }
+    const detail = bridge?.error === undefined ? '' : `：${bridge.error}`
+    if (bridgeState === 'starting' || bridgeState === 'restarting') {
+      return {
+        tools: 0,
+        reason: 'bridge 模式正在启动上游 MCP 连接，root 代理工具尚未注册'
+          + '；调用方会在这段时间里看到没有工具，稍后再刷新一次',
+        nextStep: '稍后刷新状态；若长时间不恢复，检查宿主日志',
+      }
+    }
+    return {
+      tools: 0,
+      reason: `bridge 生效中，但上游 MCP 连接未就绪（state=${bridgeState}）${detail}`,
+      nextStep: '检查宿主日志中的 bridge 启动错误；修好后切回 managed 再切回 bridge（第一阶段暂不自动重试）',
+    }
+  }
   if (mode === 'per-workspace') {
     if (mounts > 0) {
       return {
@@ -5057,6 +5130,8 @@ const plugin = definePlugin<Config>({
      */
     const requestIdleReattach = (sessionId: string, agent: AgentLike | undefined, trigger: string): void => {
       if (sessionId === '' || !idleReclaimed.has(sessionId)) return
+      // bridge 不按 agent 挂 MCP（root 代理工具是全局的）：这时绝不能走 mounter.attach。
+      if (runtimeRef?.scopeDecision?.mode === 'bridge') return
       const target = agent ?? readHostAgent(sessionId)
       if (target === undefined) return
       idleReclaimed.delete(sessionId)
@@ -5107,34 +5182,74 @@ const plugin = definePlugin<Config>({
       }
     }
 
+    /** bridge 需要读私有 scope（getAll）并向 root scope 注册稳定代理（register）。 */
+    const readBridgeToolsService = (): BridgeToolRegistry | undefined => {
+      const context = ctx as unknown as { get?(name: string): unknown }
+      try {
+        const service = context.get?.('tools') as Partial<BridgeToolRegistry> | undefined
+        return service !== undefined
+          && typeof service.getAll === 'function'
+          && typeof service.register === 'function'
+          ? service as BridgeToolRegistry
+          : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 可选依赖载入器（per-agent / per-workspace / bridge 共用）。
+     *
+     * **必须是宿主那一份**（不是「随便一份」）：`dsh-mcp-client` 的 serverName 占用、
+     * 工具注册、scope 判定都经 `dsh-scope` 的 `kScope`，而那是**模块内局部 Symbol**。
+     * 解析到第二份 dsh-scope 副本时，所有 `scopeOf()` 都返回 undefined，隔离会**静默
+     * 退化成「都算根 scope」**。桌面版 DSH 的包在 app.asar 里，裸 import 会落到仓库旧
+     * devDependency；`host-deps.ts` 显式解析宿主路径（DSH_INSTALL_DIR / resourcesPath /
+     * argv）并 import 同一份文件 URL，保证与宿主 mcp-client 共用模块实例。宿主路径不可用
+     * 时（纯 Node 开发/测试）才回退裸 import，并逐次告警一次。
+     */
+    const loadHostMcpClient = (() => {
+      let warned = false
+      return async (): Promise<unknown | undefined> => {
+        try {
+          const loaded = await loadHostModule('@deepseek-ai/dsh-mcp-client', {
+            onWarn: (message) => {
+              if (warned) return
+              warned = true
+              console.warn(message)
+            },
+          })
+          return loaded.module
+        } catch (error) {
+          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-mcp-client 失败（per-agent / per-workspace / bridge 的 MCP 挂载不可用）：'
+            + (error instanceof Error ? error.message : String(error)))
+          return undefined
+        }
+      }
+    })()
+    const loadHostScope = (() => {
+      let warned = false
+      return async (): Promise<unknown | undefined> => {
+        try {
+          const loaded = await loadHostModule('@deepseek-ai/dsh-scope', {
+            onWarn: (message) => {
+              if (warned) return
+              warned = true
+              console.warn(message)
+            },
+          })
+          return loaded.module
+        } catch (error) {
+          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-scope 失败（per-workspace / bridge 不可用）：'
+            + (error instanceof Error ? error.message : String(error)))
+          return undefined
+        }
+      }
+    })()
+
     const mounterDeps: AgentMounterDeps = {
       // 可选依赖：宿主没装 dsh-mcp-client 时 undefined（走 managed 的宿主本来也就没有它）。
-      // **必须是宿主那一份**（不是「随便一份」）：`dsh-mcp-client` 的 serverName 占用、
-      // 工具注册、scope 判定都经 `dsh-scope` 的 `kScope`，而那是**模块内局部 Symbol**。
-      // 解析到第二份 dsh-scope 副本时，所有 `scopeOf()` 都返回 undefined，隔离会**静默
-      // 退化成「都算根 scope」**。桌面版 DSH 的包在 app.asar 里，裸 import 会落到仓库旧
-      // devDependency；`host-deps.ts` 显式解析宿主路径（DSH_INSTALL_DIR / resourcesPath /
-      // argv）并 import 同一份文件 URL，保证与宿主 mcp-client 共用模块实例。宿主路径不可用
-      // 时（纯 Node 开发/测试）才回退裸 import，并逐次告警一次。
-      loadClient: (() => {
-        let warned = false
-        return async () => {
-          try {
-            const loaded = await loadHostModule('@deepseek-ai/dsh-mcp-client', {
-              onWarn: (message) => {
-                if (warned) return
-                warned = true
-                console.warn(message)
-              },
-            })
-            return loaded.module
-          } catch (error) {
-            console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-mcp-client 失败（agent 级 MCP 挂载不可用，可切回 managed）：'
-              + (error instanceof Error ? error.message : String(error)))
-            return undefined
-          }
-        }
-      })(),
+      loadClient: loadHostMcpClient,
       serverName: MCP_SERVER_NAME,
       command,
       cliAvailable: () => cliProbeState.available,
@@ -5155,28 +5270,36 @@ const plugin = definePlugin<Config>({
       ...mounterDeps,
       maxMounts: () => sharedMaxMcpProcesses(maxMcpProcessesNow),
       hostContext: ctx,
-      loadScope: (() => {
-        let warned = false
-        return async () => {
-          try {
-            const loaded = await loadHostModule('@deepseek-ai/dsh-scope', {
-              onWarn: (message) => {
-                if (warned) return
-                warned = true
-                console.warn(message)
-              },
-            })
-            return loaded.module
-          } catch (error) {
-            console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-scope 失败（per-workspace 不可用）：'
-              + (error instanceof Error ? error.message : String(error)))
-            return undefined
-          }
-        }
-      })(),
+      loadScope: loadHostScope,
       getTools: readToolsService,
     })
     mounter = combineMounters(perAgentMounter, workspaceMounter)
+
+    /**
+     * 单例 MCP 桥接层（phase 1 的 opt-in 模式）。
+     *
+     * 它与三个旧模式互斥：生效模式为 bridge 时全局托管行挂起，per-agent/per-workspace 的
+     * agent 挂载被回收；切换离开 bridge 时停止连接并注销 root 代理工具。bridge 的上游
+     * 使用临时中性 cwd（没有默认项目），所以不会从会话 / 工作区推断 projectPath。
+     */
+    const bridgeService = createBridge({
+      hostContext: ctx,
+      loadClient: loadHostMcpClient,
+      loadScope: loadHostScope,
+      getTools: readBridgeToolsService,
+      serverName: MCP_SERVER_NAME,
+      command,
+      // 调用中出现过的显式 projectPath 进入 GUI 项目候选；这是登记，不用于路由。
+      onProjectPath: (projectPath) => {
+        try {
+          projectRegistry.note(projectPath, 'MCP 调用')
+        } catch (error) {
+          console.warn('[dsh-codegraph] 登记 bridge MCP 调用的 projectPath 失败：'
+            + (error instanceof Error ? error.message : String(error)))
+        }
+      },
+      logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
+    })
 
     /**
      * agent 事件接线。刻意**不 await**挂载：agent/created 是 serial 派发
@@ -5198,9 +5321,13 @@ const plugin = definePlugin<Config>({
         // 所以实际路径上裁决总是先于 agent/created 存在。
         const mounter = getMounter()
         if (mounter === undefined) return
+        // bridge 的 root 代理工具对所有 agent 可见，不需要（也不允许）再按 agent 挂一份。
+        if ((runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE) === 'bridge') return
         // env 的同步预注入必须先于 per-agent 子进程 spawn（射程与实测边界见 env-gate.ts）。
         whenEnvReady(ctx as unknown as EnvGateContext, () => {
-          mounter.attach(agent, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
+          const mode = runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE
+          if (mode === 'bridge') return
+          mounter.attach(agent, mode)
           noteMountClock(agent)
         })
       })
@@ -5263,7 +5390,14 @@ const plugin = definePlugin<Config>({
        */
       if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
         // 进程清理跳过，但**注册表落盘不能跳过**：这是卸载路径上唯一的 flush 点。
-        return () => { projectRegistry.flush() }
+        return () => {
+          // 桥接上游子进程仍要显式释放：它不依赖 agent 的 scope 回收。
+          void bridgeService.stop().catch((error) => {
+            console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
+              + (error instanceof Error ? error.message : String(error)))
+          })
+          projectRegistry.flush()
+        }
       }
 
       const startupTimer = setTimeout(() => {
@@ -5278,6 +5412,12 @@ const plugin = definePlugin<Config>({
          * 500ms 内发生的重载或退出会把那次改动丢掉——表现就是「关掉的项目又回来了」。
          */
         projectRegistry.flush()
+        // 先让 frame/scope dispose 收掉 bridge 的唯一上游；若它仍留下子进程，下面的孤儿
+        // 扫描是第二道兜底。bridge 的 root 工具注册也在这里释放。
+        void bridgeService.stop().catch((error) => {
+          console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
+            + (error instanceof Error ? error.message : String(error)))
+        })
         clearTimeout(startupTimer)
         // 卸载前先把「还活着的项目」记下来：卸载后挂载表会被清空，之后就不知道该收哪些。
         const roots = [...new Set(
@@ -5353,7 +5493,11 @@ const plugin = definePlugin<Config>({
             // explore 输出是 markdown（不是 JSON），所以直接拿原文，与 /explore 路由同源。
             return await runCodegraph(cli.command, exploreArgs(cwd, query), cwd, cli.cliTimeoutMs, exec.signal)
           },
-        }, { when: () => isOnDemandMcp(maxMcpProcessesNow) })
+        }, {
+          // 按需档的「临时 CLI + 默认项目」语义与 bridge 的「每次显式 projectPath」冲突；
+          // bridge 生效时让位于 root 代理工具，避免同一能力出现两套同名来源。
+          when: () => isOnDemandMcp(maxMcpProcessesNow) && runtimeRef?.scopeDecision?.mode !== 'bridge',
+        })
       } catch (error) {
         console.warn('[dsh-codegraph] 注册按需工具失败：' + (error instanceof Error ? error.message : String(error)))
         return () => {}
@@ -5661,6 +5805,37 @@ const plugin = definePlugin<Config>({
       const previous = appliedScopeMode
       appliedScopeMode = effective
       const active = getMounter()
+      /**
+       * bridge：宿主 root scope 里的稳定代理工具 + 单例上游。它不需要 mounter，
+       * 也不依赖 agent 事件面；生效期间 per-agent/per-workspace 的挂载全部回收。
+       * 启动前同样要等 env 预注入就绪（上游子进程继承它注入的环境变量）。
+       */
+      if (effective === 'bridge') {
+        active?.detachAll()
+        whenEnvReady(ctx as unknown as EnvGateContext, () => {
+          // 等待 env 期间模式可能已经被改掉：过期回调不许再启动。
+          if (appliedScopeMode !== effective) return
+          void bridgeService.start().then(() => {
+            if (appliedScopeMode !== effective) {
+              // 启动途中又切走了：补一次停止，别留下没人拥有的上游。
+              void bridgeService.stop().catch(() => {})
+              return
+            }
+            console.log('[dsh-codegraph] bridge 模式已生效：' + decision.reason)
+          }, (error) => {
+            console.warn('[dsh-codegraph] bridge 模式启动失败（旧模式仍可按需切回）：'
+              + (error instanceof Error ? error.message : String(error)))
+          })
+        })
+        return
+      }
+      // 离开 bridge：回收 root 代理工具与唯一上游，再按目标模式接线。
+      if (previous === 'bridge') {
+        void bridgeService.stop().catch((error) => {
+          console.warn('[dsh-codegraph] 切换离开 bridge 时停止失败：'
+            + (error instanceof Error ? error.message : String(error)))
+        })
+      }
       if (active === undefined) return
       const scoped = effective === 'per-agent' || effective === 'per-workspace'
       if (scoped) {
@@ -5730,6 +5905,9 @@ const plugin = definePlugin<Config>({
     /** 检查一个项目的过期信号，必要时重建（幂等、每次运行每项目一次）。 */
     const maybeAutoReindex = async (projectPath: string): Promise<void> => {
       if (!autoReindexEnabled) return
+      // bridge 生效时全量 index 必须走桥接维护窗口（释放唯一上游的 writer lock）；
+      // 这里的旧后台路径直接抢锁会失败，留给 bridge 后续阶段的按需重建接管。
+      if (runtimeRef?.scopeDecision?.mode === 'bridge') return
       // 只在**已确认** CLI 不可用时跳过。刻意不写成 `!== true`：探测是挂载后异步跑的，
       // 会话的第一条 user/message 完全可能早于它落地（实测 ~200–300ms），用 `!== true`
       // 会在那个窗口里把检查静默吞掉——测试里表现为「有时查有时不查」。
@@ -5941,7 +6119,7 @@ const plugin = definePlugin<Config>({
       reprobe: () => runProbe(true),
     }, getRuntime, () => metricsCollector.access, projectRegistry, syncWorkspaces, () => {
       const rt = runtimeRef
-      return { mounter: rt?.mounter, decision: rt?.scopeDecision }
+      return { mounter: rt?.mounter, decision: rt?.scopeDecision, bridge: rt?.bridge }
     }, () => patchPath(ctx), (path) => generateProjectSummary(path, {
       force: true,
       intervalHours: typeof config.summaryIntervalHours === 'number' && config.summaryIntervalHours > 0
@@ -6050,7 +6228,13 @@ const plugin = definePlugin<Config>({
           refreshGuidance()
           return { defaultPath: resolved.defaultPath, effectivePath, status, current: resolved }
         }
-        const runtime: RuntimeSync = { scope, current: resolveStored(scope.get()), sync, mounter: getMounter() }
+        const runtime: RuntimeSync = {
+          scope,
+          current: resolveStored(scope.get()),
+          sync,
+          mounter: getMounter(),
+          bridge: bridgeService,
+        }
         runtimeRef = runtime
 
         sync(scope.get())
@@ -6062,6 +6246,10 @@ const plugin = definePlugin<Config>({
           // 插件卸载（HMR / 停用）时回收 per-agent 挂载：agent.ctx 的 scope 会随 agent
           // 回收，但插件被卸载时 agent 还活着，那些 MCP 子进程不该留到宿主的生命周期结束。
           getMounter()?.detachAll()
+          void bridgeService.stop().catch((error) => {
+            console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
+              + (error instanceof Error ? error.message : String(error)))
+          })
         }
       }, 'dsh-codegraph: settings')
     })
@@ -6087,6 +6275,7 @@ const plugin = definePlugin<Config>({
       const runtime: RuntimeSync = {
         current: resolved,
         mounter: getMounter(),
+        bridge: bridgeService,
         sync: (stored) => {
           // CG69：同 settings 分支，记下设置快照供迟到的 agent 服务重跑裁决
           lastStored = stored
@@ -6153,6 +6342,10 @@ const plugin = definePlugin<Config>({
         if (runtimeRef === runtime) runtimeRef = undefined
         // 插件卸载（HMR / 停用）时回收全部 per-agent 挂载：不依赖 agent 自己的销毁时机
         getMounter()?.detachAll()
+        void bridgeService.stop().catch((error) => {
+          console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
+            + (error instanceof Error ? error.message : String(error)))
+        })
       }
     }, 'dsh-codegraph: mcp fallback')
 

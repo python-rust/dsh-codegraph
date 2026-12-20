@@ -17,6 +17,7 @@ import { syncManagedMcpRow } from '../src/index.js'
 import type { McpSyncDecision } from '../src/index.js'
 import {
   DEFAULT_MCP_SCOPE,
+  MCP_SCOPE_MODES,
   agentMountDecision,
   createAgentMounter,
   normalizeMcpScope,
@@ -126,6 +127,20 @@ describe('P0：模式解析（resolveScopeMode）', () => {
     expect(normalizeMcpScope('nonsense', 'managed')).toBe('managed')
     expect(resolveScopeMode({ ...base, config: 'nonsense' }).mode).toBe('per-agent')
     expect(resolveScopeMode({ ...base, config: 'nonsense', agentEvents: false }).mode).toBe('managed')
+  })
+
+  it('bridge 是合法模式，且不依赖 agent 事件面；默认模式仍是 per-agent', () => {
+    expect(MCP_SCOPE_MODES).toContain('bridge')
+    expect(normalizeMcpScope('bridge')).toBe('bridge')
+    expect(DEFAULT_MCP_SCOPE).toBe('per-agent')
+    const d = resolveScopeMode({ ...base, config: 'bridge', agentEvents: false })
+    expect(d.mode).toBe('bridge')
+    expect(d.reason).toContain('projectPath')
+  })
+
+  it('bridge 仍受总开关与区块外手工行约束', () => {
+    expect(resolveScopeMode({ ...base, config: 'bridge', manageEnabled: false }).mode).toBe('managed')
+    expect(resolveScopeMode({ ...base, config: 'bridge', externalRow: true }).mode).toBe('managed')
   })
 })
 

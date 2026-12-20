@@ -1061,6 +1061,12 @@ window.__ModuleLoader__.load({
       'panel.sharedFallback': '⚠ per-workspace 未生效，已退回 managed：{reason}{tail}',
       'panel.sharedActiveTitle': '按工作区共享 MCP 生效中：同一工作区的会话与子代理复用同一个 MCP 服务器，不同工作区互相隔离',
       'panel.sharedActive': 'per-workspace 生效中：已为 {agents} 个会话提供 {connections} 个按工作区共享的 MCP 连接。全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
+      'panel.bridgeTitle': '单例 MCP 桥接：所有会话与子代理共享同一个没有默认项目的 codegraph 上游；每次调用必须显式传绝对 projectPath。不再按会话或工作区挂 MCP，也不会从会话 cwd 推断项目。',
+      'panel.bridgeFallback': '⚠ bridge 未生效，已退回 managed：{reason}{tail}',
+      'panel.bridgeReason': '前提不成立',
+      'panel.bridgeTail': '（当前仍是单服务器按会话热切换，功能正常）',
+      'panel.bridgeActiveTitle': '单例 MCP 桥接生效中：root scope 上一套稳定代理工具，插件内部唯一一条没有默认项目的上游连接',
+      'panel.bridgeActive': 'bridge 生效中：已注册 {tools} 个稳定代理工具，上游状态 {state}。每次调用必须显式传绝对 projectPath；全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
       'panel.adoptionTitle': '来自宿主的内存计数（session/event 的 tool/call），宿主重启即归零；项目按索引根归并。「文件探索」= grep/glob/read 这类本可交给 codegraph 的工具，bash 等不计入',
       'btn.cancel': '取消',
       'btn.setDefault': '设为默认项目',
@@ -1087,6 +1093,7 @@ window.__ModuleLoader__.load({
       'check.guidance': '注入使用指引',
       'check.perAgent': 'per-agent MCP 隔离',
       'check.shared': '按工作区共享 MCP',
+      'check.bridge': '单例 MCP 桥接',
       'hint.queryButtons': '搜索 = 符号列表（可点进详情）· 探索 = 相关符号源码 + 调用链 · 上下文 = 为任务组装上下文 · 三者都用左侧关键词',
       'list.statusEmpty': '还没读取到索引状态。',
       'list.noIndexHint': '该目录还没有索引：点下方「初始化索引」即可在本目录跑一次 `codegraph init`（只创建 .codegraph/，源文件不动；可用 `codegraph uninit` 撤销）。',
@@ -1195,7 +1202,8 @@ window.__ModuleLoader__.load({
       'msg.followOff': '已关闭跟随，托管行使用默认项目',
       'msg.mcpScopePerAgent': '已切到 per-agent：新会话将各挂一个独立的 MCP 进程（已开的会话也会补挂）',
       'msg.mcpScopeShared': '已切到 per-workspace：同一工作区的会话与子代理将共用一个 MCP 连接（已开的会话会按工作区补挂）',
-      'msg.mcpScopeManaged': '已切回 managed：全局托管行已恢复，按 agent / 按工作区的挂载已回收',
+      'msg.mcpScopeBridge': '已切到 bridge：所有会话与子代理共享一个没有默认项目的上游，调用必须显式传绝对 projectPath',
+      'msg.mcpScopeManaged': '已切回 managed：全局托管行已恢复，按 agent / 按工作区 / 单例桥接的挂载已回收',
       'msg.settingUpdated': '设置已更新',
       'msg.reprobeOk': '重新探测成功：CLI 可用，systemPrompt 两段已注入。',
       'msg.reprobeFailed': '重新探测完成：CLI 仍不可用，原因见下方。',
@@ -1425,6 +1433,8 @@ window.__ModuleLoader__.load({
       'summary.checkPerAgentHint': '每个 agent 一个独立 MCP 进程，多项目并行时不再共享目录。',
       'summary.checkShared': '按工作区共享 MCP',
       'summary.checkSharedHint': '每个工作区一个 MCP 连接，工作区内的会话与子代理共享；不同工作区互不共用。',
+      'summary.checkBridge': '单例 MCP 桥接',
+      'summary.checkBridgeHint': '所有会话与子代理共享一个没有默认项目的上游；每次调用必须显式传绝对 projectPath。',
       'summary.maxProcs': 'MCP 常驻子进程上限',
       'summary.maxProcsHint': '常驻几个 MCP 子进程。填 0 = 按需：不常驻，工具每次调用临时启动、用完退出（空闲占 0 进程，单次调用慢约 1 秒）。调小只影响之后的挂载，已在跑的进程不会被强杀。',
       'summary.maxProcsSharedHint': 'per-workspace 下按工作区连接数计上限；留空（自动）= 不设上限，填 0 = 按需（不常驻），填正数 = 最多 N 个工作区连接。',
@@ -1521,6 +1531,12 @@ window.__ModuleLoader__.load({
       'panel.sharedFallback': '⚠ per-workspace is not in effect; fell back to managed: {reason}{tail}',
       'panel.sharedActiveTitle': 'Per-workspace MCP sharing is active: sessions and subagents in the same workspace reuse one MCP server; different workspaces stay isolated',
       'panel.sharedActive': 'per-workspace is active: {connections} shared MCP connection(s) serve {agents} sessions. The global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
+      'panel.bridgeTitle': 'Singleton MCP bridge: every session and subagent shares one codegraph upstream that has no default project; every call must pass an absolute projectPath. Nothing is mounted per session or workspace, and no project is inferred from a session cwd.',
+      'panel.bridgeFallback': '⚠ bridge is not in effect; fell back to managed: {reason}{tail}',
+      'panel.bridgeReason': 'the precondition does not hold',
+      'panel.bridgeTail': ' (still a single server hot-switching per session — everything works normally)',
+      'panel.bridgeActiveTitle': 'Singleton MCP bridge is active: one stable set of root-scope proxy tools backed by a single upstream with no default project',
+      'panel.bridgeActive': 'bridge is active: {tools} stable proxy tool(s) registered; upstream state {state}. Every call must pass an absolute projectPath; the global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
       'panel.adoptionTitle': 'In-memory counters from the host (session/event tool/call), reset when the host restarts; projects are merged by index root. “File exploration” = tools like grep/glob/read that codegraph could have handled; bash and friends are not counted',
       'btn.cancel': 'Cancel',
       'btn.setDefault': 'Set as default project',
@@ -1547,6 +1563,7 @@ window.__ModuleLoader__.load({
       'check.guidance': 'Inject usage guidance',
       'check.perAgent': 'per-agent MCP isolation',
       'check.shared': 'Share MCP per workspace',
+      'check.bridge': 'Singleton MCP bridge',
       'hint.queryButtons': 'Search = symbol list (click through to details) · Explore = relevant symbol sources + call chains · Context = assemble context for a task · all three use the keyword on the left',
       'list.statusEmpty': 'Index status has not been read yet.',
       'list.noIndexHint': 'This directory has no index yet: click “Initialize index” below to run `codegraph init` once here (it only creates .codegraph/ and leaves source files alone; `codegraph uninit` removes it).',
@@ -1655,7 +1672,8 @@ window.__ModuleLoader__.load({
       'msg.followOff': 'Following turned off; the managed row uses the default project',
       'msg.mcpScopePerAgent': 'Switched to per-agent: new sessions each mount a separate MCP process (open sessions are backfilled too)',
       'msg.mcpScopeShared': 'Switched to per-workspace: sessions and subagents in the same workspace share one MCP connection (open sessions are backfilled by workspace)',
-      'msg.mcpScopeManaged': 'Switched back to managed: the global managed row is restored and scoped (per-agent / per-workspace) mounts are reclaimed',
+      'msg.mcpScopeBridge': 'Switched to bridge: all sessions and subagents share one upstream with no default project; calls must pass an absolute projectPath',
+      'msg.mcpScopeManaged': 'Switched back to managed: the global managed row is restored and per-agent / per-workspace / bridge mounts are reclaimed',
       'msg.settingUpdated': 'Setting updated',
       'msg.reprobeOk': 'Reprobe succeeded: the CLI is available and both systemPrompt sections are injected.',
       'msg.reprobeFailed': 'Reprobe finished: the CLI is still unavailable — see the reason below.',
@@ -1881,6 +1899,8 @@ window.__ModuleLoader__.load({
       'summary.checkPerAgentHint': 'One separate MCP process per agent, so parallel projects no longer share a directory.',
       'summary.checkShared': 'Share MCP per workspace',
       'summary.checkSharedHint': 'One MCP connection per workspace, shared by the workspace’s sessions and subagents; different workspaces do not share it.',
+      'summary.checkBridge': 'Singleton MCP bridge',
+      'summary.checkBridgeHint': 'Every session and subagent shares one upstream with no default project; each call must pass an absolute projectPath.',
       'summary.maxProcs': 'Max resident MCP processes',
       'summary.maxProcsHint': 'How many MCP subprocesses stay resident. 0 = on demand: nothing stays resident, the tool starts per call and exits afterwards (zero idle processes, about 1 second slower per call). Lowering it only affects future mounts — running processes are not killed.',
       'summary.maxProcsSharedHint': 'Under per-workspace this caps workspace connections: leave empty (auto) for no limit, 0 = on demand (nothing resident), a positive number = at most N workspace connections.',
@@ -2946,6 +2966,7 @@ window.__ModuleLoader__.load({
             effectiveMcpScope: typeof data.effectiveMcpScope === 'string' ? data.effectiveMcpScope : 'managed',
             mcpScopeReason: typeof data.mcpScopeReason === 'string' ? data.mcpScopeReason : '',
             agentMounts: typeof data.agentMounts === 'number' ? data.agentMounts : 0,
+            bridge: data.bridge && typeof data.bridge === 'object' ? data.bridge : null,
           })
         } catch {
           setMcp(null)
@@ -3370,7 +3391,9 @@ window.__ModuleLoader__.load({
               ? t('msg.mcpScopePerAgent')
               : value === 'per-workspace'
                 ? t('msg.mcpScopeShared')
-                : t('msg.mcpScopeManaged'),
+                : value === 'bridge'
+                  ? t('msg.mcpScopeBridge')
+                  : t('msg.mcpScopeManaged'),
           }[key] || t('msg.settingUpdated'))
         } catch (err) {
           setError(err.message)
@@ -4262,6 +4285,19 @@ window.__ModuleLoader__.load({
                                 t('check.shared'),
                               ],
                             }, 'shared'),
+                            jsx('label', {
+                              className: 'cg_check',
+                              title: t('panel.bridgeTitle'),
+                              children: [
+                                jsx('input', {
+                                  type: 'checkbox',
+                                  checked: defaultInfo.mcpScope === 'bridge',
+                                  disabled: !defaultInfo,
+                                  onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'bridge' : 'managed'),
+                                }),
+                                t('check.bridge'),
+                              ],
+                            }, 'bridge'),
                           ],
                         }, 'scopeChecks')
                         : null,
@@ -4285,6 +4321,15 @@ window.__ModuleLoader__.load({
                       }),
                     })
                     : null,
+                  defaultInfo && defaultInfo.mcpScope === 'bridge' && defaultInfo.effectiveMcpScope !== 'bridge'
+                    ? jsx('p', {
+                      className: 'cg_warn',
+                      children: t('panel.bridgeFallback', {
+                        reason: defaultInfo.mcpScopeReason || t('panel.bridgeReason'),
+                        tail: t('panel.bridgeTail'),
+                      }),
+                    })
+                    : null,
                   defaultInfo && defaultInfo.effectiveMcpScope === 'per-agent'
                     ? jsx('p', {
                       className: 'cg_mcpMeta',
@@ -4299,6 +4344,16 @@ window.__ModuleLoader__.load({
                       children: t('panel.sharedActive', {
                         agents: String(defaultInfo.agentMounts ?? 0),
                         connections: String(defaultInfo.sharedConnections ?? 0),
+                      }),
+                    })
+                    : null,
+                  defaultInfo && defaultInfo.effectiveMcpScope === 'bridge'
+                    ? jsx('p', {
+                      className: 'cg_mcpMeta',
+                      title: t('panel.bridgeActiveTitle'),
+                      children: t('panel.bridgeActive', {
+                        tools: String(mcpTools ? mcpTools.tools : (defaultInfo.bridge?.registeredTools ?? 0)),
+                        state: String(defaultInfo.bridge?.state ?? '—'),
                       }),
                     })
                     : null,
@@ -6271,6 +6326,7 @@ window.__ModuleLoader__.load({
       const data = state.data ?? {}
       const perAgent = data.effectiveMcpScope === 'per-agent'
       const perWorkspace = data.effectiveMcpScope === 'per-workspace'
+      const perBridge = data.effectiveMcpScope === 'bridge'
       const scopeFallback = data.mcpScope === 'per-agent' && !perAgent
         ? t('panel.perAgentFallback', {
           reason: data.mcpScopeReason || t('panel.perAgentReason'),
@@ -6281,7 +6337,12 @@ window.__ModuleLoader__.load({
             reason: data.mcpScopeReason || t('panel.perAgentReason'),
             tail: t('panel.perAgentTail'),
           })
-          : ''
+          : data.mcpScope === 'bridge' && !perBridge
+            ? t('panel.bridgeFallback', {
+              reason: data.mcpScopeReason || t('panel.bridgeReason'),
+              tail: t('panel.bridgeTail'),
+            })
+            : ''
       // 采纳率：取「已索引项目」那一组的窄口径（discoveryRate 才是该看的数，见
       // AdoptionSummary 的注释；宽口径被 read 调用稀释到 2% 量级，没有参考价值）。
       const indexedGroup = (state.metrics && state.metrics.grouped && state.metrics.grouped.indexed) || {}
@@ -6330,24 +6391,32 @@ window.__ModuleLoader__.load({
                 perAgent, false, (value) => handlers.patch({ mcpScope: value ? 'per-agent' : 'managed' })),
               summaryCheck('cgs-perworkspace', t('summary.checkShared'), t('summary.checkSharedHint'),
                 perWorkspace, false, (value) => handlers.patch({ mcpScope: value ? 'per-workspace' : 'managed' })),
+              summaryCheck('cgs-bridge', t('summary.checkBridge'), t('summary.checkBridgeHint'),
+                perBridge, false, (value) => handlers.patch({ mcpScope: value ? 'bridge' : 'managed' })),
               scopeFallback !== ''
                 ? jsx('p', { className: 'cgs_msgErr', children: scopeFallback })
                 : null,
-              jsx(SummaryMaxProcs, {
-                configured: typeof data.maxMcpProcessesConfigured === 'number' ? data.maxMcpProcessesConfigured : 0,
-                effective: Number(data.maxMcpProcesses ?? 0),
-                recommended: Number(data.recommendedMaxMcpProcesses ?? 1),
-                defaultValue: Math.max(1, Math.floor(Number(data.recommendedMaxMcpProcesses ?? 1) / 2)),
-                cpuCount: Number(data.hostCpuCount ?? 0),
-                freeMemMB: Number(data.hostFreeMemMB ?? 0),
-                mode: perWorkspace ? 'per-workspace' : 'per-agent',
-                onCommit: (value) => handlers.patch({ maxMcpProcesses: value }),
-              }, 'maxProcs'),
-              jsx(SummaryIdleRecycle, {
-                value: typeof data.idleRecycleMinutes === 'number' ? data.idleRecycleMinutes : 60,
-                minMinutes: Number(data.idleRecycleMinMinutes ?? 5),
-                onCommit: (value) => handlers.patch({ idleRecycleMinutes: value }),
-              }, 'idleRecycle'),
+              perBridge
+                ? null
+                : jsxs(React.Fragment, {
+                  children: [
+                    jsx(SummaryMaxProcs, {
+                      configured: typeof data.maxMcpProcessesConfigured === 'number' ? data.maxMcpProcessesConfigured : 0,
+                      effective: Number(data.maxMcpProcesses ?? 0),
+                      recommended: Number(data.recommendedMaxMcpProcesses ?? 1),
+                      defaultValue: Math.max(1, Math.floor(Number(data.recommendedMaxMcpProcesses ?? 1) / 2)),
+                      cpuCount: Number(data.hostCpuCount ?? 0),
+                      freeMemMB: Number(data.hostFreeMemMB ?? 0),
+                      mode: perWorkspace ? 'per-workspace' : 'per-agent',
+                      onCommit: (value) => handlers.patch({ maxMcpProcesses: value }),
+                    }, 'maxProcs'),
+                    jsx(SummaryIdleRecycle, {
+                      value: typeof data.idleRecycleMinutes === 'number' ? data.idleRecycleMinutes : 60,
+                      minMinutes: Number(data.idleRecycleMinMinutes ?? 5),
+                      onCommit: (value) => handlers.patch({ idleRecycleMinutes: value }),
+                    }, 'idleRecycle'),
+                  ],
+                }, 'legacyLimits'),
             ],
           }), 'agent'),
           summarySection(t('summary.runtimeSection'), jsxs('div', {
