@@ -24,11 +24,15 @@ import {
   fmtBytes,
   fmtNum,
   fmtTime,
+  pendingFiles,
   positiveIntText,
+  preferredProjectPath,
   queryOutputEmpty,
   seenAgoText,
   shortPath,
   staleReasons,
+  syncDecision,
+  syncProjects,
   truncationNote,
 } from './pure.js'
 
@@ -65,7 +69,7 @@ window.__ModuleLoader__.load({
     const I18N_ZH = {
       'card.desc': '代码图谱：索引状态、符号搜索、callers/callees/impact、一键 sync/index。',
       'card.summary': '代码图谱：索引状态、符号搜索、探索/上下文、一键 sync/index。',
-      'panel.title': 'Codegraph 控制台',
+      'panel.title': 'CodeGraph 控制台',
       'panel.tabSearch': '搜索结果',
       'panel.tabDetail': '符号详情',
       'panel.cancelTitle': '终止正在跑的 codegraph CLI（SIGTERM，3s 后整组 SIGKILL）',
@@ -76,15 +80,15 @@ window.__ModuleLoader__.load({
       'panel.groupSearch': '搜索与查询',
       'panel.groupResults': '结果',
       'panel.groupAgent': 'Agent 集成',
-      'panel.movedTitle': '索引维护与符号查询已移到「项目汇总」',
-      'panel.movedHint': '左栏「项目汇总」→ 选项目 → 维护 / 查询。这里保留接线、索引状态与诊断。',
-      'panel.openSummary': '打开项目汇总',
+      'panel.movedTitle': '索引维护与符号查询已移到「CodeGraph」',
+      'panel.movedHint': '左栏「CodeGraph」→ 选项目 → 维护 / 查询。这里保留接线、索引状态与诊断。',
+      'panel.openSummary': '打开 CodeGraph',
       'panel.rowLifecycle': '生命周期',
       'panel.rowDiagnostics': '查看与诊断',
       'panel.rowOtherQueries': '其他查询',
       'panel.rowPrompts': '提示词注入',
       'panel.rowMcp': 'MCP 桥接',
-      'panel.setCurrentTitle': '把当前路径设为 GUI 当前项目（用于卡片默认查询与项目汇总），不改变 MCP 桥接',
+      'panel.setCurrentTitle': '把当前路径设为 GUI 当前项目（用于卡片默认查询与 CodeGraph 面板），不改变 MCP 桥接',
       'panel.seenProjects': '已见项目',
       'panel.currentProject': '(当前项目)',
       'panel.rawStatusJson': '原始 JSON（status --json）',
@@ -244,8 +248,24 @@ window.__ModuleLoader__.load({
       'msg.copyUnavailable': '自动复制不可用（{error}）：诊断包已展开在下方，手动全选复制即可。',
       'error.noClipboard': '当前环境没有 navigator.clipboard（非安全上下文？）',
       // —— PS1「项目汇总」：左栏项目名单 + 右栏六页签 ——
-      'summary.title': '项目汇总',
+      'summary.title': 'CodeGraph',
       'summary.search': '搜索项目',
+      'summary.refresh': '刷新列表和当前项目状态',
+      'summary.allSync': '一键同步',
+      'summary.allSyncHint': '检查列表中 {n} 个已索引项目，只增量同步有改动的项目。不会初始化或重建。',
+      'summary.noSyncTargets': '当前列表中没有已索引的项目',
+      'summary.checking': '检查中',
+      'summary.syncing': '同步中',
+      'summary.batchProgress': '{phase} {i}/{total} · {name}',
+      'summary.batchCancel': '停止',
+      'summary.batchCancelled': '已停止。',
+      'summary.batchDone': '已同步 {synced} · 已是最新 {current}',
+      'summary.batchIssues': '跳过 {skipped} · 失败 {failed}',
+      'summary.batchReason.unindexed': '索引已移除',
+      'summary.batchReason.unknown': '无法确认索引状态',
+      'summary.batchReason.busy': '正在建索引',
+      'summary.batchReason.rebuild': '需重建索引',
+      'summary.noMatches': '没有匹配的项目',
       'summary.empty': '还没有登记任何项目。在任意项目里用过 codegraph 之后，它会自动出现在这里。',
       'summary.loading': '正在读取项目列表…',
       'summary.loadFailed': '读取项目列表失败：{error}',
@@ -415,7 +435,7 @@ window.__ModuleLoader__.load({
       'summary.healthGood': '索引完好',
       'summary.healthPending': '有 {n} 个文件待同步',
       'summary.healthParseErrors': '有 {n} 个文件解析失败',
-      'summary.healthIncomplete': '索引状态为「{state}」，建议重建',
+      'summary.healthRepair': '有引用或文件符号待补全，可增量同步',
       'summary.healthUnindexed': '尚未建立索引',
       'summary.indexedAt': '上次索引：{time}',
       'summary.placeholder': '这一页还在建设中。当前版本先做完了「概览」，其余五页会按同样的数据源逐步补上。',
@@ -425,7 +445,7 @@ window.__ModuleLoader__.load({
       'summary.settingsHint': '下面这些设置对所有项目生效，不跟着左栏选中的项目变。',
       'summary.backToProject': '返回项目',
       'summary.currentProject': '当前项目（GUI）',
-      'summary.currentProjectHint': '仅用于项目汇总与卡片里的默认查询目标，不参与 MCP 桥接（每次工具调用都必须显式传绝对 projectPath）。',
+      'summary.currentProjectHint': '仅用于 CodeGraph 面板与卡片里的默认查询，不参与 MCP 桥接（每次工具调用都必须显式传绝对 projectPath）。',
       'summary.setCurrent': '把左栏选中的项目设为当前项目',
       'summary.currentSet': '当前项目已更新',
       'summary.agentSection': 'Agent 集成',
@@ -457,7 +477,7 @@ window.__ModuleLoader__.load({
     const I18N_EN = {
       'card.desc': 'Code graph: index status, symbol search, callers/callees/impact, one-click sync/index.',
       'card.summary': 'Code graph: index status, symbol search, explore/context, impact analysis, one-click sync/index.',
-      'panel.title': 'Codegraph console',
+      'panel.title': 'CodeGraph console',
       'panel.tabSearch': 'Search results',
       'panel.tabDetail': 'Symbol detail',
       'panel.cancelTitle': 'Terminate the running codegraph CLI (SIGTERM, then SIGKILL the whole group after 3s)',
@@ -468,15 +488,15 @@ window.__ModuleLoader__.load({
       'panel.groupSearch': 'Search and queries',
       'panel.groupResults': 'Results',
       'panel.groupAgent': 'Agent integration',
-      'panel.movedTitle': 'Index maintenance and symbol queries moved to Project summary',
-      'panel.movedHint': 'Sidebar “Project summary” → pick a project → Maintenance / Query. Wiring, index status and diagnostics stay here.',
-      'panel.openSummary': 'Open project summary',
+      'panel.movedTitle': 'Index maintenance and symbol queries moved to CodeGraph',
+      'panel.movedHint': 'Sidebar “CodeGraph” → pick a project → Maintenance / Query. Wiring, index status and diagnostics stay here.',
+      'panel.openSummary': 'Open CodeGraph',
       'panel.rowLifecycle': 'Lifecycle',
       'panel.rowDiagnostics': 'Inspect and diagnose',
       'panel.rowOtherQueries': 'Other queries',
       'panel.rowPrompts': 'Prompt injection',
       'panel.rowMcp': 'MCP bridge',
-      'panel.setCurrentTitle': 'Set the current path as the GUI current project (used for the card’s default queries and project summary); it does not change the MCP bridge',
+      'panel.setCurrentTitle': 'Set the current path as the default for the card and CodeGraph panel without changing the MCP bridge',
       'panel.seenProjects': 'Projects seen',
       'panel.currentProject': '(current project)',
       'panel.rawStatusJson': 'Raw JSON (status --json)',
@@ -636,8 +656,24 @@ window.__ModuleLoader__.load({
       'msg.copyUnavailable': 'Auto-copy is unavailable ({error}): the diagnostic bundle is expanded below — select it all and copy manually.',
       'error.noClipboard': 'This environment has no navigator.clipboard (insecure context?)',
       // —— PS1 "Project summary": project rail + six tabs ——
-      'summary.title': 'Projects',
+      'summary.title': 'CodeGraph',
       'summary.search': 'Search projects',
+      'summary.refresh': 'Refresh the list and current project status',
+      'summary.allSync': 'Sync all',
+      'summary.allSyncHint': 'Check {n} indexed projects in this list. Sync only pending changes. Never initialize or rebuild.',
+      'summary.noSyncTargets': 'No indexed projects in this list',
+      'summary.checking': 'Checking',
+      'summary.syncing': 'Syncing',
+      'summary.batchProgress': '{phase} {i}/{total} · {name}',
+      'summary.batchCancel': 'Stop',
+      'summary.batchCancelled': 'Stopped.',
+      'summary.batchDone': 'Synced {synced} · Up to date {current}',
+      'summary.batchIssues': 'Skipped {skipped} · Failed {failed}',
+      'summary.batchReason.unindexed': 'Index removed',
+      'summary.batchReason.unknown': 'Could not verify index status',
+      'summary.batchReason.busy': 'Indexing',
+      'summary.batchReason.rebuild': 'Rebuild required',
+      'summary.noMatches': 'No matching projects',
       'summary.empty': 'No projects registered yet. Any project that has used codegraph shows up here automatically.',
       'summary.loading': 'Reading the project list…',
       'summary.loadFailed': 'Could not read the project list: {error}',
@@ -803,7 +839,7 @@ window.__ModuleLoader__.load({
       'summary.healthGood': 'Index is healthy',
       'summary.healthPending': '{n} files pending sync',
       'summary.healthParseErrors': '{n} files failed to parse',
-      'summary.healthIncomplete': 'Index state is "{state}" — a rebuild is recommended',
+      'summary.healthRepair': 'Sync to complete missing references or file symbols',
       'summary.healthUnindexed': 'No index built yet',
       'summary.indexedAt': 'Last indexed: {time}',
       'summary.placeholder': 'This tab is still under construction. The current build finishes "Overview"; the other five follow the same data sources.',
@@ -813,7 +849,7 @@ window.__ModuleLoader__.load({
       'summary.settingsHint': 'These settings apply to every project; they do not follow the project selected on the left.',
       'summary.backToProject': 'Back to project',
       'summary.currentProject': 'Current project (GUI)',
-      'summary.currentProjectHint': 'Used only for the project summary and the card’s default queries; it does not take part in the MCP bridge (every tool call must pass an absolute projectPath).',
+      'summary.currentProjectHint': 'Used only for the CodeGraph panel and the card’s default queries, not the MCP bridge (each tool call requires an absolute projectPath).',
       'summary.setCurrent': 'Set the project selected on the left as current',
       'summary.currentSet': 'Current project updated',
       'summary.agentSection': 'Agent integration',
@@ -1130,6 +1166,13 @@ window.__ModuleLoader__.load({
       '.cgs_search{width:100%;height:30px;box-sizing:border-box;padding:0 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
       '.cgs_search:focus{border-color:var(--dsw-alias-state-business-primary)}',
       '.cgs_list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:2px;padding-right:2px}',
+      '.cgs_railActions{flex:none;display:flex;align-items:center;gap:8px;min-width:0}',
+      '.cgs_railActions .cgs_search{min-width:0;flex:1}',
+      '.cgs_railActions button{flex:none}',
+      '.cgs_batch{flex:none;display:grid;gap:4px;min-width:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}',
+      '.cgs_batch progress{width:100%;height:4px;accent-color:var(--dsw-alias-brand-primary)}',
+      '.cgs_batch details{max-height:120px;overflow-y:auto}',
+      '.cgs_batch summary{cursor:pointer}',
       // 列表项：圆角升到 md（与卡片同档）。选中态不再画一圈蓝框——那看起来像焦点环，
       // 而「选中」是位置状态；改成底色 + 左侧 2px 强调条（内投影），层级一眼可辨。
       // flex:none 必须有：.cgs_list 是定高的列向 flex（overflow-y:auto），可见性面板展开后
@@ -1517,7 +1560,7 @@ window.__ModuleLoader__.load({
      * 形状不符（JSON 解析失败时的 `{raw}`、或 CLI 报错文本）才回落到原始文本。
      */
     const statusCells = (status) => {
-      const pending = status.pendingChanges && typeof status.pendingChanges === 'object' ? status.pendingChanges : {}
+      const pending = status.pendingChanges ?? status.index?.pendingChanges ?? {}
       return [
         cell(t('meta.status'), status.initialized ? t('meta.indexed') : t('meta.uninitialized'), { tone: status.initialized ? 'cg_badgeOk' : 'cg_badgeWarn' }),
         cell(t('meta.version'), String(status.version ?? '—'), { mono: true }),
@@ -1869,7 +1912,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const loadStatus = () => fetchStatus(effectivePath)
+      const loadStatus = () => Promise.all([fetchStatus(effectivePath), loadProjects()])
 
       /**
        * 取采纳率（P1）。刻意**不**并入 loadStatus：采纳率是宿主侧内存里的累计值，
@@ -1903,11 +1946,10 @@ window.__ModuleLoader__.load({
        */
       const loadProjects = async () => {
         try {
-          const data = await api('/api/dsh-codegraph/projects')
+          const data = await api('/api/dsh-codegraph/projects', { cache: 'no-store' })
           setProjects(Array.isArray(data.projects) ? data.projects : [])
         } catch {
-          // 项目列表是便利功能：拿不到就不显示，不打扰用户
-          setProjects([])
+          // 轮询失败时保留上一次快照。
         }
       }
 
@@ -1936,10 +1978,18 @@ window.__ModuleLoader__.load({
           loadInfo()
           loadStatus()
           loadAdoption()
-          loadProjects()
           loadTelemetry()
         }
       }, [open])
+
+      useVisibleProjectRefresh(open, loadProjects)
+      React.useEffect(() => {
+        if (!open || loading || settingCurrent) return
+        const entry = projects.find((item) => item.path === effectivePath)
+        if ((entry && entry.indexed !== status?.initialized) || syncDecision(status) === 'busy') {
+          fetchStatus(effectivePath)
+        }
+      }, [projects])
 
       // 目标路径一换，上一个目录的「确认初始化」就不该还挂着——否则很容易在 A 目录点上
       // 确认、切到 B 目录再点一次，把 B 给初始化了（那正是这个动作最该防的误伤）。
@@ -2060,7 +2110,7 @@ window.__ModuleLoader__.load({
           setOk(t('msg.uninitDone', { path: data.path || effectivePath, output: (data.output || '').slice(0, 160) }))
           setStatus(null)
           clearIndexResults()
-          await Promise.all([loadStatus(), loadInfo(), loadProjects()])
+          await Promise.all([loadStatus(), loadInfo()])
         } catch (err) {
           setError(err.message)
         } finally {
@@ -2153,8 +2203,7 @@ window.__ModuleLoader__.load({
           })
           setOk(t('msg.initDone', { output: (data.output || '').slice(0, 200) }))
           clearIndexResults()
-          await loadStatus()
-          await loadInfo()
+          await Promise.all([loadStatus(), loadInfo()])
         } catch (err) {
           setError(err.message)
         } finally {
@@ -2365,7 +2414,7 @@ window.__ModuleLoader__.load({
               jsxs('span', {
                 className: 'cg_cardHeadText',
                 children: [
-                  jsx('span', { className: 'cg_cardName', children: 'Codegraph' }),
+                  jsx('span', { className: 'cg_cardName', children: t('summary.title') }),
                   jsx('span', { className: 'cg_cardDescription', children: t('card.desc') }),
                 ],
               }),
@@ -3063,7 +3112,53 @@ window.__ModuleLoader__.load({
     /** 把任意 catch 到的东西变成一行可读文案。 */
     const summaryErrorText = (error) => (error instanceof Error ? error.message : String(error))
 
-    /** 侧栏图标：四宫格（「一堆项目」的语义，比列表图标更像汇总）。 */
+    function batchFeedback(batch) {
+      if (!batch) return null
+      if (batch.kind === 'running') {
+        return jsxs('div', {
+          className: 'cgs_batch', role: 'status',
+          children: [batch.text, jsx('progress', { max: batch.total, value: batch.i - 1, 'aria-label': batch.text })],
+        })
+      }
+      const { skipped, failed } = batch
+      return jsxs('div', {
+        className: 'cgs_batch', 'aria-live': 'polite',
+        children: [
+          (batch.cancelled ? t('summary.batchCancelled') + ' ' : '') + t('summary.batchDone', batch),
+          skipped.length || failed.length
+            ? jsxs('details', {
+              children: [
+                jsx('summary', {
+                  className: failed.length ? 'cgs_msgErr' : undefined,
+                  children: t('summary.batchIssues', { skipped: skipped.length, failed: failed.length }),
+                }),
+                ...failed.map(({ project, error }) => jsx('div', { title: project.path, children: project.name + ': ' + error }, project.path)),
+                ...skipped.map(({ project, reason }) => jsx('div', { title: project.path, children: project.name + ': ' + t('summary.batchReason.' + reason) }, project.path)),
+              ],
+            }) : null,
+        ],
+      })
+    }
+
+    /** 可见时只轮询轻量列表；重获焦点时立即追上从别处发起的索引变化。 */
+    function useVisibleProjectRefresh(enabled, refresh) {
+      const callback = React.useRef(refresh)
+      React.useEffect(() => { callback.current = refresh }, [refresh])
+      React.useEffect(() => {
+        if (!enabled || typeof window.addEventListener !== 'function') return undefined
+        const check = () => { if (!document.hidden) callback.current() }
+        document.addEventListener('visibilitychange', check)
+        window.addEventListener('focus', check)
+        const timer = window.setInterval(check, 8000)
+        return () => {
+          window.clearInterval(timer)
+          window.removeEventListener('focus', check)
+          document.removeEventListener('visibilitychange', check)
+        }
+      }, [enabled])
+    }
+
+    /** 连接三个节点，描边随侧栏的选中态和主题变化。 */
     function SummaryPanelIcon(props) {
       const size = typeof props?.size === 'number' ? props.size : 20
       return jsx('svg', {
@@ -3072,15 +3167,15 @@ window.__ModuleLoader__.load({
         viewBox: '0 0 24 24',
         fill: 'none',
         stroke: 'currentColor',
-        'stroke-width': 1.8,
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round',
+        strokeWidth: 1.8,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
         'aria-hidden': 'true',
         children: [
-          jsx('rect', { x: 3.5, y: 3.5, width: 7, height: 7, rx: 1.5 }, 'a'),
-          jsx('rect', { x: 13.5, y: 3.5, width: 7, height: 7, rx: 1.5 }, 'b'),
-          jsx('rect', { x: 3.5, y: 13.5, width: 7, height: 7, rx: 1.5 }, 'c'),
-          jsx('rect', { x: 13.5, y: 13.5, width: 7, height: 7, rx: 1.5 }, 'd'),
+          jsx('path', { d: 'M7.6 10.5 16.4 5.5M7.6 13.5l8.8 5M19 7v10' }, 'links'),
+          jsx('circle', { cx: 5, cy: 12, r: 3 }, 'source'),
+          jsx('circle', { cx: 19, cy: 4.5, r: 2.5 }, 'upper'),
+          jsx('circle', { cx: 19, cy: 19.5, r: 2.5 }, 'lower'),
         ],
       })
     }
@@ -3206,9 +3301,8 @@ window.__ModuleLoader__.load({
         return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: detailState.error }) })
       }
       const status = detailState.status ?? {}
-      const pending = status.pendingChanges && typeof status.pendingChanges === 'object' ? status.pendingChanges : {}
       const languages = Array.isArray(status.languages) ? status.languages : []
-      const pendingAdded = Number(pending.added ?? 0) + Number(pending.modified ?? 0)
+      const pendingCount = pendingFiles(status)
       // `filesWithParseErrors` 在 CLI 1.6.0 的 `status --json` 里**根本不存在**（顶层与
       // index.* 都没有）。此前用 `Number(x ?? 0)` 读会得到 0，于是「解析失败」变成一条永远
       // 不触发的假指标——看起来一切正常、实际从来不报。只有真给了数字才当信号；
@@ -3218,32 +3312,29 @@ window.__ModuleLoader__.load({
       const parseErrors = typeof parseErrorsRaw === 'number' && Number.isFinite(parseErrorsRaw)
         ? parseErrorsRaw
         : undefined
-      const indexStateValue = typeof status.index?.state === 'string' ? status.index.state : ''
-      // 索引「完整」与「没建过」是两件事：initialized=true 但 state=stale/building 时
-      // 不能说健康，也不能说没索引。
-      const indexIncomplete = indexStateValue !== '' && indexStateValue !== 'complete'
+      const decision = syncDecision(status)
       // 「这个项目在做什么」优先用 AI 写的那句；没有时退回规则句，并提示怎么才
       // 会有——不拿规则句冒充「准确描述」。
       const summary = project?.summary
       const hasSummary = summary !== undefined
         && typeof summary.text === 'string' && summary.text !== ''
 
-      // 健康状态：按「没索引 → 解析失败 → 索引不完整 → 有改动待同步 → 完好」的严重度降序取第一条。
+      // 概览与批量同步共用判定，避免把需要重建的索引显示成健康。
       // 同时给出色档：一句话之外还要一个状态圆点，扫一眼就知道要不要动手（原先只有一个
       // 中性色句子，健康与「待同步」看起来一模一样）。
       let health = t('summary.healthGood')
       let healthTone = 'ok'
-      if (status.initialized !== true) {
+      if (decision === 'unindexed') {
         health = t('summary.healthUnindexed')
         healthTone = 'idle'
+      } else if (decision === 'busy' || decision === 'rebuild' || decision === 'unknown') {
+        health = t('summary.batchReason.' + decision)
+        healthTone = 'warn'
       } else if (typeof parseErrors === 'number' && parseErrors > 0) {
         health = t('summary.healthParseErrors', { n: fmtNum(parseErrors) })
         healthTone = 'warn'
-      } else if (indexIncomplete) {
-        health = t('summary.healthIncomplete', { state: indexStateValue })
-        healthTone = 'warn'
-      } else if (pendingAdded > 0) {
-        health = t('summary.healthPending', { n: fmtNum(pendingAdded) })
+      } else if (decision === 'sync') {
+        health = pendingCount ? t('summary.healthPending', { n: fmtNum(pendingCount) }) : t('summary.healthRepair')
         healthTone = 'warn'
       }
       const healthDotClass = healthTone === 'ok'
@@ -4184,7 +4275,7 @@ window.__ModuleLoader__.load({
 
     /** 维护页：索引健康 + 同步/重建/解锁/删除 + 原始 JSON。 */
     function SummaryMaintenance(props) {
-      const [busy, setBusy] = React.useState('')
+      const busy = props.operation?.path === props.projectPath ? props.operation.action : ''
       const [result, setResult] = React.useState({ kind: 'idle' })
       const [showRaw, setShowRaw] = React.useState(false)
       const [confirming, setConfirming] = React.useState(false)
@@ -4200,23 +4291,12 @@ window.__ModuleLoader__.load({
       const [nameDraft, setNameDraft] = React.useState(String(props.name ?? ''))
       React.useEffect(() => { setNameDraft(String(props.name ?? '')) }, [props.name])
       const status = props.status ?? {}
-      const pending = status.pendingChanges && typeof status.pendingChanges === 'object' ? status.pendingChanges : {}
       const index = status.index && typeof status.index === 'object' ? status.index : {}
-      /**
-       * 未索引的项目：这里是**唯一**的「起点」动作。
-       *
-       * 判据与卡片一致：用 `/status?path=<本项目>` 的 `initialized === false`，
-       * 不能用项目列表里的 indexed（那个是祖先口径，monorepo 子目录会误判）。
-       */
+      const pending = status.pendingChanges ?? index.pendingChanges ?? {}
       const unindexed = status.initialized === false
-      /*
-       * 主按钮**由索引状态决定**——这才是「现在该点哪个」的答案：
-       *   - state 为空或 'complete' → 「同步」（增量、秒级，日常动作）；
-       *   - 其它（stale / building / 未知中间态）→ 「重建索引」（CLI 明说只有它能修好过期）。
-       * 此前四个按钮等权，用户只能自己判断。
-       */
-      const indexState = String(index.state ?? '')
-      const primaryAction = indexState === '' || indexState === 'complete' ? 'sync' : 'reindex'
+      const decision = syncDecision(status)
+      const disabled = props.locked || typeof status.initialized !== 'boolean' || decision === 'busy'
+      const primaryAction = decision === 'rebuild' ? 'reindex' : 'sync'
 
       /** 取消进行中的 sync / index / init（长任务在汇总页也不能只有「关掉页面」一条退路）。 */
       const cancelRun = () => {
@@ -4245,7 +4325,7 @@ window.__ModuleLoader__.load({
       }
 
       const run = (action, path) => {
-        setBusy(action)
+        props.setOperation({ action, path })
         setResult({ kind: 'idle' })
         api('/api/dsh-codegraph/' + action, {
           method: 'POST',
@@ -4254,13 +4334,15 @@ window.__ModuleLoader__.load({
         })
           .then(() => {
             setResult({ kind: 'ok', text: t('summary.maintenance.done') })
-            if (typeof props.onRefresh === 'function') props.onRefresh()
           })
           .catch((error) => setResult({
             kind: 'failed',
             text: t('summary.maintenance.error', { error: summaryErrorText(error) }),
           }))
-          .finally(() => setBusy(''))
+          .finally(() => {
+            props.setOperation(null)
+            props.onRefresh()
+          })
       }
 
       /*
@@ -4376,7 +4458,7 @@ window.__ModuleLoader__.load({
                         jsx('button', {
                           type: 'button',
                           className: confirmInit ? 'cgs_btnDanger' : 'cgs_btn',
-                          disabled: busy !== '',
+                          disabled,
                           title: t('summary.maintenance.initTitle'),
                           onClick: runInit,
                           children: busy === 'init'
@@ -4406,14 +4488,14 @@ window.__ModuleLoader__.load({
                         jsx('button', {
                           type: 'button',
                           className: primaryAction === 'sync' ? 'cgs_btn' : 'cgs_footBtn',
-                          disabled: busy !== '',
+                          disabled: disabled || decision !== 'sync',
                           onClick: () => run('sync', props.projectPath),
                           children: busy === 'sync' ? t('summary.maintenance.running') : t('summary.maintenance.sync'),
                         }),
                         jsx('button', {
                           type: 'button',
                           className: primaryAction === 'reindex' ? 'cgs_btn' : 'cgs_footBtn',
-                          disabled: busy !== '',
+                          disabled,
                           onClick: () => run('index', props.projectPath),
                           children: busy === 'index' ? t('summary.maintenance.running') : t('summary.maintenance.reindex'),
                         }),
@@ -4442,7 +4524,7 @@ window.__ModuleLoader__.load({
                         jsx('button', {
                           type: 'button',
                           className: 'cgs_footBtn',
-                          disabled: busy !== '',
+                          disabled,
                           onClick: () => run('unlock', props.projectPath),
                           children: busy === 'unlock' ? t('summary.maintenance.running') : t('summary.maintenance.unlock'),
                         }),
@@ -4471,7 +4553,7 @@ window.__ModuleLoader__.load({
                               ? jsx('button', {
                                 type: 'button',
                                 className: 'cgs_btnDanger',
-                                disabled: busy !== '',
+                                disabled,
                                 onClick: () => {
                                   setConfirming(false)
                                   run('uninit', props.projectPath)
@@ -4481,7 +4563,7 @@ window.__ModuleLoader__.load({
                               : jsx('button', {
                                 type: 'button',
                                 className: 'cgs_btnDanger',
-                                disabled: busy !== '',
+                                disabled,
                                 onClick: () => setConfirming(true),
                                 children: t('summary.maintenance.uninit'),
                               }),
@@ -4803,20 +4885,48 @@ window.__ModuleLoader__.load({
         return () => releaseStyle()
       }, [])
 
-      const loadList = React.useCallback(() => {
-        // 刷新时别先卸成 loading：可见性面板挂在 ready 上，卸掉重挂滚动位置就归零了
-        // （勾选完「抖动滚回顶部」实测）。已有数据就留着原样，只补第一次加载的 loading。
-        setListState((prev) => (prev.kind === 'ready' ? prev : { kind: 'loading' }))
-        api('/api/dsh-codegraph/summary/list')
-          .then((data) => setListState({
-            kind: 'ready',
-            projects: Array.isArray(data.projects) ? data.projects : [],
+      const listSeq = React.useRef(0)
+      const loadList = React.useCallback(async () => {
+        const seq = ++listSeq.current
+        try {
+          const data = await api('/api/dsh-codegraph/summary/list', { cache: 'no-store' })
+          if (seq !== listSeq.current) return
+          const projects = Array.isArray(data.projects) ? data.projects : []
+          setListState({
+            kind: 'ready', projects,
             effectivePath: String(data.effectivePath ?? data.defaultPath ?? ''),
-          }))
-          .catch((error) => setListState({ kind: 'failed', error: summaryErrorText(error) }))
+          })
+        } catch (error) {
+          if (seq === listSeq.current) setListState((prev) => prev.kind === 'ready'
+            ? { ...prev, error: summaryErrorText(error) }
+            : { kind: 'failed', error: summaryErrorText(error) })
+        }
       }, [])
 
-      React.useEffect(() => { loadList() }, [loadList])
+      React.useEffect(() => {
+        loadList()
+        return () => { listSeq.current++ }
+      }, [loadList])
+      const [operation, setOperation] = React.useState(null)
+      const [batch, setBatch] = React.useState(null)
+      const batchRun = React.useRef(null)
+      const syncing = batch?.kind === 'running'
+      React.useEffect(() => () => {
+        batchRun.current?.abort()
+        batchRun.current = null
+      }, [])
+      const refreshProject = () => {
+        loadList()
+        setStatusReload((count) => count + 1)
+      }
+      useVisibleProjectRefresh(!syncing, () => {
+        if (detailState.kind === 'failed' || (detailState.kind === 'ready'
+          && (detailState.status.initialized !== indexed || syncDecision(detailState.status) === 'busy'))) {
+          refreshProject()
+        } else {
+          loadList()
+        }
+      })
 
       /**
        * 页头「初始化索引」的快捷入口（2026-12：用户反馈「对没初始化的项目做初始化不够快捷」）。
@@ -4837,6 +4947,7 @@ window.__ModuleLoader__.load({
         }
         if (initState !== 'confirm') return
         setInitState('running')
+        setOperation({ path: selectedPath, action: 'init' })
         setInitMessage(undefined)
         api('/api/dsh-codegraph/init', {
           method: 'POST',
@@ -4846,13 +4957,14 @@ window.__ModuleLoader__.load({
           .then(() => {
             setInitState('idle')
             setInitMessage({ ok: true, text: t('summary.maintenance.done') })
-            // 列表里的圆点/徽标要跟着变绿，状态卡也要从「未索引」翻成「已索引」。
-            loadList()
-            setStatusReload((count) => count + 1)
           })
           .catch((error) => {
             setInitState('idle')
             setInitMessage({ ok: false, text: t('summary.maintenance.error', { error: summaryErrorText(error) }) })
+          })
+          .finally(() => {
+            setOperation(null)
+            refreshProject()
           })
       }
 
@@ -4904,6 +5016,7 @@ window.__ModuleLoader__.load({
             if (hidden === true && selectedPath === path) setSelectedPath('')
             // 接口已回整张名单，直接用它：不再二次拉取，也就没有「loading → 重挂 → 滚动归零」那一下抖动
             if (Array.isArray(data.projects)) {
+              listSeq.current++
               setListState((prev) => (prev.kind === 'ready'
                 ? { kind: 'ready', projects: data.projects, effectivePath: prev.effectivePath }
                 : { kind: 'ready', projects: data.projects, effectivePath: '' }))
@@ -4964,36 +5077,30 @@ window.__ModuleLoader__.load({
         message,
       }
 
-      // 首次拿到列表时自动选中一个项目——优先「当前项目且已索引」，其次任意已索引，
-      // 最后才退回当前项目路径 / 第一个。为什么不直接用 effectivePath：GUI 当前项目
-      // 可能未索引（例如刚切到一个还没 init 的目录），打开就是一片空数字。
+      const projects = listState.kind === 'ready' ? listState.projects : []
+      const selected = projects.find((entry) => entry.path === selectedPath && !entry.hidden)
+      const indexed = selected?.indexed
+      // 保留当前选择；旧子目录归并后优先选回所属索引根。
       React.useEffect(() => {
-        if (listState.kind !== 'ready' || selectedPath !== '') return
-        const entries = listState.projects
-        const preferred = entries.find((entry) => entry.path === listState.effectivePath && entry.indexed === true)
-          ?? entries.find((entry) => entry.indexed === true)
-          ?? entries.find((entry) => entry.path === listState.effectivePath)
-          ?? entries[0]
-        if (preferred !== undefined) setSelectedPath(String(preferred.path ?? ''))
-      }, [listState, selectedPath])
+        if (listState.kind !== 'ready' || selected !== undefined) return
+        setSelectedPath(preferredProjectPath(listState.projects, listState.effectivePath, selectedPath))
+      }, [listState, selected, selectedPath])
 
-      // 选中项目 → 拉 status。三个大数字只有这一个来源，不在前端二次推算。
       React.useEffect(() => {
-        if (selectedPath === '') {
-          setDetailState({ kind: 'idle' })
-          return undefined
-        }
+        if (selectedPath === '' || indexed === undefined) return undefined
         let cancelled = false
         setDetailState({ kind: 'loading' })
-        api('/api/dsh-codegraph/status' + qs({ path: selectedPath }))
+        api('/api/dsh-codegraph/status' + qs({ path: selectedPath }), { cache: 'no-store' })
           .then((data) => {
-            if (!cancelled) setDetailState({ kind: 'ready', status: data.status ?? {} })
+            if (cancelled) return
+            setDetailState({ kind: 'ready', path: selectedPath, status: data.status ?? {} })
+            if (data.status?.initialized !== indexed) loadList()
           })
           .catch((error) => {
-            if (!cancelled) setDetailState({ kind: 'failed', error: summaryErrorText(error) })
+            if (!cancelled) setDetailState({ kind: 'failed', path: selectedPath, error: summaryErrorText(error) })
           })
         return () => { cancelled = true }
-      }, [selectedPath, statusReload])
+      }, [selectedPath, indexed, statusReload, loadList])
 
       /** 手动保存描述：空字符串 = 清除，交回自动校准。 */
       const saveSummaryText = (text) => {
@@ -5048,7 +5155,6 @@ window.__ModuleLoader__.load({
           .finally(() => setProbing(false))
       }
 
-      const projects = listState.kind === 'ready' ? listState.projects : []
       // 被隐藏的项目：左栏列表里看不到，但登记还在——所以标题右侧的「显示/全部」
       // 开关既是计数、也是把它们勾回来的入口。
       const hiddenCount = projects.filter((entry) => entry.hidden === true).length
@@ -5076,13 +5182,43 @@ window.__ModuleLoader__.load({
         ? projects
         : projects.filter((entry) => String(entry.name ?? '').toLowerCase().includes(visKeyword)
           || String(entry.path ?? '').toLowerCase().includes(visKeyword))
-      const selected = projects.find((entry) => entry.path === selectedPath)
-      /*
-       * 选中的项目要不要「初始化」：判据与卡片、与维护页是**同一个**——
-       * `/status?path=<本项目>` 的 `initialized === false`（不是列表里的 `indexed`：
-       * 那个是祖先口径，monorepo 子目录会误判成「已索引」）。
-       */
-      const needsInit = detailState.kind === 'ready' && (detailState.status ?? {}).initialized === false
+      const detail = detailState.path === selectedPath ? detailState : { kind: 'loading' }
+      const needsInit = detail.kind === 'ready' && detail.status.initialized === false
+      const shownIndexed = detail.kind === 'ready' ? detail.status.initialized ?? indexed : indexed
+      const locked = operation !== null || initState === 'running' || syncing
+      const indexViewKey = selectedPath + ':' + indexed + ':' + statusReload
+
+      const targets = visible.filter((entry) => entry.indexed === true)
+      const syncHint = targets.length ? t('summary.allSyncHint', { n: targets.length }) : t('summary.noSyncTargets')
+      const syncAll = async () => {
+        if (locked || batchRun.current || !targets.length) return
+        const controller = new AbortController()
+        batchRun.current = controller
+        const { signal } = controller
+        try {
+          const result = await syncProjects(targets, {
+            signal,
+            progress: (project, phase, i) => setBatch({
+              kind: 'running', i, total: targets.length,
+              text: t('summary.batchProgress', { phase: t('summary.' + phase), i, total: targets.length, name: project.name }),
+            }),
+            readStatus: async (path) => {
+              const data = await api('/api/dsh-codegraph/status' + qs({ path }), { cache: 'no-store', signal })
+              return data.status
+            },
+            sync: (path) => api('/api/dsh-codegraph/sync', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ path }), signal,
+            }),
+          })
+          if (batchRun.current === controller) setBatch({ kind: 'done', ...result, cancelled: signal.aborted })
+        } finally {
+          if (batchRun.current === controller) {
+            batchRun.current = null
+            refreshProject()
+          }
+        }
+      }
 
       return jsxs('div', {
         className: 'cgs_root',
@@ -5105,6 +5241,15 @@ window.__ModuleLoader__.load({
                     className: 'cgs_railHead',
                     children: [
                       jsx('h2', { className: 'cgs_railTitle', children: t('summary.title') }),
+                      jsx('button', {
+                        type: 'button', className: 'cg_iconBtn',
+                        title: t('summary.refresh'), 'aria-label': t('summary.refresh'),
+                        onClick: refreshProject,
+                        children: jsx('svg', {
+                          width: 14, height: 14, viewBox: '0 0 24 24', 'aria-hidden': 'true',
+                          children: jsx('path', { d: REFRESH_PATH, fill: 'currentColor' }),
+                        }),
+                      }),
                       listState.kind === 'ready'
                         ? jsxs('button', {
                           type: 'button',
@@ -5203,22 +5348,35 @@ window.__ModuleLoader__.load({
                     : null,
                 ],
               }),
-              jsx('input', {
-                className: 'cgs_search',
-                type: 'search',
-                value: query,
-                placeholder: t('summary.search'),
-                'aria-label': t('summary.search'),
-                onChange: (event) => setQuery(event.target.value),
+              jsxs('div', {
+                className: 'cgs_railActions',
+                children: [
+                  jsx('input', {
+                    className: 'cgs_search',
+                    type: 'search',
+                    value: query,
+                    placeholder: t('summary.search'),
+                    'aria-label': t('summary.search'),
+                    onChange: (event) => setQuery(event.target.value),
+                  }),
+                  jsx('button', {
+                    type: 'button', className: 'cgs_footBtn',
+                    title: syncing ? t('summary.batchCancel') : syncHint,
+                    disabled: !syncing && (targets.length === 0 || locked),
+                    onClick: syncing ? () => batchRun.current?.abort() : syncAll,
+                    children: syncing ? t('summary.batchCancel') : t('summary.allSync'),
+                  }),
+                ],
               }),
+              batchFeedback(batch),
               listState.kind === 'loading'
                 ? jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
                 : null,
-              listState.kind === 'failed'
-                ? jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: listState.error }) })
+              listState.error
+                ? jsx('div', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: listState.error }) })
                 : null,
               listState.kind === 'ready' && visible.length === 0
-                ? jsx('div', { className: 'cgs_empty', children: t('summary.empty') })
+                ? jsx('div', { className: 'cgs_empty', children: t(projects.length ? 'summary.noMatches' : 'summary.empty') })
                 : null,
               jsx('div', {
                 className: 'cgs_list',
@@ -5231,7 +5389,8 @@ window.__ModuleLoader__.load({
                       type: 'button',
                       className: 'cgs_itemMain',
                       onClick: () => {
-                        setSelectedPath(String(project.path ?? ''))
+                        if (project.path === selectedPath) refreshProject()
+                        else setSelectedPath(String(project.path ?? ''))
                         // 点项目 = 直接回到它的详情：设置页正盖着右栏，不切回去的话
                         // 用户会以为「点了没反应」。
                         setShowSettings(false)
@@ -5363,8 +5522,8 @@ window.__ModuleLoader__.load({
                       children: [
                         jsx('h2', { className: 'cgs_headTitle', children: String(selected.name ?? selected.path ?? '') }),
                         jsx('span', {
-                          className: selected.indexed === true ? 'cgs_badge cgs_badgeOn' : 'cgs_badge',
-                          children: selected.indexed === true ? t('summary.indexed') : t('summary.notIndexed'),
+                          className: shownIndexed ? 'cgs_badge cgs_badgeOn' : 'cgs_badge',
+                          children: shownIndexed ? t('summary.indexed') : t('summary.notIndexed'),
                         }),
                         // 未索引时页头直接给「初始化」：不用先切到维护页（那是**唯一**能让
                         // 这个项目跑起来的动作，其余动作在此之前都是死路）。两步确认。
@@ -5372,7 +5531,7 @@ window.__ModuleLoader__.load({
                           ? jsx('button', {
                             type: 'button',
                             className: initState === 'confirm' ? 'cgs_btnDanger cgs_headAction' : 'cgs_btn cgs_headAction',
-                            disabled: initState === 'running',
+                            disabled: locked,
                             title: t('summary.maintenance.initTitle'),
                             onClick: quickInit,
                             children: initState === 'running'
@@ -5403,7 +5562,7 @@ window.__ModuleLoader__.load({
                 jsx('div', {
                   className: 'cgs_tabPanel',
                   children: tab === 'overview'
-                    ? summaryOverview(detailState, selected, {
+                    ? summaryOverview(detail, selected, {
                       running: regenerateState.kind === 'running',
                       error: regenerateState.kind === 'failed' ? regenerateState.error : undefined,
                       onRegenerate: regenerateSummary,
@@ -5423,22 +5582,23 @@ window.__ModuleLoader__.load({
                       },
                     })
                     : tab === 'structure'
-                      ? jsx(SummaryStructure, { projectPath: String(selected.path ?? '') }, 'structure')
+                      ? jsx(SummaryStructure, { projectPath: String(selected.path ?? '') }, 'structure:' + indexViewKey)
                       : tab === 'features'
-                        ? jsx(SummaryFeatures, { projectPath: String(selected.path ?? '') }, 'features')
+                        ? jsx(SummaryFeatures, { projectPath: String(selected.path ?? '') }, 'features:' + indexViewKey)
                         : tab === 'composition'
                           ? jsx(SummaryComposition, {
                             projectPath: String(selected.path ?? ''),
-                            status: detailState.kind === 'ready' ? detailState.status : {},
-                          }, 'composition')
+                            status: detail.kind === 'ready' ? detail.status : {},
+                          }, 'composition:' + indexViewKey)
                           : tab === 'query'
                             ? jsx(SummaryQuery, { projectPath: String(selected.path ?? '') }, 'query')
                             : jsx(SummaryMaintenance, {
                               projectPath: String(selected.path ?? ''),
                               name: String(selected.name ?? ''),
                               onRename: renameProject,
-                              status: detailState.kind === 'ready' ? detailState.status : {},
-                              onRefresh: () => setStatusReload((count) => count + 1),
+                              operation, setOperation, locked,
+                              status: detail.kind === 'ready' ? detail.status : {},
+                              onRefresh: refreshProject,
                             }, 'maintenance'),
                 }, 'body'),
               ],
@@ -5508,7 +5668,7 @@ window.__ModuleLoader__.load({
         name: 'settings.kit.item',
         id: 'codegraph',
         order: 60,
-        label: () => "Codegraph",
+        label: () => t('summary.title'),
       }, CodegraphSettingsCard))
       // DSH ≤0.1.5：设置 → 插件 的「插件配置」标签页，keyed 插槽按 settings 命名空间派发。
       ctx.slots.inject('settings.plugin.item', () => ctx.slots.register({

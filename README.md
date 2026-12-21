@@ -13,7 +13,7 @@
 - **自动索引维护（`autoIndex`，默认开）**：合法 MCP 调用前自动 init 未索引的 Git 项目 / linked worktree、过期时自动全量重建；按 checkout 监听 Git HEAD 并在维护窗口内 `sync` 或重建；订阅 `worktree/cleanup` 生命周期并在 `removed` 时清理该 worktree 自己的 `.codegraph`。
 - **索引两条路径、超时分两档**：`sync` 增量，`index [--force]` 全量重建走 `indexTimeoutMs`（默认 600000ms，0 = 不限时）；`status` / `query` / `callers` / `callees` / `impact` / `node` 走 `cliTimeoutMs`（默认 60000ms，0 = 不限时）。超时与取消走「SIGTERM → 3s 清理窗口 → SIGKILL」的进程组升级链，POSIX 与 Windows 同一套语义；索引类操作进行中卡片有「取消」按钮，关闭页面也会中止 CLI。
 - **索引判定**：只看 `.codegraph/` 下的 `*.db` 索引库，与 CLI 同口径从目标目录向上解析到 git 根，monorepo 子目录里的会话归并到索引根；只看目录存在会把 CLI 安装数据 `~/.codegraph` 误判成项目索引，本插件不这样做。
-- **「项目汇总」面板（左栏入口）**：把已索引项目汇成一页；左栏候选 = 宿主工作区 + 活跃会话目录 + 插件观察到的路径 + GUI 当前项目；右栏覆盖概览、结构、功能（内置规则的可下钻功能树）、构成、查询与维护；「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开，24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖）。
+- **「CodeGraph」面板（左栏入口）**：已索引的项目排在未索引的项目前面，两组内按最近使用排序。左栏候选 = 宿主工作区 + 活跃会话目录 + 插件观察到的路径 + GUI 当前项目；右栏覆盖概览、结构、功能（内置规则的可下钻功能树）、构成、查询与维护；「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开，24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖）。
 - **系统提示词两段**：公告段（`plugin:dsh-codegraph`，order 150，≤70 字符）与 usage 段（`plugin:dsh-codegraph:usage`，order 151，≤600 字符，CODEGRAPH_START 区块）；两段门禁不同，见「系统提示词」。
 - **采纳率与诊断包**：从宿主 `session/event` 只读统计 `mcp__codegraph__*` 的采纳率；`/diagnose` 输出 CLI 探测、索引状态、GUI 当前项目、bridge 状态、迁移结果、脱敏补丁摘录、自动索引维护、最近一次 CLI 失败与采纳率。
 
@@ -130,7 +130,9 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 - `GET /default-path` 返回 GUI 当前项目（`defaultPath` / `effectivePath`）、索引状态、CLI 探测、`command`、`autoIndex`、`indexMaintenance`、三个开关、`bridge`、`mcpTools`、`migration` 与可选 `blockedReason`；会等待首次迁移完成，但不等待 bridge 启动或 env 就绪。若当前项目已索引会按门禁装配 checkout watcher。
 - `POST /default-path` 只读取 `path`（trim 后非空且必须是已存在目录；允许未索引目录；其它键忽略），更新 settings 的 `defaultPath` 与 GUI 当前项目内存值；**不触发迁移、不启停 bridge、不装配/撤销生命周期**。响应包含 `persisted` 与当前最小状态（不含 `cliAvailable` / `cliProbeAt` / `indexMaintenance` / `autoIndex` / `command`，需要完整元信息请再 `GET /default-path`）。
 - `GET /projects` 与 `GET /summary/list` 返回相同形状 `{ ok, projects, indexedCount, effectivePath, defaultPath }`；候选来自宿主工作区、活跃会话目录与插件观察到的路径（含 GUI 当前项目，`via` 标为「GUI 当前项目」），每次现算索引状态，monorepo 子目录归并到索引根。刻意不读 `~/.dsh/sessions/`（DSH 内部存储格式，改格式即静默失效），不运行 CLI 探测；`effectivePath` / `defaultPath` 永远只是 GUI 当前项目。`/summary/list` 用于汇总左栏，每条带目录名 `name`。
-- 项目汇总右栏页签：概览、结构、功能（下钻的功能树）、构成、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；同步与重建可取消）。功能归类全部是写死在 `client-src/pure.js` 的规则（特征文件 + 目录 + 文件名，见 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型；第三方库、测试、一次性脚本、备份与临时目录、构建产物与静态资源默认折叠且不计入功能统计；模块类型看特征文件而不是目录名，漏归类的文件不会被藏起来，模块卡片上直接写「未归类 N」。项目描述是面板里唯一的 AI 内容（`summaryAi`，默认开），手改后不再被自动校准覆盖。
+- 面板可见时每 8 秒刷新项目列表，窗口重新获得焦点时也会刷新。子仓库自动建好索引后，列表会把子目录归到子仓库根，选中项目的索引状态随之更新。点标题旁的刷新按钮可立即重读列表和当前项目状态。
+- 「一键同步」逐个检查当前搜索结果中可见的已索引项目。只有文件发生增删改、引用待解析或文件符号待补全时，才会运行 `sync`，不会初始化或重建索引。可以中途停止，跳过和失败原因可在结果中展开。
+- CodeGraph 右栏页签：概览、结构、功能（下钻的功能树）、构成、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；同步与重建可取消）。功能归类全部是写死在 `client-src/pure.js` 的规则（特征文件 + 目录 + 文件名，见 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型；第三方库、测试、一次性脚本、备份与临时目录、构建产物与静态资源默认折叠且不计入功能统计；模块类型看特征文件而不是目录名，漏归类的文件不会被藏起来，模块卡片上直接写「未归类 N」。项目描述是面板里唯一的 AI 内容（`summaryAi`，默认开），手改后不再被自动校准覆盖。
 
 ## CLI 面
 
@@ -167,7 +169,7 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 | `/api/dsh-codegraph/uninit` | POST | **删除 `.codegraph/`** `{ path }`（`codegraph uninit -f`）；走桥接维护窗口；未索引目录回 409；撤销的是索引所在的**根** |
 | `/api/dsh-codegraph/telemetry` | GET | 只读转达上游匿名用量统计状态 `{ enabled, output }` |
 | `/api/dsh-codegraph/projects` | GET | 项目候选 `{ projects, indexedCount, effectivePath, defaultPath }`；含宿主工作区、活跃会话、观察到的路径与 GUI 当前项目；每条现算索引态 |
-| `/api/dsh-codegraph/summary/list` | GET | 项目汇总左栏候选，响应形状与 `/projects` 相同（每条另带 `name`） |
+| `/api/dsh-codegraph/summary/list` | GET | CodeGraph 左栏候选，响应形状与 `/projects` 相同（每条另带 `name`） |
 | `/api/dsh-codegraph/summary/visibility` | POST | 项目显示/隐藏 `{ path, hidden }` |
 | `/api/dsh-codegraph/summary/rename` | POST | 项目自定义显示名 `{ path, name }`（≤60 字符；空串恢复目录名） |
 | `/api/dsh-codegraph/summary/describe` | POST | 手写项目描述 `{ path, text }`（≤500 字符；空串交回自动校准） |

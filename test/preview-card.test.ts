@@ -268,7 +268,10 @@ process.on('exit', () => {
 describe('「项目汇总」整页预览（--summary）', () => {
   it('第一层：模块卡（设备固件 / 服务端 / 小程序）', () => {
     const html = render(['--summary'], 'codegraph-summary-features.html')
-    expect(html, '缺少页面骨架').toContain('项目汇总')
+    expect(html, '左栏标题').toContain('class="cgs_railTitle">CodeGraph<')
+    expect(html).toContain('>一键同步<')
+    expect(html).toContain('检查列表中 2 个已索引项目')
+    expect(html).toContain('刷新列表和当前项目状态')
     expect(html, '缺少面包屑根').toContain('全部模块')
     expect(html, '缺少模块卡').toContain('class="cgs_treeCard"')
     expect(html, '模块类型没渲染').toContain('设备固件')

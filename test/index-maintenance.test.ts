@@ -1219,6 +1219,58 @@ function writeNamedStub(name: string, lines: string[]): string {
 }
 
 describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () => {
+  it('MCP 自动建子仓索引后，面板刷新到独立根并保留原子目录的显示设置', async () => {
+    const { main, nested } = makeNestedGitRepo()
+    const sub = join(nested, 'src')
+    const stub = writeNamedStub('nested-status', [
+      "const args = process.argv.slice(2)",
+      "if (args[0] === '--version') { console.log('1.6.7'); process.exit(0) }",
+      'const parent = ' + JSON.stringify(main),
+      'const child = ' + JSON.stringify(nested),
+      "if (args[0] === 'init') {",
+      "  fs.mkdirSync(path.join(args.at(-1), '.codegraph'))",
+      "  fs.writeFileSync(path.join(args.at(-1), '.codegraph', 'codegraph.db'), 'child')",
+      '}',
+      "const projectPath = fs.existsSync(path.join(child, '.codegraph', 'codegraph.db')) ? child : parent",
+      'console.log(JSON.stringify({ initialized: true, projectPath, fileCount: projectPath === child ? 2 : 99 }))',
+    ])
+    const routes = mountBridgeApp(stub, { defaultPath: main })
+    const deps = bridgeMocks.state.deps!
+    const list = async (route = 'summary/list') => {
+      const response = await callRoute(routes, '/api/dsh-codegraph/' + route)
+      return (response.body?.projects as Array<{ path: string; indexed: boolean }>).filter((row) => row.path.startsWith(main))
+    }
+    const status = () => callRoute(routes, '/api/dsh-codegraph/status', {
+      url: '/api/dsh-codegraph/status?path=' + encodeURIComponent(sub),
+    })
+    try {
+      deps.onProjectPath!(sub)
+      expect((await status()).body?.status).toMatchObject({ initialized: false, projectPath: sub })
+      expect(await list()).toMatchObject([{ path: main, indexed: true }, { path: sub, indexed: false }])
+      const sync = await callRoute(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: sub } })
+      expect(sync.body?.error).toContain('当前仓库没有可同步的索引')
+      for (const [route, body] of [['rename', { name: 'child' }], ['visibility', { hidden: true }], ['describe', { text: 'manual note' }]] as const) {
+        const response = await callRoute(routes, '/api/dsh-codegraph/summary/' + route, {
+          method: 'POST', body: { path: sub, ...body },
+        })
+        expect(response.status).toBe(200)
+      }
+      await deps.beforeCall!({ name: 'mcp__codegraph__codegraph_explore', args: { projectPath: sub }, projectPath: sub })
+      deps.onProjectPath!(nested)
+      for (const route of ['summary/list', 'projects']) {
+        const rows = await list(route)
+        expect(rows).toHaveLength(2)
+        expect(rows.find((row) => row.path === nested)).toMatchObject({
+          name: 'child', indexed: true, hidden: true, summary: { text: 'manual note', source: 'manual' },
+        })
+      }
+      expect((await status()).body?.status).toMatchObject({ initialized: true, projectPath: nested, fileCount: 2 })
+      expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+    } finally {
+      routes.cleanup()
+    }
+  })
+
   it('手动 /init /index /sync /uninit 全部经过桥接维护窗口；诊断字段可见', async () => {
     bridgeMocks.state.maintenanceCalls = 0
     const echo = writeNamedStub('bridge-echo', [

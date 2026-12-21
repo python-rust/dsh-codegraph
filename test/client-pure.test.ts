@@ -16,14 +16,86 @@ import {
   moduleAnchorOf,
   moduleKindEvidence,
   moduleKindOf,
+  pendingFiles,
   positiveIntText,
+  preferredProjectPath,
   queryOutputEmpty,
   seenAgoText,
   shortPath,
   sideKindOf,
   staleReasons,
+  syncDecision,
+  syncProjects,
   truncationNote,
 } from '../client-src/pure.js'
+
+describe('CodeGraph 项目选择和按需同步', () => {
+  const pending = { initialized: true, index: { state: 'complete' }, pendingChanges: { added: 0, modified: 0, removed: 2 } }
+  const current = { ...pending, pendingChanges: { added: 0, modified: 0, removed: 0 } }
+
+  it('子目录自动归并后选中最近的独立根，不选隐藏或同名前缀的项目', () => {
+    const projects = ['/app', '/app/ab', '/app/a'].map((path) => ({ path, indexed: true }))
+    expect(preferredProjectPath(projects, '/app', '/app/a/src')).toBe('/app/a')
+    expect(preferredProjectPath(projects, '/app/abc', '')).toBe('/app')
+    const hidden = projects.map((item) => ({ ...item, hidden: true }))
+    expect(preferredProjectPath(hidden, '/app', '')).toBe('')
+    expect(preferredProjectPath([...hidden, { path: '/b', indexed: false }], '/app', '')).toBe('/b')
+  })
+
+  it('只删除文件也需要同步，不能用 sync 代替初始化、重建或未知状态', () => {
+    expect(pendingFiles(pending)).toBe(2)
+    expect(syncDecision(pending)).toBe('sync')
+    expect(syncDecision({ initialized: true, index: { pendingChanges: { added: 1 } } })).toBe('sync')
+    expect(syncDecision(current)).toBe('current')
+    expect(syncDecision({ ...current, index: { pendingRefs: 1 } })).toBe('sync')
+    expect(syncDecision({ ...current, index: { filesNeedingReindex: 1 } })).toBe('sync')
+    expect(syncDecision({ ...pending, index: { state: 'indexing' }, rebuildInProgress: false })).toBe('rebuild')
+    expect(syncDecision({ ...pending, initialized: false })).toBe('unindexed')
+    expect(syncDecision({ ...pending, rebuildInProgress: true })).toBe('busy')
+    expect(syncDecision({ ...pending, index: { state: 'indexing' } })).toBe('busy')
+    expect(syncDecision({ ...pending, index: { state: 'partial' } })).toBe('rebuild')
+    expect(syncDecision({ ...pending, worktreeMismatch: { indexRoot: '/parent' } })).toBe('rebuild')
+    expect(syncDecision({ ...pending, index: { reindexRecommended: true } })).toBe('rebuild')
+    expect(syncDecision({ ...pending, pendingChanges: { added: '2' } })).toBe('unknown')
+    expect(syncDecision({})).toBe('unknown')
+  })
+
+  it('只对可见且有改动的根串行写入；重复路径去重，探测或写入失败都不影响下一项', async () => {
+    const projects = ['clean', 'stale', 'unreadable', 'broken', 'ok', 'ok'].map((path) => ({ path, indexed: true }))
+    const calls: string[] = []
+    const result = await syncProjects([
+      { path: 'missing', indexed: false }, { path: 'hidden', hidden: true, indexed: true }, ...projects,
+    ], {
+      progress: () => {}, signal: new AbortController().signal,
+      readStatus: async (path: string) => {
+        calls.push('check:' + path)
+        if (path === 'unreadable') throw new Error('status error')
+        if (path === 'clean') return current
+        if (path === 'stale') return { ...pending, reindexRecommended: true }
+        return pending
+      },
+      sync: async (path: string) => {
+        calls.push('sync:' + path)
+        if (path === 'broken') throw new Error('sync error')
+      },
+    })
+    expect(calls).toEqual(['check:clean', 'check:stale', 'check:unreadable', 'check:broken', 'sync:broken', 'check:ok', 'sync:ok'])
+    expect(result).toMatchObject({ synced: 1, current: 1,
+      skipped: [{ reason: 'rebuild' }], failed: [{ error: 'status error' }, { error: 'sync error' }],
+    })
+  })
+
+  it('预检中停止后不写入，也不再检查后续项目', async () => {
+    const controller = new AbortController()
+    const calls: string[] = []
+    await syncProjects(['one', 'two'].map((path) => ({ path, indexed: true })), {
+      signal: controller.signal, progress: () => {},
+      readStatus: async (path: string) => { calls.push(path); controller.abort(); return pending },
+      sync: async () => { calls.push('sync') },
+    })
+    expect(calls).toEqual(['one'])
+  })
+})
 
 /*
  * 浏览器半体的纯逻辑测试（首次给 client-src 配上单测）。

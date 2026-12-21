@@ -52,6 +52,7 @@ import type { CheckoutWatcher } from './checkout-watcher.js'
 import { createWorktreeLifecycle } from './worktree-lifecycle.js'
 import type { WorktreeLifecycle } from './worktree-lifecycle.js'
 import {
+  canonicalPath,
   createIndexMaintenance,
   findGitWorktreeRoot,
   indexArgs,
@@ -1415,8 +1416,7 @@ function tryParseJson(text: string): unknown {
  * 失效——实测按桶名解码 51 个目录，**一个都没解对**。宁可比用户记忆少几个项目，
  * 也不要一个「有时准有时不准」的列表。
  *
- * 每个候选都要现算 `locateIndex`：只有**真索引**（`.codegraph/` 里有索引库）才进列表，
- * 与注入门禁、采纳率同一口径。
+ * 每次列出候选时按 Git 边界重算索引根；未索引的目录仍保留在列表中。
  * ------------------------------------------------------------------ */
 
 /** 登记表里的一项（给卡片用）。 */
@@ -1427,7 +1427,7 @@ export interface ProjectEntry {
   name: string
   /** 已索引 / 未索引（后者也列，但标出来，因为「一键切换」对它是无效操作）。 */
   indexed: boolean
-  /** 多久之前见过它（毫秒）——列表按这个排序，「最近用过的」在最上面。 */
+  /** 距上次使用的毫秒数；已索引的项目在前，两组内分别按最近使用排序。 */
   seenAgoMs: number
   /** 最近一次是**怎么**被看到的（排障用，也解释它为何在列表里）。 */
   via: string
@@ -1493,7 +1493,7 @@ function projectsStorePath(): string {
 }
 
 /**
- * `note()` 是高频调用（`/status`、MCP bridge 调用、`/projects` 每次都记），落盘做防抖：
+ * 会话查询与 MCP 调用会频繁更新 `note()`，落盘做防抖：
  * {@link SAVE_DEBOUNCE_MS} 内的多次登记合成一次写，避免只读路由带上连续的同步 IO。
  */
 const SAVE_DEBOUNCE_MS = 500
@@ -1503,11 +1503,8 @@ const SAVE_DEBOUNCE_MS = 500
  *
  * 边界处理：写满 {@link REGISTRY_LIMIT} 之后**淘汰最久未见的**。
  *
- * CG56：注释此前写「但**永不淘汰当前默认项目 / 当前会话项目**」——这条**本结构实现不了**：
- * `note(path, via)` 只拿到一个路径，既不知道默认项目也不知道会话目录，无从判断该保护谁。
- * 该性质目前靠**调用方约定**维持：`/projects` 每次 list 之前都会把默认项目 / 会话路径 /
- * 生效路径重新 note 一遍（时间戳刷新 → 它们永远不是「最久未见」）。所以那条承诺属于
- * `/projects` 路由，不属于这里——改调用方时别把那次重新 note 删掉。
+ * 列表每次读取时都要补登记默认项目，但不能把后台刷新算作最近使用。
+ * 用户访问和 MCP 请求正常更新访问时间，保留首次来源。
  */
 /**
  * 解析落盘里的一条 AI 描述。形状不符（旧版本没有它 / 手改坏了）一律返回 undefined——
@@ -1769,8 +1766,8 @@ async function killOrphanMcpProcesses(log: (message: string) => void): Promise<n
 
 function createProjectRegistry(storePath: string | undefined = projectsStorePath()): {
   /** 记一笔「这个目录被看到过」。非字符串 / 空串忽略。 */
-  note(path: unknown, via: string): void
-  /** 列出候选（已刷新索引态、按最近见过排序）。 */
+  note(path: unknown, via: string, onlyIfNew?: boolean): void
+  /** 列出候选并刷新索引根及索引状态。 */
   list(): ProjectEntry[]
   /** 把挂起的写入立刻落盘（插件卸载 / 宿主退出前调用）。 */
   flush(): void
@@ -1865,19 +1862,16 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     ;(timer as { unref?: () => void }).unref?.()
   }
 
-  const note = (path: unknown, via: string): void => {
+  const note = (path: unknown, via: string, onlyIfNew = false): void => {
     if (typeof path !== 'string') return
     const trimmed = path.trim()
     if (trimmed === '') return
     // 只登记已索引的**根**：会话 cwd 可能是 monorepo 子目录，归到根才与切换语义一致；
     // 未索引目录也记（用户会想知道「这个项目还没索引」），但键用原路径。
     const key = resolveIndexedRoot(trimmed) ?? trimmed
-    // `at` 每次都刷新（「最近见过」要的是最新时间），但 `via` **只记第一次**：
-    // 同一条路径会被多个路由反复 note（/projects 自己每次都会补登记默认项目与生效路径），
-    // 若每次都覆盖 via，用户看到的来源就会变成「生效路径」这种没有信息量的值——
-// 实测正是如此（项目被不同入口看到时显示成后一个来源）。第一次的来源才是
-    // 「它是怎么进列表的」，那也正是排障时要问的。
     const existing = seen.get(key)
+    // 自动刷新列表不代表用户访问过每个工作区，也不应反复重写登记文件。
+    if (onlyIfNew && existing !== undefined) return
     // `hidden` / `summary` 是用户与 AI 的既有结果，note() 绝不能重置——否则用户隐藏过的
     // 项目会自己冒出来、已经写好的描述会在下次状态刷新时被抹掉。
     seen.set(key, {
@@ -1897,19 +1891,37 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
 
   const list = (): ProjectEntry[] => {
     const now = Date.now()
-    return [...seen.entries()]
-      .map(([path, info]) => ({
-        path,
-        // 自定义名优先；没改过就是目录名。
-        name: info.displayName ?? basename(path),
-        displayName: info.displayName,
-        indexed: indexState(path) === 'indexed',
-        seenAgoMs: Math.max(0, now - info.at),
-        via: info.firstVia,
-        hidden: info.hidden,
-        summary: info.summary,
-      }))
-      .sort((a, b) => a.seenAgoMs - b.seenAgoMs)
+    const items = new Map<string, ProjectEntry>()
+    for (const [path, info] of [...seen]) {
+      // MCP 在自动 init 之前就登记 projectPath。索引出现后把旧子目录键归到实际根，
+      // 否则会有两行指向同一份索引，改名和隐藏还会查不到原来的记录。
+      const root = resolveIndexedRoot(path)
+      const key = root ?? path
+      let entry = seen.get(key) ?? info
+      if (key !== path) {
+        entry = {
+          ...entry,
+          at: Math.max(entry.at, info.at),
+          displayName: entry.displayName ?? info.displayName,
+          hidden: entry.hidden || info.hidden,
+          summary: entry.summary?.source === 'manual' ? entry.summary : info.summary ?? entry.summary,
+        }
+        seen.delete(path)
+        seen.set(key, entry)
+        scheduleSave()
+      }
+      items.set(key, {
+        path: key,
+        name: entry.displayName ?? basename(key),
+        displayName: entry.displayName,
+        indexed: root !== undefined,
+        seenAgoMs: Math.max(0, now - entry.at),
+        via: entry.firstVia,
+        hidden: entry.hidden,
+        summary: entry.summary,
+      })
+    }
+    return [...items.values()].sort((a, b) => Number(b.indexed) - Number(a.indexed) || a.seenAgoMs - b.seenAgoMs)
   }
 
   const flush = (): void => {
@@ -2142,7 +2154,7 @@ function makeRoutes(
   metrics: () => MetricsAccess,
   /** 已索引项目登记表（P2 项目列表）：路由上报候选，`/projects` 读它。 */
   projects: {
-    note(path: unknown, via: string): void
+    note(path: unknown, via: string, onlyIfNew?: boolean): void
     list(): ProjectEntry[]
     setHidden(path: unknown, hidden: boolean): boolean
     setSummary(path: unknown, summary: ProjectSummary | undefined): boolean
@@ -2344,6 +2356,22 @@ function makeRoutes(
     return body
   }
 
+  // 卡片和面板共用轻量快照。轮询只查磁盘上的索引标记，不为列表逐项启动 CLI。
+  const listProjects: RouteHandler = async (req, res) => {
+    if (!guard(req, res, 'GET')) return
+    syncWorkspaces()
+    const { defaultPath } = currentSettings()
+    projects.note(defaultPath, 'GUI 当前项目', true)
+    const items = projects.list()
+    writeJson(res, 200, {
+      ok: true,
+      projects: items,
+      indexedCount: items.filter((item) => item.indexed).length,
+      effectivePath: currentDefaultPath(),
+      defaultPath,
+    })
+  }
+
   return [
     {
       kind: 'exact',
@@ -2364,6 +2392,14 @@ function makeRoutes(
           // 查过状态 = 用户正在关注这个项目 → 进项目列表（P2）
           projects.note(cwd, 'status 查询')
           watchIndexedRoot(cwd)
+          // CLI 会越过 .git 向上找库。子仓未初始化时，不能把父仓的统计或操作展示给它。
+          const status = data as { initialized?: boolean; projectPath?: string; version?: string } | null
+          if (status?.initialized === true && typeof status.projectPath === 'string'
+            && canonicalPath(status.projectPath) !== canonicalPath(resolveIndexedRoot(cwd) ?? cwd)) {
+            const local = { initialized: false, projectPath: cwd, version: status.version, lastIndexed: null }
+            writeJson(res, 200, { ok: true, path: cwd, status: local, raw: JSON.stringify(local) })
+            return
+          }
           writeJson(res, 200, { ok: true, path: cwd, status: data, raw: output })
         } catch (error) {
           failCli(res, cwd, error)
@@ -2567,8 +2603,13 @@ function makeRoutes(
         try {
           // 手动维护（包括 sync）与自动 init/rebuild 共用桥接维护窗口，避免与上游
           // writer lock 抢锁；bridge 未生效时窗口直接执行 work。
-          const { output } = await withBridgeMaintenance(() =>
-            run(syncArgs(cwd), cwd, cli.indexTimeoutMs, controller.signal))
+          const { output } = await withBridgeMaintenance(() => {
+            // 等待维护窗口时，子仓索引可能已被移除；CLI sync 会继续向上找，不能写到父仓。
+            if (resolveIndexedRoot(cwd) === undefined && findGitWorktreeRoot(cwd) !== undefined) {
+              throw new Error('当前仓库没有可同步的索引，请先初始化')
+            }
+            return run(syncArgs(cwd), cwd, cli.indexTimeoutMs, controller.signal)
+          })
           watchIndexedRoot(cwd)
           writeJson(res, 200, { ok: true, path: cwd, output })
         } catch (error) {
@@ -3194,54 +3235,8 @@ function makeRoutes(
         }
       },
     },
-    {
-      kind: 'exact',
-      path: '/api/dsh-codegraph/projects',
-      handler: async (req, res) => {
-        // 项目列表（P2）：候选来自宿主工作区、活跃会话与插件自己观察到的 cwd，
-        // 每条现算索引态。只读；列出的都是「用户真的在这里工作过」的目录，不做全盘扫描。
-        if (!guard(req, res, 'GET')) return
-        // 宿主侧栏的工作区是用户已经加过的目录：每次取列表时并进来，不再要求重复添加
-        syncWorkspaces()
-        const current = currentSettings()
-        const effective = currentDefaultPath()
-        // GUI 当前项目始终在候选里（否则列表会缺掉用户此刻正在用的那个）。
-        projects.note(current.defaultPath, 'GUI 当前项目')
-        const items = projects.list()
-        writeJson(res, 200, {
-          ok: true,
-          projects: items,
-          indexedCount: items.filter((item) => item.indexed).length,
-          effectivePath: effective,
-          defaultPath: current.defaultPath,
-        })
-      },
-    },
-    {
-      kind: 'exact',
-      path: '/api/dsh-codegraph/summary/list',
-      handler: async (req, res) => {
-        // PS1「项目汇总」：左栏候选清单。与 /projects 共用同一份注册表，差别有两点——
-        //  ① 纯只读、**不触发任何探测**：列表页每次挂载都会调它，不能顺带跑 CLI；
-        //  ② 每条带 `name`（目录名），左栏直接当显示名，省掉前端再切一次路径。
-        // 三个大数字（文件 / 定义 / 关系）等用户选中项目后由 /status 拉——那是详情页的事。
-        if (!guard(req, res, 'GET')) return
-        // 宿主工作区优先并入：它们不该出现在「加项目」的候选之外
-        syncWorkspaces()
-        const current = currentSettings()
-        const effective = currentDefaultPath()
-        // 与 /projects 同一条约定：GUI 当前项目每次都补登记。
-        projects.note(current.defaultPath, 'GUI 当前项目')
-        const items = projects.list()
-        writeJson(res, 200, {
-          ok: true,
-          projects: items,
-          indexedCount: items.filter((item) => item.indexed).length,
-          effectivePath: effective,
-          defaultPath: current.defaultPath,
-        })
-      },
-    },
+    { kind: 'exact', path: '/api/dsh-codegraph/projects', handler: listProjects },
+    { kind: 'exact', path: '/api/dsh-codegraph/summary/list', handler: listProjects },
     {
       kind: 'exact',
       path: '/api/dsh-codegraph/summary/visibility',
@@ -3547,7 +3542,7 @@ const plugin = definePlugin<Config>({
      */
     let workspacePaths = (): string[] => []
     const syncWorkspaces = (): void => {
-      for (const path of workspacePaths()) projectRegistry.note(path, '宿主工作区')
+      for (const path of workspacePaths()) projectRegistry.note(path, '宿主工作区', true)
     }
     ctx.inject(['workspaceRegistry'], (wsCtx: Context) => {
       try {

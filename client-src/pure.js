@@ -17,6 +17,69 @@
 /** 关系列表一次最多渲染多少条（CG17：超出时给截断计数，不再静默丢）。 */
 export const REL_LIMIT = 30
 
+/** 旧子目录登记被归并后，优先选最近的索引根；绝不自动选中隐藏项。 */
+export function preferredProjectPath(projects, effectivePath, previousPath) {
+  const entries = projects.filter((entry) => !entry.hidden)
+  const indexed = entries.filter((entry) => entry.indexed === true)
+  const requested = previousPath || effectivePath || ''
+  const owner = indexed.filter(({ path }) => requested === path
+    || requested.startsWith(path + '/') || requested.startsWith(path + '\\'))
+    .sort((a, b) => b.path.length - a.path.length)[0]
+  return owner?.path ?? indexed[0]?.path ?? entries.find((entry) => entry.path === effectivePath)?.path
+    ?? entries[0]?.path ?? ''
+}
+
+export function pendingFiles(status) {
+  const changes = status?.pendingChanges ?? status?.index?.pendingChanges
+  return ['added', 'modified', 'removed'].reduce((total, key) => {
+    const count = changes?.[key]
+    return Number.isSafeInteger(count) && count > 0 ? total + count : total
+  }, 0)
+}
+
+/** 与后端 HEAD 维护一样，过期的索引需要重建，sync 不能修复它。 */
+export function syncDecision(status) {
+  if (status?.initialized === false) return 'unindexed'
+  if (status?.initialized !== true) return 'unknown'
+  if (status.rebuildInProgress || (status.index?.state === 'indexing' && status.rebuildInProgress !== false)) return 'busy'
+  if (staleReasons(status).length || (status.index?.state && status.index.state !== 'complete')) return 'rebuild'
+  // 上游 sync 也能补齐中断的引用解析，以及语法恢复后仍缺少符号的文件。
+  const repairs = [status.index?.pendingRefs, status.index?.filesNeedingReindex]
+  if (pendingFiles(status) > 0 || repairs.some((n) => Number.isSafeInteger(n) && n > 0)) return 'sync'
+  const pending = status.pendingChanges ?? status.index?.pendingChanges
+  return ['added', 'modified', 'removed'].every((key) => pending?.[key] === 0) ? 'current' : 'unknown'
+}
+
+/** 每个项目写入前才读状态，避免整批预检后排队时变旧。失败只影响当前项目。 */
+export const syncProjects = async (projects, { readStatus, sync, progress, signal }) => {
+  const result = { synced: 0, current: 0, skipped: [], failed: [] }
+  const checked = new Set()
+  for (const project of projects) {
+    if (signal.aborted) break
+    if (project.hidden || !project.indexed || !project.path || checked.has(project.path)) continue
+    checked.add(project.path)
+    try {
+      progress(project, 'checking', checked.size)
+      const status = await readStatus(project.path)
+      if (signal.aborted) break
+      const decision = syncDecision(status)
+      if (decision === 'sync') {
+        progress(project, 'syncing', checked.size)
+        await sync(project.path)
+        result.synced++
+      } else if (decision === 'current') {
+        result.current++
+      } else {
+        result.skipped.push({ project, reason: decision })
+      }
+    } catch (error) {
+      if (signal.aborted) break
+      result.failed.push({ project, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  return result
+}
+
 /**
  * CG11：索引「可信吗」的判定。CLI 的 status --json 里躺着四个可用性字段
  * （本机 1.6.0 实测）：index.reindexRecommended、index.builtWithVersion（对
