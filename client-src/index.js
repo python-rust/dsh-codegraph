@@ -274,8 +274,11 @@ window.__ModuleLoader__.load({
       'summary.selectHint': '从左侧选一个项目，这里会显示它的全部信息。',
       'summary.settings': '全局设置',
       'summary.visibilityToggle': '已显示 {shown} / 共 {total}，点击选择要显示的项目',
-      'summary.visibilityPanelHint': '取消勾选即隐藏',
+      'summary.visibilityPanelHint': '取消勾选即隐藏；右侧按钮从列表移除',
       'summary.showAll': '全部显示',
+      'summary.removeProject': '从列表移除',
+      'summary.removeProjectConfirm': '确认移除',
+      'summary.removeProjectTitle': '从列表移除记录（不删除目录或索引）；之后用 MCP 访问会重新登记',
       'summary.visibilityEmpty': '没有匹配的项目',
       'summary.tabOverview': '概览',
       'summary.tabStructure': '结构',
@@ -682,8 +685,11 @@ window.__ModuleLoader__.load({
       'summary.selectHint': 'Pick a project on the left to see everything about it here.',
       'summary.settings': 'Global settings',
       'summary.visibilityToggle': 'Showing {shown} of {total}; click to choose',
-      'summary.visibilityPanelHint': 'Uncheck to hide',
+      'summary.visibilityPanelHint': 'Uncheck to hide; the button on the right removes the record',
       'summary.showAll': 'Show all',
+      'summary.removeProject': 'Remove from list',
+      'summary.removeProjectConfirm': 'Confirm removal',
+      'summary.removeProjectTitle': 'Remove this record from the list (directory and index are kept); using it again via MCP registers it again',
       'summary.visibilityEmpty': 'No matching projects',
       'summary.tabOverview': 'Overview',
       'summary.tabStructure': 'Structure',
@@ -1154,11 +1160,15 @@ window.__ModuleLoader__.load({
       // 搜索框固定在面板顶部，只有列表滚动：50 个项目时滚起来还能改关键词
       '.cgs_visList{display:flex;flex-direction:column;gap:2px;min-height:0;overflow-y:auto}',
       '.cgs_visEmpty{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);padding:6px 2px}',
-      '.cgs_visRow{display:flex;align-items:flex-start;gap:8px;padding:5px 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;min-width:0}',
+      '.cgs_visRow{display:flex;align-items:flex-start;gap:8px;padding:5px 6px;border-radius:var(--dsw-radius-sm);min-width:0}',
       '.cgs_visRow:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.cgs_visToggle{flex:1;min-width:0;display:flex;align-items:flex-start;gap:8px;cursor:pointer}',
       '.cgs_visText{display:flex;flex-direction:column;gap:1px;min-width:0}',
       '.cgs_visName{font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.cgs_visPath{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code)}',
+      '.cgs_visRemove{flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;background:0 0;border:0;border-radius:var(--dsw-radius-sm);color:var(--dsw-alias-label-tertiary);cursor:pointer;font-family:inherit;font-size:11px;line-height:16px}',
+      '.cgs_visRemove:hover,.cgs_visRemove:focus-visible{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}',
+      '.cgs_visRemoveConfirm{width:auto;padding:0 6px;color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent);font-weight:500}',
       '.cgs_visFoot{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px 2px}',
       '.cgs_visHint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.cgs_visAll{flex:none;padding:0;background:0 0;border:0;color:var(--dsw-alias-state-business-primary);font-family:inherit;font-size:11px;line-height:16px;cursor:pointer}',
@@ -4826,6 +4836,8 @@ window.__ModuleLoader__.load({
       const [showVisibility, setShowVisibility] = React.useState(false)
       // 可见性面板里的搜索词：50 个项目逐个勾太费眼，按名字/路径过一遍再勾。
       const [visQuery, setVisQuery] = React.useState('')
+      // 点第一下进入确认态，第二下才真正从项目名单移除记录。
+      const [removeConfirm, setRemoveConfirm] = React.useState('')
       const visibilityChipRef = React.useRef(null)
       const visibilityPanelRef = React.useRef(null)
       // 点面板外面就收起（作用域判定写在同一处理器里——client-lint 检查三的口径）。
@@ -4837,6 +4849,7 @@ window.__ModuleLoader__.load({
           if (visibilityPanelRef.current !== null && visibilityPanelRef.current.contains(target)) return
           if (visibilityChipRef.current !== null && visibilityChipRef.current.contains(target)) return
           setShowVisibility(false)
+          setRemoveConfirm('')
         }
         document.addEventListener('click', onDocumentClick)
         return () => document.removeEventListener('click', onDocumentClick)
@@ -5015,6 +5028,38 @@ window.__ModuleLoader__.load({
           .then((data) => {
             if (hidden === true && selectedPath === path) setSelectedPath('')
             // 接口已回整张名单，直接用它：不再二次拉取，也就没有「loading → 重挂 → 滚动归零」那一下抖动
+            if (Array.isArray(data.projects)) {
+              listSeq.current++
+              setListState((prev) => (prev.kind === 'ready'
+                ? { kind: 'ready', projects: data.projects, effectivePath: prev.effectivePath }
+                : { kind: 'ready', projects: data.projects, effectivePath: '' }))
+            } else {
+              loadList()
+            }
+            if (showSettings) loadGlobal()
+          })
+          .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
+      }
+
+      /**
+       * 从项目名单移除记录：只动注册表，不删目录和 .codegraph/。第一次点击进入确认态，
+       * 第二次才发请求；移除后自动来源不会把它带回来，显式用 MCP 访问会重新登记。
+       */
+      const removeProject = (path) => {
+        if (removeConfirm !== path) {
+          setRemoveConfirm(path)
+          setMessage(undefined)
+          return
+        }
+        setRemoveConfirm('')
+        setMessage(undefined)
+        api('/api/dsh-codegraph/summary/remove', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path }),
+        })
+          .then((data) => {
+            if (selectedPath === path) setSelectedPath('')
             if (Array.isArray(data.projects)) {
               listSeq.current++
               setListState((prev) => (prev.kind === 'ready'
@@ -5263,6 +5308,7 @@ window.__ModuleLoader__.load({
                           onClick: () => {
                             setShowVisibility((value) => !value)
                             setVisQuery('')
+                            setRemoveConfirm('')
                           },
                           children: [
                             jsx('span', { children: fmtNum(visible.length) + '/' + fmtNum(projects.length) }),
@@ -5321,25 +5367,53 @@ window.__ModuleLoader__.load({
                             ? jsx('div', { className: 'cgs_visEmpty', children: t('summary.visibilityEmpty') })
                             : visMatches.map((entry) => {
                               const path = String(entry.path ?? '')
-                          const shown = entry.hidden !== true
-                          return jsxs('label', {
-                            className: 'cgs_visRow',
-                            title: path,
-                            children: [
-                              jsx('input', {
-                                type: 'checkbox',
-                                className: 'cgs_checkboxInput',
-                                checked: shown,
-                                onChange: (event) => toggleVisibility(path, !event.target.checked),
-                              }),
-                              jsxs('span', {
-                                className: 'cgs_visText',
+                              const shown = entry.hidden !== true
+                              const confirming = removeConfirm === path
+                              return jsxs('div', {
+                                className: 'cgs_visRow',
+                                title: path,
                                 children: [
-                                  jsx('span', { className: 'cgs_visName', children: String(entry.name ?? path) }),
-                                  jsx('span', { className: 'cgs_visPath', children: path }),
+                                  jsxs('label', {
+                                    className: 'cgs_visToggle',
+                                    children: [
+                                      jsx('input', {
+                                        type: 'checkbox',
+                                        className: 'cgs_checkboxInput',
+                                        checked: shown,
+                                        onChange: (event) => toggleVisibility(path, !event.target.checked),
+                                      }),
+                                      jsxs('span', {
+                                        className: 'cgs_visText',
+                                        children: [
+                                          jsx('span', { className: 'cgs_visName', children: String(entry.name ?? path) }),
+                                          jsx('span', { className: 'cgs_visPath', children: path }),
+                                        ],
+                                      }),
+                                    ],
+                                  }),
+                                  jsx('button', {
+                                    type: 'button',
+                                    className: confirming ? 'cgs_visRemove cgs_visRemoveConfirm' : 'cgs_visRemove',
+                                    title: confirming ? t('summary.removeProjectConfirm') : t('summary.removeProjectTitle'),
+                                    'aria-label': (confirming ? t('summary.removeProjectConfirm') : t('summary.removeProject'))
+                                      + ': ' + String(entry.name ?? path),
+                                    onClick: () => removeProject(path),
+                                    children: confirming
+                                      ? t('summary.removeProjectConfirm')
+                                      : jsx('svg', {
+                                        width: 14, height: 14, viewBox: '0 0 24 24',
+                                        fill: 'none', stroke: 'currentColor',
+                                        strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+                                        'aria-hidden': 'true',
+                                        children: [
+                                          jsx('path', { d: 'M4 7h16' }, 'a'),
+                                          jsx('path', { d: 'M9 7V4.8h6V7' }, 'b'),
+                                          jsx('path', { d: 'M6.5 7l.9 12.2h9.2L17.5 7' }, 'c'),
+                                          jsx('path', { d: 'M10 11v5M14 11v5' }, 'd'),
+                                        ],
+                                      }),
+                                  }),
                                 ],
-                              }),
-                            ],
                               }, path)
                             }),
                         }),

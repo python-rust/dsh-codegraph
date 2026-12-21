@@ -1769,6 +1769,11 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
   note(path: unknown, via: string, onlyIfNew?: boolean): void
   /** 列出候选并刷新索引根及索引状态。 */
   list(): ProjectEntry[]
+  /**
+   * 从名单移除一条记录；返回是否命中。路径会记入 removed，自动来源（工作区 / 活跃会话 /
+   * GUI 当前项目）不会把它带回来；显式使用（MCP 调用、status 查询、重新设为当前项目）可恢复。
+   */
+  remove(path: unknown): boolean
   /** 把挂起的写入立刻落盘（插件卸载 / 宿主退出前调用）。 */
   flush(): void
   /**
@@ -1790,6 +1795,8 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     summary?: ProjectSummary
     displayName?: string
   }>()
+  /** 用户从名单移除过的路径；只在自动登记（onlyIfNew）时拦截，显式使用会解除。 */
+  const removed = new Set<string>()
 
   // 载入：文件不存在 / JSON 损坏 / 形状不符一律当空表，**不抛错**——注册表是展示用的
   // 辅助数据，一份坏文件不该让整个插件起不来（那会把用户锁在「插件加载失败」里）。
@@ -1797,6 +1804,12 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     try {
       if (existsSync(storePath)) {
         const raw: unknown = JSON.parse(readFileSync(storePath, 'utf8'))
+        const rawRemoved: unknown[] = Array.isArray((raw as { removed?: unknown } | null)?.removed)
+          ? ((raw as { removed: unknown[] }).removed)
+          : []
+        for (const value of rawRemoved) {
+          if (typeof value === 'string' && value.trim() !== '') removed.add(value.trim())
+        }
         const rows: unknown[] = Array.isArray((raw as { projects?: unknown } | null)?.projects)
           ? ((raw as { projects: unknown[] }).projects)
           : []
@@ -1814,6 +1827,8 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
           const at = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt)
             ? entry.lastSeenAt
             : Date.now()
+          // 同一个路径既被移除又在旧记录里时，以移除标记为准，避免把自己带回来。
+          if (removed.has(entry.path)) continue
           seen.set(entry.path, {
             at,
             firstVia: typeof entry.via === 'string' && entry.via !== '' ? entry.via : '历史记录',
@@ -1827,6 +1842,7 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
       }
     } catch {
       seen.clear()
+      removed.clear()
     }
   }
 
@@ -1846,7 +1862,7 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
           ...(info.summary === undefined ? {} : { summary: info.summary }),
           ...(info.displayName === undefined ? {} : { displayName: info.displayName }),
         }))
-      writeFileAtomic(storePath, JSON.stringify({ version: 1, projects }, null, 2))
+      writeFileAtomic(storePath, JSON.stringify({ version: 1, projects, removed: [...removed].sort() }, null, 2))
     } catch {
       // 落盘失败不影响内存态：下一次 note 会再试
     }
@@ -1870,6 +1886,12 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     // 未索引目录也记（用户会想知道「这个项目还没索引」），但键用原路径。
     const key = resolveIndexedRoot(trimmed) ?? trimmed
     const existing = seen.get(key)
+    // 用户删掉的记录不该被自动来源（宿主工作区 / 活跃会话 / GUI 当前项目）重新带回来；
+    // 显式使用（MCP 调用、status 查询、重新设为当前项目）会解除 removed 并恢复登记。
+    if (removed.has(key)) {
+      if (onlyIfNew === true) return
+      removed.delete(key)
+    }
     // 自动刷新列表不代表用户访问过每个工作区，也不应反复重写登记文件。
     if (onlyIfNew && existing !== undefined) return
     // `hidden` / `summary` 是用户与 AI 的既有结果，note() 绝不能重置——否则用户隐藏过的
@@ -1947,6 +1969,18 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     return true
   }
 
+  const remove = (path: unknown): boolean => {
+    if (typeof path !== 'string') return false
+    const trimmed = path.trim()
+    if (trimmed === '') return false
+    const key = resolveIndexedRoot(trimmed) ?? trimmed
+    if (!seen.has(key)) return false
+    seen.delete(key)
+    removed.add(key)
+    scheduleSave()
+    return true
+  }
+
   const setSummary = (path: unknown, summary: ProjectSummary | undefined): boolean => {
     if (typeof path !== 'string') return false
     const trimmed = path.trim()
@@ -1971,7 +2005,7 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     return true
   }
 
-  return { note, list, flush, setHidden, setSummary, setDisplayName }
+  return { note, list, flush, remove, setHidden, setSummary, setDisplayName }
 }
 
 /* ------------------------------------------------------------------ *
@@ -2156,6 +2190,7 @@ function makeRoutes(
   projects: {
     note(path: unknown, via: string, onlyIfNew?: boolean): void
     list(): ProjectEntry[]
+    remove(path: unknown): boolean
     setHidden(path: unknown, hidden: boolean): boolean
     setSummary(path: unknown, summary: ProjectSummary | undefined): boolean
     /** 设置自定义项目名；`undefined` = 恢复目录名。 */
@@ -2932,6 +2967,8 @@ function makeRoutes(
         }
         // 只更新 GUI 当前项目：不触发迁移 / bridge 启停，也不要求目录已索引。
         rt.updateDefaultPath(path)
+        // 用户明确选回一个之前移除过的项目：解除 removed 标记，让它重新出现在列表里。
+        projects.note(path, 'GUI 当前项目')
         const current = currentSettings()
         const effectivePath = currentDefaultPath()
         const state = indexState(effectivePath)
@@ -3290,6 +3327,27 @@ function makeRoutes(
     },
     {
       kind: 'exact',
+      path: '/api/dsh-codegraph/summary/remove',
+      handler: async (req, res) => {
+        // 从项目名单移除记录：只动注册表，不删目录、不删 .codegraph/。
+        // 移除后自动来源不会把它带回来；显式使用（MCP / status / 重新设为当前项目）可恢复。
+        if (!guard(req, res, 'POST')) return
+        const body = await readPostBody(req, res)
+        if (body === undefined) return
+        const target = typeof body.path === 'string' ? body.path.trim() : ''
+        if (target === '') {
+          writeJson(res, 400, { error: '缺少 path 参数' })
+          return
+        }
+        if (!projects.remove(target)) {
+          writeJson(res, 404, { error: '这个项目还没被登记过: ' + target })
+          return
+        }
+        writeJson(res, 200, { ok: true, path: target, projects: projects.list() })
+      },
+    },
+    {
+      kind: 'exact',
       path: '/api/dsh-codegraph/summary/describe',
       handler: async (req, res) => {
         // 手动写「这个项目在做什么」。空字符串 = 清除，交回自动校准。
@@ -3562,7 +3620,8 @@ const plugin = definePlugin<Config>({
         const sessions = (sessionCtx as unknown as { sessions?: { list?: () => unknown[] } }).sessions
         for (const session of sessions?.list?.() ?? []) {
           const cwd = (session as SessionLike | undefined)?.header?.cwd
-          if (typeof cwd === 'string') projectRegistry.note(cwd, '活跃会话')
+          // 启动 seed 是自动来源，不算一次显式使用：已有项目不刷新时间，被移除的记录也不复活。
+          if (typeof cwd === 'string') projectRegistry.note(cwd, '活跃会话', true)
         }
       } catch (error) {
         // 服务形状随版本可能变：拿不到就少几个候选，不影响其余功能

@@ -171,6 +171,7 @@ All routes are mounted under the `/api/dsh-codegraph` prefix with exact matching
 | `/api/dsh-codegraph/projects` | GET | Project candidates `{ projects, indexedCount, effectivePath, defaultPath }`; includes host workspaces, active sessions, observed paths and the GUI current project; index state is recomputed live |
 | `/api/dsh-codegraph/summary/list` | GET | CodeGraph sidebar candidates, same response shape as `/projects` (plus `name` on each entry) |
 | `/api/dsh-codegraph/summary/visibility` | POST | Show/hide a project `{ path, hidden }` |
+| `/api/dsh-codegraph/summary/remove` | POST | Remove a project record from the list `{ path }` (directory and `.codegraph/` are kept; automatic sources do not re-add it, explicit use registers it again) |
 | `/api/dsh-codegraph/summary/rename` | POST | Custom display name `{ path, name }` (≤60 characters; empty string restores the directory name) |
 | `/api/dsh-codegraph/summary/describe` | POST | Hand-written project description `{ path, text }` (≤500 characters; empty string returns it to automatic calibration) |
 | `/api/dsh-codegraph/summary/generate` | POST | Manually regenerate the project description `{ path }` |

@@ -171,6 +171,7 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 | `/api/dsh-codegraph/projects` | GET | 项目候选 `{ projects, indexedCount, effectivePath, defaultPath }`；含宿主工作区、活跃会话、观察到的路径与 GUI 当前项目；每条现算索引态 |
 | `/api/dsh-codegraph/summary/list` | GET | CodeGraph 左栏候选，响应形状与 `/projects` 相同（每条另带 `name`） |
 | `/api/dsh-codegraph/summary/visibility` | POST | 项目显示/隐藏 `{ path, hidden }` |
+| `/api/dsh-codegraph/summary/remove` | POST | 从项目列表移除记录 `{ path }`（不删除目录或 `.codegraph/`；自动来源不会回填，显式使用会重新登记） |
 | `/api/dsh-codegraph/summary/rename` | POST | 项目自定义显示名 `{ path, name }`（≤60 字符；空串恢复目录名） |
 | `/api/dsh-codegraph/summary/describe` | POST | 手写项目描述 `{ path, text }`（≤500 字符；空串交回自动校准） |
 | `/api/dsh-codegraph/summary/generate` | POST | 手动重新生成项目描述 `{ path }` |

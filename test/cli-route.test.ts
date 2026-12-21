@@ -1480,6 +1480,23 @@ describe('项目列表：宿主工作区自动同步', () => {
     const list = (capture.body?.projects as Array<{ path: string, via: string }> | undefined) ?? []
     expect(list.find((item) => item.path === workspace)?.via).toBe('宿主工作区')
   })
+
+  it('从列表移除工作区项目后，下一次自动同步不会再把它带回来', async () => {
+    const workspace = join(sandbox, 'workspace-remove')
+    mkdirSync(workspace, { recursive: true })
+    const routes = mountRoutes(echoCli(), {}, [workspace])
+    const listPaths = async () => {
+      const capture = await call(routes, '/api/dsh-codegraph/summary/list')
+      return ((capture.body?.projects as Array<{ path: string }> | undefined) ?? []).map((item) => item.path)
+    }
+    expect(await listPaths()).toContain(workspace)
+    const removed = await call(routes, '/api/dsh-codegraph/summary/remove', {
+      method: 'POST',
+      body: { path: workspace },
+    })
+    expect(removed.status).toBe(200)
+    expect(await listPaths()).not.toContain(workspace)
+  })
 })
 
 /* ------------------------------------------------------------------ *

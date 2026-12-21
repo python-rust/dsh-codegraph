@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { rmStubDir, writeStubCli } from './stub-cli.js'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.js'
@@ -234,5 +234,38 @@ describe('P2 项目列表', () => {
     expect(out.body?.indexedCount).toBe(list.filter((p) => p.indexed).length)
     rmStubDir(repo)
     rmStubDir(plain)
+  })
+
+  it('从列表移除记录不删目录或索引；自动来源不回填，显式状态查询可重新登记', async () => {
+    const repo = indexedProject('cg-proj-remove-')
+    const { call } = mount({ defaultPath: repo, sessions: [{ header: { cwd: repo } }] })
+    const paths = async () => ((await call('/api/dsh-codegraph/projects')).body?.projects as Array<{ path: string }>)
+      .map((entry) => entry.path)
+    expect(await paths()).toContain(repo)
+
+    const removed = await call('/api/dsh-codegraph/summary/remove', { method: 'POST', body: { path: repo } })
+    expect(removed.status).toBe(200)
+    expect((removed.body?.projects as Array<{ path: string }>).map((entry) => entry.path)).not.toContain(repo)
+    expect(existsSync(join(repo, '.codegraph', 'codegraph.db')), '移除记录不该删除磁盘上的索引').toBe(true)
+
+    // 当前项目与列表自动刷新都属于自动来源；移除后不能立刻把它带回来。
+    expect(await paths()).not.toContain(repo)
+
+    const status = await call('/api/dsh-codegraph/status', { url: `/api/dsh-codegraph/status?path=${encodeURIComponent(repo)}` })
+    expect(status.status).toBe(200)
+    expect(await paths()).toContain(repo)
+    rmStubDir(repo)
+  })
+
+  it('移除接口：缺 path 400、未登记 404、只认 POST', async () => {
+    const { call } = mount({ defaultPath: '/tmp' })
+    const missing = await call('/api/dsh-codegraph/summary/remove', { method: 'POST', body: {} })
+    expect(missing.status).toBe(400)
+    const unknown = await call('/api/dsh-codegraph/summary/remove', {
+      method: 'POST',
+      body: { path: '/tmp/not-registered-codegraph-project' },
+    })
+    expect(unknown.status).toBe(404)
+    expect((await call('/api/dsh-codegraph/summary/remove')).status).toBe(405)
   })
 })
