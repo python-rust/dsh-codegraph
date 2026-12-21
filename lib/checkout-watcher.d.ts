@@ -35,6 +35,21 @@ export interface CheckoutWatcherDeps {
     debounceMs?: number;
     /** 低频轮询兜底，默认 3000ms；0 = 关闭轮询（测试可缩短/关闭）。 */
     pollIntervalMs?: number;
+    /** 同时保留的 checkout 上限（LRU），默认 8；非正整数回退默认值。 */
+    maxRoots?: number;
+    /**
+     * 空闲回收阈值，默认 600000ms；只由外部 watch 使用刷新最近使用时间，轮询不续租。
+     * 超时后自动释放该 entry 的 fs.watch 句柄、定时器与内存态并回调 onEvicted；
+     * 0 = 关闭空闲回收。
+     */
+    idleTimeoutMs?: number;
+    /** 测试注入的当前时间（毫秒），默认 Date.now。 */
+    now?: () => number;
+    /**
+     * LRU 或空闲回收时回调（参数为 canonical root）。目录/.git 消失仍走 onVanished，
+     * 显式 unwatch/unwatchWithin/dispose 不回调；用于通知协调器失效缓存。
+     */
+    onEvicted?: (root: string) => void;
     fsWatch?: (path: string, options?: {
         recursive?: boolean;
     }) => WatcherHandleLike;

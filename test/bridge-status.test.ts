@@ -41,6 +41,38 @@ describe('bridge 状态文案', () => {
     expect(state.nextStep).toBeDefined()
   })
 
+  it('failed 且关闭未确认（maintenanceBlocked）：说明阻断而不是催用户重新保存设置', () => {
+    const state = describeMcpToolState({
+      bridge: bridge({
+        state: 'failed', tools: [], registeredTools: 0,
+        error: 'upstream close unconfirmed', maintenanceBlocked: true, recoveryError: 'old close failed',
+      }),
+    })
+    expect(state.tools).toBe(0)
+    expect(state.reason).toContain('未确认')
+    expect(state.reason).toContain('state=failed')
+    expect(String(state.nextStep)).toContain('重载')
+    expect(String(state.nextStep)).not.toContain('切回')
+  })
+
+  it('失联/重开失败：只在 recoveryError 存在时提恢复失败，不把可重连状态误报为启动失败', () => {
+    const failed = describeMcpToolState({
+      bridge: bridge({ state: 'failed', tools: [], registeredTools: 0, error: 'gave up', recoveryError: 'reopen timeout' }),
+    })
+    expect(failed.reason).toContain('失联')
+    expect(failed.reason).toContain('reopen timeout')
+    expect(failed.reason).not.toContain('启动失败')
+    const plain = describeMcpToolState({
+      bridge: bridge({ state: 'failed', tools: [], registeredTools: 0, error: 'boom' }),
+    })
+    expect(plain.reason).not.toContain('恢复失败')
+    const reconnecting = describeMcpToolState({
+      bridge: bridge({ state: 'restarting', tools: [], registeredTools: 0, upstreamState: 'reconnecting' }),
+    })
+    expect(reconnecting.tools).toBe(0)
+    expect(reconnecting.reason).toContain('正在重启')
+  })
+
   it('ready 但上游 0 个工具：tools=0 并提示检查上游，而不是说工具可用', () => {
     const state = describeMcpToolState({ bridge: bridge({ registeredTools: 0 }) })
     expect(state.tools).toBe(0)

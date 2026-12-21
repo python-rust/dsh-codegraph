@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { rmStubDir, writeStubCli } from './stub-cli.js'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -26,12 +26,12 @@ const sandbox = mkdtempSync(join(tmpdir(), 'cg-cli-surface-'))
 process.env.DSH_HOME = join(sandbox, 'home')
 mkdirSync(process.env.DSH_HOME, { recursive: true })
 
-/** 造一个已索引项目。 */
+/** 造一个已索引项目：codegraph.db 按真实 SQLite 文件头规模（≥100 字节）写入。 */
 function indexedProject(name: string): string {
   const dir = mkdtempSync(join(sandbox, name))
   mkdirSync(join(dir, '.codegraph'), { recursive: true })
-  writeFileSync(join(dir, '.codegraph', 'codegraph.db'), '')
-  return dir
+  writeFileSync(join(dir, '.codegraph', 'codegraph.db'), Buffer.concat([Buffer.from('SQLite format 3\0', 'binary'), Buffer.alloc(84)]))
+  return realpathSync(dir)
 }
 
 /**
@@ -205,7 +205,9 @@ describe('P2 路由：uninit（破坏性）', () => {
     // stub 真去删 .codegraph，模拟 CLI 的 uninit
     const cli = stubCli('uninit-real', [
       "const args = process.argv.slice(2)",
-      "if (args[0] === 'uninit') {",
+      "if (args[0] === 'status') {",
+      "  console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', lastIndexed: null }))",
+      "} else if (args[0] === 'uninit') {",
       "  const target = args[args.length - 1]",
       "  fs.rmSync(path.join(target, '.codegraph'), { recursive: true, force: true })",
       "  console.log('✓ Removed CodeGraph from ' + target)",
@@ -226,7 +228,9 @@ describe('P2 路由：uninit（破坏性）', () => {
     mkdirSync(sub, { recursive: true })
     const cli = stubCli('uninit-sub', [
       "const args = process.argv.slice(2)",
-      "if (args[0] === 'uninit') {",
+      "if (args[0] === 'status') {",
+      "  console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', lastIndexed: null }))",
+      "} else if (args[0] === 'uninit') {",
       "  const target = args[args.length - 1]",
       "  fs.rmSync(path.join(target, '.codegraph'), { recursive: true, force: true })",
       "  console.log('removed ' + target)",

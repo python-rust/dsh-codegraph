@@ -1,24 +1,10 @@
-/** `locateIndex` 的最小结构形状：避免本模块反向依赖 index.ts（也便于独立单测）。 */
-export interface MaintenanceIndexLookup {
-    state: 'indexed' | 'missing' | 'not-a-project';
-    projectPath?: string;
-}
-/** 路径存在时取 realpath（macOS 的 /tmp → /private/tmp），不存在时回落 resolve。 */
-export declare function canonicalPath(target: string): string;
-export interface GitWorktreeInfo {
-    /** realpath 规范化后的工作树根。 */
-    root: string;
-    /** `.git` 是文件（linked worktree / submodule）而不是目录。 */
-    linked: boolean;
-}
-/**
- * 找到 target 所属 Git 工作树：文件路径从所在目录开始，向上找最近的 `.git`
- * （文件或目录），不跳过 linked worktree 的 `.git` 文件，也不越到主仓根。
- * target 不存在或不在 Git 工作树里返回 undefined。
- */
-export declare function findGitWorktree(target: string): GitWorktreeInfo | undefined;
-/** 只要 Git 工作树根（不区分是否 linked worktree）。 */
-export declare function findGitWorktreeRoot(target: string): string | undefined;
+import type { IndexLookup } from './project-resolution.js';
+export { ancestorIndexAboveGitRoot, canonicalPath, findGitWorktree, findGitWorktreeRoot, indexState, locateIndex, resolveIndexedRoot, } from './project-resolution.js';
+export type { GitWorktreeInfo, IndexLookup, IndexState } from './project-resolution.js';
+/** 旧名称兼容：locateIndex 的返回形状。 */
+export type { IndexLookup as MaintenanceIndexLookup } from './project-resolution.js';
+export { assessIndexStatus, cacheableAssessment, headWindowNeeded, indexStateOfStatus, pendingChangeCount, pendingRepairCount, staleReasonsFromStatus, worktreeMismatchFromStatus, worktreeMismatchSignal, } from './index-policy.js';
+export type { IndexStatusAssessment, IndexStatusDecision } from './index-policy.js';
 /**
  * `codegraph sync` 参数。`--` 之后的路径位在 commander 里按位置参数解析，
  * 因此路径带 `-` 开头也安全。
@@ -57,21 +43,6 @@ export declare function uninitArgs(cwd: string): string[];
  * 所以未初始化项目必须走 init。
  */
 export declare function initArgs(cwd: string): string[];
-/**
- * 读 `status --json` 输出里的过期信号（宿主侧版本）。
- *
- * 为什么要在宿主侧也实现一遍：卡片那侧（`client-src/pure.js` 的 `staleReasons`）只负责
- * **显示**，而自动重建要在宿主里**决策**。两处必须同口径，否则会出现「卡片说还没过期、
- * 宿主偷偷重建」或者反过来。判定刻意保持极简：只看 CLI 自己给的字段。
- *
- * 实测（1.6.0）：`sync` 对「提取器版本落后」这类过期**返回 "Already up to date" 且
- * 不清除信号**——所以过期只能靠 `index` 重建修，不能靠 sync。这正是本函数存在的理由。
- * 实测（1.6.7）：`worktreeMismatch` 顶层是对象 `{worktreeRoot,indexRoot}` 或 `null`，
- * 只认 `=== true` 会漏信号，所以对象 / boolean 两种形状都要识别。
- */
-export declare function staleReasonsFromStatus(status: unknown): string[];
-/** `status.pendingChanges`（`{added,modified,removed}`）的总数；畸形输入按 0 处理。 */
-export declare function pendingChangeCount(status: unknown): number;
 export type IndexMaintenanceAction = 'init' | 'index' | 'status' | 'sync';
 export type IndexMaintenanceInFlight = 'init' | 'index' | 'sync' | 'head';
 export interface IndexMaintenanceFailure {
@@ -96,20 +67,24 @@ export interface IndexMaintenanceLogger {
     warn(message: string): void;
 }
 export interface IndexMaintenanceDeps {
-    /** 安装级配置 autoIndex；false 时跳过自动 init/rebuild（手动路由照常）。 */
+    /** 安装级配置 autoIndex；false 时跳过自动 init/rebuild/自动 status（手动路由照常）。 */
     autoIndex: boolean;
-    locateIndex: (path: string) => MaintenanceIndexLookup;
+    locateIndex: (path: string) => IndexLookup;
     resolveIndexedRoot: (path: string) => string | undefined;
     /** `status --json` 解析结果；CLI / JSON 错误应抛错，由协调器包装。 */
-    runStatus: (root: string) => Promise<unknown>;
-    runInit: (root: string) => Promise<void>;
-    runIndex: (root: string) => Promise<void>;
-    /** 阶段 3 的 HEAD 变化处理在维护窗口内使用（有待处理改动时增量 sync）。 */
-    runSync: (root: string) => Promise<void>;
-    /** 与手动维护共用的串行窗口（index.ts 注入 withBridgeMaintenance）。 */
-    maintenance: <T>(work: () => Promise<T>) => Promise<T>;
+    runStatus: (root: string, signal?: AbortSignal) => Promise<unknown>;
+    runInit: (root: string, signal?: AbortSignal) => Promise<void>;
+    runIndex: (root: string, signal?: AbortSignal) => Promise<void>;
+    /** HEAD 变化处理/维护窗口内使用（待修复引用与改动走增量 sync）。 */
+    runSync: (root: string, signal?: AbortSignal) => Promise<void>;
+    /** 与手动维护共用的串行窗口（index.ts 注入协调器 run(root, work, signal)）。 */
+    maintenance: <T>(work: (signal?: AbortSignal) => Promise<T>, root: string, signal?: AbortSignal) => Promise<T>;
     now?: () => number;
     cooldownMs?: number;
+    /** 成功校验缓存 TTL（默认 20s，落在 15–30s 区间）；0 关闭缓存。 */
+    statusCacheTtlMs?: number;
+    /** 成功校验缓存条目上限（默认 128，LRU）。 */
+    statusCacheMaxEntries?: number;
     /** HEAD 变化后的 grace（让上游 1.6.7 自带的 checkout auto-sync 先完成），默认 1000ms；测试可设 0。 */
     headGraceMs?: number;
     /** 测试注入的等待（HEAD grace）；默认 setTimeout。 */
@@ -126,14 +101,19 @@ export interface IndexMaintenanceDeps {
 export interface IndexMaintenance {
     readonly autoIndex: boolean;
     /** 工具代理调用前的自动准备钩子；返回解析出的 indexed root（未索引且 autoIndex=false 时为 undefined）。 */
-    ensureReady(projectPath: string): Promise<string | undefined>;
+    ensureReady(projectPath: string, signal?: AbortSignal): Promise<string | undefined>;
     /** 手动 /init、/index 前清对应 root 的冷却（含从子目录 / 符号链接解析到 root）。 */
     clearCooldown(path: string): void;
-    /** 清除 path 及其索引根/Git 根（含其下项目）的失败/冷却内存记录；不删除任何文件。 */
+    /** 清除 path 及其索引根/Git 根（含其下项目）的失败/冷却记录与校验缓存；不删除任何文件。 */
     forget(path: string): void;
     /**
-     * checkout HEAD commit 变化后的自动维护：grace → 维护窗口内重读 status →
-     * 过期全量 index / 有 pendingChanges 增量 sync / 否则跳过。autoIndex=false 时直接跳过。
+     * 使成功校验缓存失效：传 path 清该路径/索引根/Git 根及子项；不传清全部。
+     * 手动维护、清理事件、watcher 回收、bridge 状态变化与 HEAD 变化都应调用。
+     */
+    invalidate(path?: string): void;
+    /**
+     * checkout HEAD commit 变化后的自动维护：grace → 窗外只读预检 → 有明确
+     * rebuild/sync 需求才入维护窗口并重读 status 确认。autoIndex=false 时只清缓存。
      */
     handleHeadChange(root: string): Promise<void>;
     /** 单个 root 的维护状态（失败 / 冷却 / 进行中），供 /diagnose、卡片与测试读取。 */
@@ -144,8 +124,8 @@ export interface IndexMaintenance {
 /**
  * 创建自动索引维护协调器。
  *
- * 单飞键：`init:<realpath root>` / `fresh:<realpath root>`，同一路径的并发维护共享一个
- * Promise（等待者拿到与首个相同的成功/错误）。失败（含重建后仍过期）写入冷却，
- * 冷却期内同 root 的自动维护直接抛缓存错误；手动入口通过 clearCooldown 解除。
+ * 单飞键：`init:<realpath root>` / `fresh:<realpath root>` / `head:<realpath root>`，
+ * 同一路径的并发维护共享一个底层操作；每个等待者各自支持 AbortSignal，一个取消不会
+ * 中断仍有需求者的操作，只有所有等待者都取消才中止底层信号。取消不写失败冷却。
  */
 export declare function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMaintenance;

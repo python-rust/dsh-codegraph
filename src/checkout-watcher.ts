@@ -13,6 +13,9 @@
  *   - 分支切换会同时改 gitDir/HEAD 与 reflog（logs/HEAD），分支引用在 commonDir/refs。
  *   - watcher 只负责「HEAD 真的变了」通知；root 消失时只回收 watcher/内存态并回调
  *     onVanished，不删除任何索引或文件。
+ *   - 资源约束：同时最多保留 maxRoots 个 checkout（默认 8，按外部 watch 使用做 LRU），
+ *     超过 idleTimeoutMs 未再被 watch 使用时自动关闭其 fs.watch 句柄与定时器并回调
+ *     onEvicted；轮询只负责兜底发现 HEAD 变化，不刷新最近使用时间。
  */
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync, statSync, watch as watchFs } from 'node:fs'
@@ -59,6 +62,21 @@ export interface CheckoutWatcherDeps {
   debounceMs?: number
   /** 低频轮询兜底，默认 3000ms；0 = 关闭轮询（测试可缩短/关闭）。 */
   pollIntervalMs?: number
+  /** 同时保留的 checkout 上限（LRU），默认 8；非正整数回退默认值。 */
+  maxRoots?: number
+  /**
+   * 空闲回收阈值，默认 600000ms；只由外部 watch 使用刷新最近使用时间，轮询不续租。
+   * 超时后自动释放该 entry 的 fs.watch 句柄、定时器与内存态并回调 onEvicted；
+   * 0 = 关闭空闲回收。
+   */
+  idleTimeoutMs?: number
+  /** 测试注入的当前时间（毫秒），默认 Date.now。 */
+  now?: () => number
+  /**
+   * LRU 或空闲回收时回调（参数为 canonical root）。目录/.git 消失仍走 onVanished，
+   * 显式 unwatch/unwatchWithin/dispose 不回调；用于通知协调器失效缓存。
+   */
+  onEvicted?: (root: string) => void
   fsWatch?: (path: string, options?: { recursive?: boolean }) => WatcherHandleLike
   /** 测试注入的 .git 解析（默认 resolveCheckoutGitDirs）。 */
   resolveGitDirs?: (root: string) => CheckoutGitDirs | undefined
@@ -79,9 +97,18 @@ export interface CheckoutWatcher {
 
 const DEFAULT_DEBOUNCE_MS = 300
 const DEFAULT_POLL_INTERVAL_MS = 3000
+const DEFAULT_MAX_ROOTS = 8
+const DEFAULT_IDLE_TIMEOUT_MS = 600_000
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 function normalizeMs(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const int = Math.floor(value)
+  return int >= 1 ? int : fallback
 }
 
 function unrefTimer(timer: unknown): void {
@@ -227,19 +254,27 @@ interface WatcherEntry {
   pollTimer?: ReturnType<typeof setInterval>
   lastHead: string | null
   primed: boolean
-  checkTail: Promise<void>
+  /** 最近一次外部 watch 使用时间；轮询与检查不刷新。 */
+  lastUsed: number
+  checkRunning: boolean
+  /** 至多排队一次后续检查，事件/轮询爆发时合并，避免检查积压。 */
+  queuedCheck?: { promise: Promise<void>; resolve: () => void }
   closed: boolean
 }
 
 export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutWatcher {
   const debounceMs = normalizeMs(deps.debounceMs, DEFAULT_DEBOUNCE_MS)
   const pollIntervalMs = normalizeMs(deps.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS)
+  const maxRoots = normalizePositiveInt(deps.maxRoots, DEFAULT_MAX_ROOTS)
+  const idleTimeoutMs = normalizeMs(deps.idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS)
+  const now = deps.now ?? Date.now
   const resolveDirs = deps.resolveGitDirs ?? resolveCheckoutGitDirs
   const fsWatch = deps.fsWatch ?? ((path: string, options?: { recursive?: boolean }): WatcherHandleLike => {
     const watcher = options?.recursive === true ? watchFs(path, { recursive: true }) : watchFs(path)
     return watcher as unknown as WatcherHandleLike
   })
   const entries = new Map<string, WatcherEntry>()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
 
   const warn = (message: string): void => {
     try {
@@ -257,7 +292,41 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
     }
   }
 
-  const closeEntry = (entry: WatcherEntry, vanished: boolean): void => {
+  const notifyEvicted = (root: string): void => {
+    try {
+      deps.onEvicted?.(root)
+    } catch (error) {
+      warn('[dsh-codegraph] checkout watcher 的 onEvicted 回调失败：' + messageOf(error))
+    }
+  }
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+
+  const scheduleIdleSweep = (): void => {
+    clearIdleTimer()
+    if (idleTimeoutMs === 0 || entries.size === 0) return
+    const current = now()
+    let earliest = Number.POSITIVE_INFINITY
+    for (const entry of entries.values()) {
+      if (entry.closed) continue
+      earliest = Math.min(earliest, entry.lastUsed + idleTimeoutMs)
+    }
+    if (!Number.isFinite(earliest)) return
+    const delay = Math.min(Math.max(1, earliest - current), MAX_TIMER_DELAY_MS)
+    const timer = setTimeout(() => {
+      if (idleTimer === timer) idleTimer = undefined
+      sweepIdle()
+    }, delay)
+    unrefTimer(timer)
+    idleTimer = timer
+  }
+
+  const closeEntry = (entry: WatcherEntry, reason: 'manual' | 'vanished' | 'evicted'): void => {
     if (entry.closed) return
     entry.closed = true
     if (entry.debounceTimer !== undefined) {
@@ -276,7 +345,34 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
       }
     }
     if (entries.get(entry.root) === entry) entries.delete(entry.root)
-    if (vanished) notifyVanished(entry.root)
+    const queued = entry.queuedCheck
+    entry.queuedCheck = undefined
+    queued?.resolve()
+    if (reason === 'vanished') notifyVanished(entry.root)
+    else if (reason === 'evicted') notifyEvicted(entry.root)
+    scheduleIdleSweep()
+  }
+
+  const sweepIdle = (): void => {
+    if (idleTimeoutMs === 0 || entries.size === 0) return
+    const current = now()
+    for (const entry of [...entries.values()]) {
+      if (entry.closed) continue
+      if (current - entry.lastUsed >= idleTimeoutMs) {
+        closeEntry(entry, 'evicted')
+      }
+    }
+    scheduleIdleSweep()
+  }
+
+  const touchEntry = (entry: WatcherEntry): void => {
+    entry.lastUsed = now()
+    // Map 插入顺序即 LRU 顺序（最久未使用在头部）；删除再插入把当前 root 移到最近使用端。
+    if (entries.get(entry.root) === entry) {
+      entries.delete(entry.root)
+      entries.set(entry.root, entry)
+    }
+    scheduleIdleSweep()
   }
 
   const readHead = async (entry: WatcherEntry): Promise<string | null | undefined> => {
@@ -293,15 +389,23 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
     if (entry.closed) return
     // 每次检查都重新确认 .git 仍然可解析：root 被删或 .git 消失时回收 watcher，
     // 但不删除任何索引/文件。
-    if (resolveDirs(entry.root) === undefined) {
-      closeEntry(entry, true)
+    let resolved: CheckoutGitDirs | undefined
+    try {
+      resolved = resolveDirs(entry.root)
+    } catch (error) {
+      warn('[dsh-codegraph] 解析 checkout git 目录失败（' + entry.root + '）：' + messageOf(error))
+      return
+    }
+    if (entry.closed) return
+    if (resolved === undefined) {
+      closeEntry(entry, 'vanished')
       return
     }
     let head: string | null | undefined
     try {
       head = await readHead(entry)
     } catch (error) {
-      warn('[dsh-codegraph] 读取 checkout HEAD 失败（' + entry.root + '）：' + messageOf(error))
+      if (!entry.closed) warn('[dsh-codegraph] 读取 checkout HEAD 失败（' + entry.root + '）：' + messageOf(error))
       return
     }
     if (entry.closed) return
@@ -321,13 +425,47 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
     }
   }
 
+  const drainChecks = async (entry: WatcherEntry): Promise<void> => {
+    try {
+      while (true) {
+        const request = entry.queuedCheck
+        if (request === undefined) break
+        entry.queuedCheck = undefined
+        if (!entry.closed) {
+          try {
+            await doCheck(entry)
+          } catch (error) {
+            warn('[dsh-codegraph] checkout watcher 检查失败（' + entry.root + '）：' + messageOf(error))
+          }
+        }
+        request.resolve()
+      }
+    } finally {
+      entry.checkRunning = false
+      if (entry.queuedCheck !== undefined) {
+        entry.checkRunning = true
+        void drainChecks(entry).catch((error) => {
+          warn('[dsh-codegraph] checkout watcher 检查队列失败（' + entry.root + '）：' + messageOf(error))
+        })
+      }
+    }
+  }
+
   const enqueueCheck = (entry: WatcherEntry): Promise<void> => {
-    const run = entry.checkTail.then(async () => {
-      if (entry.closed) return
-      await doCheck(entry)
-    })
-    entry.checkTail = run.catch(() => {})
-    return run
+    if (entry.closed) return Promise.resolve()
+    if (entry.queuedCheck === undefined) {
+      let resolveQueued: () => void = () => {}
+      const promise = new Promise<void>((resolvePromise) => { resolveQueued = resolvePromise })
+      entry.queuedCheck = { promise, resolve: resolveQueued }
+    }
+    const request = entry.queuedCheck
+    if (!entry.checkRunning) {
+      entry.checkRunning = true
+      void drainChecks(entry).catch((error) => {
+        warn('[dsh-codegraph] checkout watcher 检查队列失败（' + entry.root + '）：' + messageOf(error))
+      })
+    }
+    return request.promise
   }
 
   const scheduleDebouncedCheck = (entry: WatcherEntry): void => {
@@ -396,14 +534,31 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
       notifyVanished(key)
       return false
     }
-    if (entries.has(dirs.root)) return true
+    const existing = entries.get(dirs.root)
+    if (existing !== undefined) {
+      touchEntry(existing)
+      return true
+    }
+    // 新建前先清掉已过期 entry，再按 LRU 腾出名额（onEvicted 重入 watch 时下面的再查会复用）。
+    sweepIdle()
+    while (entries.size >= maxRoots) {
+      const oldest = entries.values().next().value as WatcherEntry | undefined
+      if (oldest === undefined) break
+      closeEntry(oldest, 'evicted')
+    }
+    const raced = entries.get(dirs.root)
+    if (raced !== undefined) {
+      touchEntry(raced)
+      return true
+    }
     const entry: WatcherEntry = {
       root: dirs.root,
       dirs,
       handles: [],
       lastHead: null,
       primed: false,
-      checkTail: Promise.resolve(),
+      lastUsed: now(),
+      checkRunning: false,
       closed: false,
     }
     entries.set(dirs.root, entry)
@@ -415,6 +570,7 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
       unrefTimer(timer)
       entry.pollTimer = timer
     }
+    scheduleIdleSweep()
     // 先建立基线：初始检查不触发 onHeadChange；后续 checkNow 会排在它后面。
     void enqueueCheck(entry)
     return true
@@ -425,7 +581,7 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
     const key = pathForms(root)[0] ?? resolve(root)
     const candidates = new Set([key, ...pathForms(root)])
     for (const [watchedRoot, entry] of [...entries]) {
-      if (candidates.has(watchedRoot)) closeEntry(entry, false)
+      if (candidates.has(watchedRoot)) closeEntry(entry, 'manual')
     }
   }
 
@@ -434,13 +590,14 @@ export function createCheckoutWatcher(deps: CheckoutWatcherDeps = {}): CheckoutW
     const forms = pathForms(path)
     for (const [watchedRoot, entry] of [...entries]) {
       if (forms.some((base) => isWithin(watchedRoot, base))) {
-        closeEntry(entry, false)
+        closeEntry(entry, 'manual')
       }
     }
   }
 
   const dispose = (): void => {
-    for (const entry of [...entries.values()]) closeEntry(entry, false)
+    for (const entry of [...entries.values()]) closeEntry(entry, 'manual')
+    clearIdleTimer()
   }
 
   const checkNow = async (root: string): Promise<void> => {

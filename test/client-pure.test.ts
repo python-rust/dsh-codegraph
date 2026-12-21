@@ -13,6 +13,8 @@ import {
   fmtBytes,
   fmtNum,
   fmtTime,
+  indexStateNotice,
+  indexStatusNotice,
   moduleAnchorOf,
   moduleKindEvidence,
   moduleKindOf,
@@ -27,6 +29,9 @@ import {
   syncDecision,
   syncProjects,
   truncationNote,
+  worktreeBoundaryIssue,
+  worktreeMismatchFromStatus,
+  worktreeUnindexedIssue,
 } from '../client-src/pure.js'
 
 describe('CodeGraph 项目选择和按需同步', () => {
@@ -42,22 +47,42 @@ describe('CodeGraph 项目选择和按需同步', () => {
     expect(preferredProjectPath([...hidden, { path: '/b', indexed: false }], '/app', '')).toBe('/b')
   })
 
-  it('只删除文件也需要同步，不能用 sync 代替初始化、重建或未知状态', () => {
+  it('索引决策与宿主 index-policy 对齐：只删除文件也要 sync，busy/partial/boundary 保守处理', () => {
     expect(pendingFiles(pending)).toBe(2)
     expect(syncDecision(pending)).toBe('sync')
     expect(syncDecision({ initialized: true, index: { pendingChanges: { added: 1 } } })).toBe('sync')
     expect(syncDecision(current)).toBe('current')
     expect(syncDecision({ ...current, index: { pendingRefs: 1 } })).toBe('sync')
     expect(syncDecision({ ...current, index: { filesNeedingReindex: 1 } })).toBe('sync')
-    expect(syncDecision({ ...pending, index: { state: 'indexing' }, rebuildInProgress: false })).toBe('rebuild')
+    expect(syncDecision({ ...current, pendingRefs: 1 })).toBe('sync')
+    expect(syncDecision({ ...current, filesNeedingReindex: 2 })).toBe('sync')
+    // indexing 一律先按 busy：即使 writer lock 已消失（上次运行被中断）也不当可写
+    expect(syncDecision({ ...pending, index: { state: 'indexing' }, rebuildInProgress: false })).toBe('busy')
     expect(syncDecision({ ...pending, initialized: false })).toBe('unindexed')
     expect(syncDecision({ ...pending, rebuildInProgress: true })).toBe('busy')
     expect(syncDecision({ ...pending, index: { state: 'indexing' } })).toBe('busy')
-    expect(syncDecision({ ...pending, index: { state: 'partial' } })).toBe('rebuild')
-    expect(syncDecision({ ...pending, worktreeMismatch: { indexRoot: '/parent' } })).toBe('rebuild')
+    // partial / failed 保守为 incomplete：不自动重建、不自动 sync
+    expect(syncDecision({ ...pending, index: { state: 'partial' } })).toBe('incomplete')
+    expect(syncDecision({ ...pending, index: { state: 'failed' } })).toBe('incomplete')
+    // worktreeMismatch 是边界问题（且优先于 busy/rebuild）
+    expect(syncDecision({ ...pending, worktreeMismatch: { indexRoot: '/parent' } })).toBe('boundary')
+    expect(syncDecision({ ...pending, rebuildInProgress: true, worktreeMismatch: true })).toBe('boundary')
+    // 只有 reindexRecommended / 提取器版本落后才走重建
     expect(syncDecision({ ...pending, index: { reindexRecommended: true } })).toBe('rebuild')
+    expect(syncDecision({
+      ...current,
+      index: { builtWithExtractionVersion: 20, currentExtractionVersion: 21 },
+    })).toBe('rebuild')
+    // CLI 软件版本差不再触发重建
+    expect(syncDecision({ ...current, version: '1.6.7', builtWithVersion: '1.2.0' })).toBe('current')
+    expect(syncDecision({
+      ...current,
+      version: '1.6.7',
+      index: { builtWithVersion: '1.2.0', builtWithExtractionVersion: 21, currentExtractionVersion: 21 },
+    })).toBe('current')
     expect(syncDecision({ ...pending, pendingChanges: { added: '2' } })).toBe('unknown')
     expect(syncDecision({})).toBe('unknown')
+    expect(syncDecision(null)).toBe('unknown')
   })
 
   it('只对可见且有改动的根串行写入；重复路径去重，探测或写入失败都不影响下一项', async () => {
@@ -95,6 +120,20 @@ describe('CodeGraph 项目选择和按需同步', () => {
     })
     expect(calls).toEqual(['one'])
   })
+
+  it('写成功但桥接未恢复：保留成功结果并收集 bridgeWarning（空白或缺失不丢也不误报）', async () => {
+    const warned = { path: 'warned', indexed: true }
+    const quiet = { path: 'quiet', indexed: true }
+    const result = await syncProjects([warned, quiet], {
+      progress: () => {}, signal: new AbortController().signal,
+      readStatus: async () => pending,
+      sync: async (path: string) => (path === 'warned'
+        ? { ok: true, bridgeWarning: '  重开上游失败：boom  ' }
+        : { ok: true, bridgeWarning: '   ' }),
+    })
+    expect(result).toMatchObject({ synced: 2, current: 0, failed: [] })
+    expect(result.warnings).toEqual([{ project: warned, warning: '重开上游失败：boom' }])
+  })
 })
 
 /*
@@ -121,8 +160,8 @@ const t = (key: string, params?: Record<string, unknown>): string =>
     ? key
     : key + '(' + Object.entries(params).map(([name, value]) => name + '=' + String(value)).join(',') + ')'
 
-describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
-  it('四个信号全在顶层时报全四条', () => {
+describe('CG11：staleReasons 汇总 CLI 的过期信号（与宿主 index-policy 同口径）', () => {
+  it('只报 reindexRecommended 与提取器版本落后；CLI 版本差和 worktreeMismatch 不算重建信号', () => {
     expect(staleReasons({
       reindexRecommended: true,
       version: '1.6.0',
@@ -132,9 +171,7 @@ describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
       worktreeMismatch: true,
     }, t)).toEqual([
       'status.reasonReindex',
-      'status.reasonBuiltWith(built=1.1.1,current=1.6.0)',
       'status.reasonExtraction(built=24,current=25)',
-      'status.reasonWorktree',
     ])
   })
 
@@ -148,12 +185,17 @@ describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
         currentExtractionVersion: 25,
         worktreeMismatch: true,
       },
-    })
-    expect(reasons).toHaveLength(4)
+    }, t)
+    expect(reasons).toEqual([
+      'status.reasonReindex',
+      'status.reasonExtraction(built=24,current=25)',
+    ])
   })
 
-  it('CLI 版本一致时不报版本漂移（只比字符串，不做版本序比较）', () => {
+  it('CLI 版本一致或不同都不报（升级 CLI 不触发重建）', () => {
     expect(staleReasons({ version: '1.6.0', builtWithVersion: '1.6.0' })).toEqual([])
+    expect(staleReasons({ version: '1.6.0', builtWithVersion: '1.1.1' }, t)).toEqual([])
+    expect(staleReasons({ version: '1.6.7', index: { builtWithVersion: '1.2.0' } }, t)).toEqual([])
   })
 
   it('提取器版本相等或更新时不报（只有严格落后才算）', () => {
@@ -175,23 +217,16 @@ describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
     expect(staleReasons({ worktreeMismatch: [] })).toEqual([])
   })
 
-  it('CLI 1.6.7 的 worktreeMismatch 对象（顶层或 index.* 下）也识别为过期信号', () => {
+  it('worktreeMismatch（布尔或对象、顶层或 index.* 下）不再混进 staleReasons', () => {
     const mismatch = { worktreeRoot: '/wt', indexRoot: '/main' }
-    expect(staleReasons({ worktreeMismatch: mismatch }, t)).toEqual(['status.reasonWorktree'])
-    expect(staleReasons({ version: '1.6.7', index: { worktreeMismatch: mismatch } }, t)).toEqual([
-      'status.reasonWorktree',
-    ])
+    expect(staleReasons({ worktreeMismatch: mismatch }, t)).toEqual([])
+    expect(staleReasons({ version: '1.6.7', index: { worktreeMismatch: mismatch } }, t)).toEqual([])
     expect(staleReasons({ worktreeMismatch: null })).toEqual([])
     expect(staleReasons({ index: { worktreeMismatch: null } })).toEqual([])
     expect(staleReasons({ worktreeMismatch: false })).toEqual([])
-    // 对象与其它信号同时存在时不重复、不丢失其它信号
+    // 与真实重建信号同时存在时只报重建信号，不丢失也不重复
     expect(staleReasons({ reindexRecommended: true, worktreeMismatch: mismatch }, t)).toEqual([
       'status.reasonReindex',
-      'status.reasonWorktree',
-    ])
-    // 顶层 true + index.* 对象只报一条
-    expect(staleReasons({ worktreeMismatch: true, index: { worktreeMismatch: mismatch } }, t)).toEqual([
-      'status.reasonWorktree',
     ])
   })
 
@@ -199,6 +234,119 @@ describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
     expect(staleReasons({ index: 'oops', reindexRecommended: true }, t)).toEqual([
       'status.reasonReindex',
     ])
+  })
+})
+
+describe('worktreeMismatch：边界问题展示（不触发重建）', () => {
+  const mismatch = { worktreeRoot: '/wt', indexRoot: '/main' }
+
+  it('布尔、对象、顶层与 index.* 下都识别；null/false/字符串/数组不算', () => {
+    expect(worktreeMismatchFromStatus({ worktreeMismatch: true })).toBe(true)
+    expect(worktreeMismatchFromStatus({ worktreeMismatch: mismatch })).toBe(true)
+    expect(worktreeMismatchFromStatus({ index: { worktreeMismatch: mismatch } })).toBe(true)
+    expect(worktreeMismatchFromStatus({ worktreeMismatch: null })).toBe(false)
+    expect(worktreeMismatchFromStatus({ worktreeMismatch: false })).toBe(false)
+    expect(worktreeMismatchFromStatus({ worktreeMismatch: 'true' })).toBe(false)
+    expect(worktreeMismatchFromStatus({ worktreeMismatch: [] })).toBe(false)
+    expect(worktreeMismatchFromStatus(null)).toBe(false)
+  })
+
+  it('有路径时带出 worktreeRoot/indexRoot，否则回落到通用边界文案', () => {
+    expect(worktreeBoundaryIssue({ worktreeMismatch: mismatch }, t)).toBe(
+      'status.worktreeBoundaryPaths(worktree=/wt,index=/main)',
+    )
+    expect(worktreeBoundaryIssue({ index: { worktreeMismatch: mismatch } }, t)).toBe(
+      'status.worktreeBoundaryPaths(worktree=/wt,index=/main)',
+    )
+    expect(worktreeBoundaryIssue({ worktreeMismatch: true }, t)).toBe('status.worktreeBoundary')
+    expect(worktreeBoundaryIssue({ worktreeMismatch: { indexRoot: '/main' } }, t)).toBe(
+      'status.worktreeBoundary',
+    )
+    expect(worktreeBoundaryIssue({ worktreeMismatch: null }, t)).toBe('')
+    expect(worktreeBoundaryIssue({}, t)).toBe('')
+    expect(worktreeBoundaryIssue(null, t)).toBe('')
+  })
+
+  it('indexStateNotice 保守描述 indexing/partial/failed，不给出自动重建建议', () => {
+    expect(indexStateNotice({ rebuildInProgress: true }, t)).toBe('status.busyNotice')
+    expect(indexStateNotice({ index: { state: 'indexing' }, rebuildInProgress: false }, t)).toBe('status.busyNotice')
+    expect(indexStateNotice({ index: { state: 'partial' } }, t)).toBe(
+      'status.incompleteNotice(state=partial)',
+    )
+    expect(indexStateNotice({ index: { state: 'failed' } }, t)).toBe(
+      'status.incompleteNotice(state=failed)',
+    )
+    expect(indexStateNotice({ index: { state: 'complete' } }, t)).toBe('')
+    expect(indexStateNotice({}, t)).toBe('')
+    expect(indexStateNotice(null, t)).toBe('')
+  })
+
+  it('initialized:false 且带 worktreeMismatch：指向正确工作树的 Git 根创建独立索引，不提“已移除”', () => {
+    const unindexed = { initialized: false, projectPath: '/wt', worktreeMismatch: mismatch }
+    expect(syncDecision(unindexed)).toBe('unindexed')
+    expect(worktreeUnindexedIssue(unindexed, t)).toBe(
+      'status.worktreeInitPaths(worktree=/wt,index=/main)',
+    )
+    expect(worktreeUnindexedIssue({ initialized: false, worktreeMismatch: true }, t)).toBe(
+      'status.worktreeInit',
+    )
+    expect(worktreeUnindexedIssue({ initialized: false, index: { worktreeMismatch: mismatch } }, t)).toBe(
+      'status.worktreeInitPaths(worktree=/wt,index=/main)',
+    )
+    expect(worktreeUnindexedIssue({ initialized: false }, t)).toBe('')
+    expect(worktreeUnindexedIssue({ initialized: true, worktreeMismatch: mismatch }, t)).toBe('')
+    expect(worktreeUnindexedIssue(null, t)).toBe('')
+  })
+})
+
+describe('indexStatusNotice：状态区由 syncDecision 决定唯一提示', () => {
+  const base = {
+    initialized: true,
+    pendingChanges: { added: 0, modified: 0, removed: 0 },
+    index: { state: 'complete' },
+  }
+
+  it('busy 即使带 reindexRecommended 也只报 busy，不劝重建', () => {
+    const busy = {
+      ...base,
+      rebuildInProgress: true,
+      reindexRecommended: true,
+      index: { state: 'indexing', reindexRecommended: true },
+    }
+    expect(syncDecision(busy)).toBe('busy')
+    expect(indexStatusNotice(busy, t)).toBe('status.busyNotice')
+  })
+
+  it('partial + reindexRecommended 按宿主 rebuild，不显示“不会自动重建”的 incomplete 提示', () => {
+    const status = { ...base, index: { state: 'partial', reindexRecommended: true } }
+    expect(syncDecision(status)).toBe('rebuild')
+    expect(indexStatusNotice(status, t)).toBe('status.staleWarning(reasons=status.reasonReindex)')
+    expect(indexStatusNotice(status, t)).not.toContain('incompleteNotice')
+  })
+
+  it('boundary 优先于 stale；incomplete 只报不完整；clean/unknown/unindexed 不误报', () => {
+    const boundary = {
+      ...base,
+      reindexRecommended: true,
+      worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' },
+      index: { state: 'complete', reindexRecommended: true },
+    }
+    expect(syncDecision(boundary)).toBe('boundary')
+    expect(indexStatusNotice(boundary, t)).toBe(
+      'status.worktreeBoundaryPaths(worktree=/wt,index=/main)',
+    )
+    expect(indexStatusNotice({ ...base, pendingChanges: { added: 1, modified: 0, removed: 0 } }, t)).toBe('')
+    expect(indexStatusNotice({ ...base, index: { state: 'failed' } }, t)).toBe(
+      'status.incompleteNotice(state=failed)',
+    )
+    expect(indexStatusNotice(base, t)).toBe('')
+    expect(indexStatusNotice({ initialized: true }, t)).toBe('')
+    expect(indexStatusNotice({ initialized: false }, t)).toBe('')
+    expect(indexStatusNotice({
+      initialized: false,
+      worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' },
+    }, t)).toBe('status.worktreeInitPaths(worktree=/wt,index=/main)')
+    expect(indexStatusNotice(null, t)).toBe('')
   })
 })
 
@@ -1629,5 +1777,113 @@ describe('项目汇总：bridge-only 设置与概览', () => {
     expect(src).toContain("t('btn.setCurrent')")
     expect(src).not.toContain("t('panel.setDefaultTitle')")
     expect(src).not.toContain("t('btn.setDefault')")
+  })
+})
+
+describe('阶段 4：前端索引决策、边界提示与部分成功反馈守卫', () => {
+  const src = readFileSync(new URL('../client-src/index.js', import.meta.url), 'utf8')
+  const pureSrc = readFileSync(new URL('../client-src/pure.js', import.meta.url), 'utf8')
+  const catalog = src.slice(src.indexOf('dsh-i18n:begin'), src.indexOf('dsh-i18n:end'))
+  const NEW_KEYS = [
+    'msg.bridgeWarning',
+    'status.worktreeBoundary',
+    'status.worktreeBoundaryPaths',
+    'status.worktreeInit',
+    'status.worktreeInitPaths',
+    'status.busyNotice',
+    'status.incompleteNotice',
+    'summary.batchReason.incomplete',
+    'summary.batchReason.boundary',
+    'summary.maintenance.incompleteHint',
+    'summary.maintenance.boundaryHint',
+    'summary.maintenance.busyHint',
+    'summary.autoIndexOn',
+    'summary.autoIndexOff',
+  ]
+
+  it('界面不再把 CLI 版本差或 worktreeMismatch 当重建；边界/不完整只展示不给错误动作', () => {
+    expect(src).not.toContain('status.reasonBuiltWith')
+    expect(src).not.toContain('status.reasonWorktree')
+    expect(pureSrc).not.toContain('reasonBuiltWith')
+    expect(pureSrc).not.toContain("'status.reasonWorktree'")
+    expect(pureSrc).toContain("t('status.worktreeBoundaryPaths'")
+    expect(pureSrc).toContain("t('status.incompleteNotice'")
+    expect((src.match(/indexStatusNotice\(status, t\)/g) ?? []).length).toBeGreaterThanOrEqual(3)
+    expect(src).not.toContain('statusBoundaryIssue')
+    expect(src).not.toContain('statusStateNotice')
+    expect(src).not.toContain('statusStaleReasons')
+    expect(src).not.toContain("boundaryIssue === ''")
+    expect(src).not.toContain("stateNotice === ''")
+    // 边界问题禁用维护操作，incomplete 不进入重建主按钮/提示
+    expect(src).toContain("decision === 'busy' || decision === 'boundary'")
+    expect(src).toContain("decision === 'incomplete'")
+    expect(src).toContain("decision === 'rebuild' ? 'reindex' : (decision === 'sync' ? 'sync' : '')")
+    expect(src).not.toContain('索引可能过期')
+  })
+
+  it('bridgeWarning 在卡片 / 汇总维护 / 快速初始化成功时单独展示，不伪装失败也不丢', () => {
+    expect((src.match(/bridgeWarningText\(data\)/g) ?? []).length).toBeGreaterThanOrEqual(5)
+    expect(src).toContain("t('msg.bridgeWarning'")
+    expect(src).toContain("ok ? jsx('p', { className: 'cg_ok', children: ok }) : null")
+    expect(src).toContain("warning ? jsx('p', { className: 'cg_warn', children: warning }) : null")
+    expect(src).toContain("result.kind === 'ok' && result.warning")
+    expect(src).toContain('initMessage.ok === true && initMessage.warning')
+    expect(src).toContain('Array.isArray(batch.warnings)')
+    expect(src).toContain("(project.name || project.path) + ': ' + t('msg.bridgeWarning', { warning })")
+    expect(src).not.toContain("project.name + ': ' + warning")
+    expect(pureSrc).toContain('warnings: []')
+    expect(pureSrc).toContain('result.warnings.push({ project, warning })')
+  })
+
+  it('自动 init 边界与索引策略文案中英齐全、占位符一致且真的接到界面', () => {
+    for (const key of NEW_KEYS) {
+      const pattern = new RegExp("'" + key.replace(/\./g, '\\.') + "': '", 'g')
+      expect(catalog.match(pattern)?.length, key + ' 应有中英两条').toBe(2)
+    }
+    for (const key of [
+      'msg.bridgeWarning',
+      'status.worktreeBoundaryPaths',
+      'status.worktreeInitPaths',
+      'status.incompleteNotice',
+      'status.staleWarning',
+    ]) {
+      const pattern = new RegExp("'" + key.replace(/\./g, '\\.') + "': '([^']*)'", 'g')
+      const lines = [...catalog.matchAll(pattern)].map((match) => match[1])
+      expect(lines.length, key + ' 应有中英两条').toBe(2)
+      const placeholders = (text: string): string[] =>
+        [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
+      expect(placeholders(lines[0]), key + ' 中英占位符应一致').toEqual(placeholders(lines[1]))
+    }
+    expect(src).toContain("data.autoIndex ? t('summary.autoIndexOn') : t('summary.autoIndexOff')")
+    expect(catalog).toContain('自动初始化只作用于 Git 仓库 / worktree')
+    expect(catalog).toContain('Automatic initialization applies only to Git repositories/worktrees')
+    expect(catalog).toContain("'summary.autoIndexOn': '自动索引维护：开启")
+    expect(catalog).toContain("'summary.autoIndexOn': 'Automatic index maintenance: on")
+  })
+
+  it('状态区唯一提示按 syncDecision 分派；busy 说明不落到 syncHint；批量警告套用已生效外层', () => {
+    expect(src).toContain("const statusNotice = statusIsStructured ? indexStatusNotice(status, t) : ''")
+    expect((src.match(/const notice = indexStatusNotice\(status, t\)/g) ?? []).length).toBe(2)
+    expect(src).toMatch(/decision === 'busy'\s*\? t\('summary\.maintenance\.busyHint'\)/)
+    expect(src).toContain("t('msg.bridgeWarning', { warning })")
+    expect(catalog).toContain("'summary.batchReason.unindexed': '尚未建立索引'")
+    expect(catalog).toContain("'summary.batchReason.unindexed': 'No index yet'")
+    expect(catalog).not.toContain('索引已移除')
+    expect(catalog).not.toContain('Index removed')
+  })
+
+  it('手动 init 提示落 Git 根（非 Git 保留当前目录），且未初始化+worktreeMismatch 指向正确工作树建独立索引', () => {
+    expect(catalog).toContain('手动初始化在 Git 仓库 / worktree 的 Git 根创建索引，非 Git 目录落在当前目录')
+    expect(catalog).toContain('初始化会往项目里写 .codegraph/（Git 仓库 / worktree 落在其 Git 根，非 Git 目录落在当前目录）')
+    expect(catalog).toContain('Manual initialization creates the index at the Git root of a Git repository/worktree, or in the current directory for a non-Git directory.')
+    expect(catalog).not.toContain('在本目录跑一次')
+    expect(catalog).not.toContain('这个按钮在该目录跑一次')
+    expect(catalog).toContain("'status.worktreeInitPaths': '⚠ 当前工作树 {worktree} 还没有自己的索引")
+    expect(catalog).toContain('不会借用或删除工作树 {index} 的索引')
+    expect(catalog).toContain('在 {worktree} 的 Git 根运行 codegraph init 创建独立索引')
+    expect(catalog).toContain("'status.worktreeInit': '⚠ This worktree has no index of its own yet")
+    expect(pureSrc).toContain("t('status.worktreeInitPaths'")
+    expect(pureSrc).toContain("t('status.worktreeInit'")
+    expect(pureSrc).toContain("t('status.busyNotice')")
   })
 })

@@ -1,104 +1,69 @@
 /**
- * 阶段 2：bridge 自动索引维护。
+ * 阶段 2/3：bridge 自动索引维护协调器。
  *
- * 把「Git 根解析 / CLI 参数 / 过期判定」这些纯函数，以及「自动 init、过期重建、
- * single-flight、冷却、手动清冷却」的协调器放在这里，index.ts 只负责把它们接到
- * beforeCall 与手动路由上。CLI 执行全部由 deps 注入，模块本身不启动进程、不落盘，
- * 所以 CI 与临时仓库都能直接单测。
+ * 职责：自动 init、过期重建、HEAD 变化后的预检/同步、single-flight、冷却与成功校验
+ * 缓存。CLI 执行、维护窗口与解析函数均由调用方注入；模块本身不启动进程、不落盘，
+ * 只读目录/文件身份用于缓存键。纯解析统一来自 ./project-resolution.js，过期与
+ * 状态决策统一来自 ./index-policy.js（并在本文件原处兼容重导出旧接口）。
  *
- * 阶段 3 扩展：ensureReady 返回解析出的 indexed root（调用方可忽略）；forget 清内存
- * 失败/冷却记录；handleHeadChange 处理 checkout watcher 的 HEAD 变化——grace 后在
- * 维护窗口内重读 status，过期走全量 index（无 --force），有 pendingChanges 走 sync，
- * 否则跳过。autoIndex=false 时绝不自动 index / sync。
- *
- * 关键约束（来自 CLI 1.6.7 实测，见 .trellis/tasks/12-21-bridge-stage-3/research/cli-behavior.md）：
- *   - 未初始化的 **linked worktree** 会被上游解析为借用主仓索引并给出 worktreeMismatch；
- *     autoIndex 关闭时必须在 beforeCall 直接拒绝，不能放行给上游去借主仓索引。
- *   - 自动 init 使用 `init --yes --local-only -- <root>`（CLI >= 1.6.3），只写
- *     `.codegraph/{codegraph.db,.gitignore}`，工作树保持干净。
- *   - 自动重建永远不带 `--force`：那面旗子绕开 CLI 对家目录 / 文件系统根的保护。
- *   - 自动重建只能走维护窗口；手动维护也走同一窗口，否则会撞上游 writer lock。
+ * 关键约束（来自 CLI 1.6.7 实测与阶段 3 约定）：
+ *   - 仅 Git 项目/worktree 自动 init / 重建；未初始化 linked worktree 与嵌套仓库在
+ *     autoIndex=false 时必须拒绝，不能借用主仓/父仓索引。
+ *   - 自动 init 使用 `init --yes --local-only -- <gitRoot>`；自动重建永远不带
+ *     `--force`。初始化后与每次 status 后都校验 CLI 状态根，拒绝借根/无效状态。
+ *   - 自动全量重建只看 reindexRecommended 与提取器版本落后；worktreeMismatch 只拒绝
+ *     不重建；CLI 软件版本差不再触发重建。
+ *   - 成功校验缓存（默认 20s、按键 root+projectIdentity 校验、LRU 限额）只让热路径
+ *     跳过只读 status，不能替代写前窗口内的再次确认。
+ *   - HEAD grace 之后先在维护窗口外只读预检，只有明确 rebuild/sync 需求才入窗并在
+ *     窗内重读 status 确认；busy/partial/failed 保守不写盘。
+ *   - 取消按等待者传播：一个等待者取消不中断仍有其他等待者的 single-flight；所有人
+ *     取消才中止底层操作。取消不写冷却、不写成功校验缓存。
  */
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
+import {
+  DEFAULT_STATUS_CACHE_MAX_ENTRIES,
+  DEFAULT_STATUS_CACHE_TTL_MS,
+  assessIndexStatus,
+  cacheableAssessment,
+  headWindowNeeded,
+  staleReasonsFromStatus,
+} from './index-policy.js'
+import {
+  ancestorIndexAboveGitRoot,
+  assertStatusRoot,
+  canonicalPath,
+  findGitWorktree,
+  findGitWorktreeRoot,
+  projectIdentity,
+} from './project-resolution.js'
+import type { IndexLookup } from './project-resolution.js'
 
-/** `locateIndex` 的最小结构形状：避免本模块反向依赖 index.ts（也便于独立单测）。 */
-export interface MaintenanceIndexLookup {
-  state: 'indexed' | 'missing' | 'not-a-project'
-  projectPath?: string
-}
-
-/** 路径存在时取 realpath（macOS 的 /tmp → /private/tmp），不存在时回落 resolve。 */
-export function canonicalPath(target: string): string {
-  try {
-    return realpathSync(target)
-  } catch {
-    return resolve(target)
-  }
-}
-
-export interface GitWorktreeInfo {
-  /** realpath 规范化后的工作树根。 */
-  root: string
-  /** `.git` 是文件（linked worktree / submodule）而不是目录。 */
-  linked: boolean
-}
-
-/**
- * 找到 target 所属 Git 工作树：文件路径从所在目录开始，向上找最近的 `.git`
- * （文件或目录），不跳过 linked worktree 的 `.git` 文件，也不越到主仓根。
- * target 不存在或不在 Git 工作树里返回 undefined。
- */
-export function findGitWorktree(target: string): GitWorktreeInfo | undefined {
-  let start = resolve(target)
-  try {
-    if (statSync(start).isFile()) start = dirname(start)
-  } catch {
-    return undefined
-  }
-  let current = start
-  for (;;) {
-    const marker = join(current, '.git')
-    if (existsSync(marker)) {
-      let linked = false
-      try {
-        linked = statSync(marker).isFile()
-      } catch {
-        linked = false
-      }
-      return { root: canonicalPath(current), linked }
-    }
-    const parent = dirname(current)
-    if (parent === current) return undefined
-    current = parent
-  }
-}
-
-/** 只要 Git 工作树根（不区分是否 linked worktree）。 */
-export function findGitWorktreeRoot(target: string): string | undefined {
-  return findGitWorktree(target)?.root
-}
-
-/**
- * 在 Git 根之上继续向上找已有的 CodeGraph 索引（带 `*.db` 的 `.codegraph/`）。
- * `locateIndex` 会在 Git 根停止，这里专门回答「上游会不会越过边界借用父仓库索引」：
- * 上游 `findNearestCodeGraphRoot` 不看 `.git`，会一路走到文件系统根。
- */
-function ancestorIndexAboveGitRoot(gitRoot: string): string | undefined {
-  let current = dirname(gitRoot)
-  for (;;) {
-    let entries: string[] | undefined
-    try {
-      entries = readdirSync(join(current, '.codegraph'))
-    } catch {
-      entries = undefined
-    }
-    if (entries !== undefined && entries.some((name) => name.endsWith('.db'))) return current
-    const parent = dirname(current)
-    if (parent === current) return undefined
-    current = parent
-  }
-}
+export {
+  ancestorIndexAboveGitRoot,
+  canonicalPath,
+  findGitWorktree,
+  findGitWorktreeRoot,
+  indexState,
+  locateIndex,
+  resolveIndexedRoot,
+} from './project-resolution.js'
+export type { GitWorktreeInfo, IndexLookup, IndexState } from './project-resolution.js'
+/** 旧名称兼容：locateIndex 的返回形状。 */
+export type { IndexLookup as MaintenanceIndexLookup } from './project-resolution.js'
+export {
+  assessIndexStatus,
+  cacheableAssessment,
+  headWindowNeeded,
+  indexStateOfStatus,
+  pendingChangeCount,
+  pendingRepairCount,
+  staleReasonsFromStatus,
+  worktreeMismatchFromStatus,
+  worktreeMismatchSignal,
+} from './index-policy.js'
+export type { IndexStatusAssessment, IndexStatusDecision } from './index-policy.js'
 
 /**
  * `codegraph sync` 参数。`--` 之后的路径位在 commander 里按位置参数解析，
@@ -153,65 +118,6 @@ export function initArgs(cwd: string): string[] {
   return ['init', '--yes', '--local-only', '--', cwd]
 }
 
-/** worktreeMismatch：兼容 boolean 与 CLI 1.6.7 的 `{worktreeRoot,indexRoot}` 对象（null 不算）。 */
-function worktreeMismatchSignal(value: unknown): boolean {
-  if (value === true) return true
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-/**
- * 读 `status --json` 输出里的过期信号（宿主侧版本）。
- *
- * 为什么要在宿主侧也实现一遍：卡片那侧（`client-src/pure.js` 的 `staleReasons`）只负责
- * **显示**，而自动重建要在宿主里**决策**。两处必须同口径，否则会出现「卡片说还没过期、
- * 宿主偷偷重建」或者反过来。判定刻意保持极简：只看 CLI 自己给的字段。
- *
- * 实测（1.6.0）：`sync` 对「提取器版本落后」这类过期**返回 "Already up to date" 且
- * 不清除信号**——所以过期只能靠 `index` 重建修，不能靠 sync。这正是本函数存在的理由。
- * 实测（1.6.7）：`worktreeMismatch` 顶层是对象 `{worktreeRoot,indexRoot}` 或 `null`，
- * 只认 `=== true` 会漏信号，所以对象 / boolean 两种形状都要识别。
- */
-export function staleReasonsFromStatus(status: unknown): string[] {
-  if (status === null || typeof status !== 'object') return []
-  const record = status as Record<string, unknown>
-  const meta = (record.index !== null && typeof record.index === 'object' ? record.index : {}) as Record<string, unknown>
-  const reasons: string[] = []
-  if (record.reindexRecommended === true || meta.reindexRecommended === true) {
-    reasons.push('CLI 建议重建索引（reindexRecommended）')
-  }
-  const builtWith = meta.builtWithVersion ?? record.builtWithVersion
-  if (typeof builtWith === 'string' && builtWith !== ''
-    && typeof record.version === 'string' && builtWith !== record.version) {
-    reasons.push(`索引由 CLI ${builtWith} 构建，当前 CLI 是 ${record.version}`)
-  }
-  const builtExtraction = meta.builtWithExtractionVersion ?? record.builtWithExtractionVersion
-  const currentExtraction = meta.currentExtractionVersion ?? record.currentExtractionVersion
-  if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number'
-    && builtExtraction < currentExtraction) {
-    reasons.push(`索引的提取器版本 ${builtExtraction} 已落后于当前的 ${currentExtraction}`)
-  }
-  if (worktreeMismatchSignal(record.worktreeMismatch) || worktreeMismatchSignal(meta.worktreeMismatch)) {
-    reasons.push('索引与当前 worktree 不匹配')
-  }
-  return reasons
-}
-
-/** `status.pendingChanges`（`{added,modified,removed}`）的总数；畸形输入按 0 处理。 */
-export function pendingChangeCount(status: unknown): number {
-  if (status === null || typeof status !== 'object') return 0
-  const record = status as Record<string, unknown>
-  const meta = (record.index !== null && typeof record.index === 'object' ? record.index : {}) as Record<string, unknown>
-  const raw = record.pendingChanges ?? meta.pendingChanges
-  if (raw === null || typeof raw !== 'object') return 0
-  const pending = raw as Record<string, unknown>
-  let total = 0
-  for (const key of ['added', 'modified', 'removed'] as const) {
-    const value = pending[key]
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) total += value
-  }
-  return total
-}
-
 export type IndexMaintenanceAction = 'init' | 'index' | 'status' | 'sync'
 export type IndexMaintenanceInFlight = 'init' | 'index' | 'sync' | 'head'
 
@@ -240,20 +146,24 @@ export interface IndexMaintenanceLogger {
 }
 
 export interface IndexMaintenanceDeps {
-  /** 安装级配置 autoIndex；false 时跳过自动 init/rebuild（手动路由照常）。 */
+  /** 安装级配置 autoIndex；false 时跳过自动 init/rebuild/自动 status（手动路由照常）。 */
   autoIndex: boolean
-  locateIndex: (path: string) => MaintenanceIndexLookup
+  locateIndex: (path: string) => IndexLookup
   resolveIndexedRoot: (path: string) => string | undefined
   /** `status --json` 解析结果；CLI / JSON 错误应抛错，由协调器包装。 */
-  runStatus: (root: string) => Promise<unknown>
-  runInit: (root: string) => Promise<void>
-  runIndex: (root: string) => Promise<void>
-  /** 阶段 3 的 HEAD 变化处理在维护窗口内使用（有待处理改动时增量 sync）。 */
-  runSync: (root: string) => Promise<void>
-  /** 与手动维护共用的串行窗口（index.ts 注入 withBridgeMaintenance）。 */
-  maintenance: <T>(work: () => Promise<T>) => Promise<T>
+  runStatus: (root: string, signal?: AbortSignal) => Promise<unknown>
+  runInit: (root: string, signal?: AbortSignal) => Promise<void>
+  runIndex: (root: string, signal?: AbortSignal) => Promise<void>
+  /** HEAD 变化处理/维护窗口内使用（待修复引用与改动走增量 sync）。 */
+  runSync: (root: string, signal?: AbortSignal) => Promise<void>
+  /** 与手动维护共用的串行窗口（index.ts 注入协调器 run(root, work, signal)）。 */
+  maintenance: <T>(work: (signal?: AbortSignal) => Promise<T>, root: string, signal?: AbortSignal) => Promise<T>
   now?: () => number
   cooldownMs?: number
+  /** 成功校验缓存 TTL（默认 20s，落在 15–30s 区间）；0 关闭缓存。 */
+  statusCacheTtlMs?: number
+  /** 成功校验缓存条目上限（默认 128，LRU）。 */
+  statusCacheMaxEntries?: number
   /** HEAD 变化后的 grace（让上游 1.6.7 自带的 checkout auto-sync 先完成），默认 1000ms；测试可设 0。 */
   headGraceMs?: number
   /** 测试注入的等待（HEAD grace）；默认 setTimeout。 */
@@ -271,14 +181,19 @@ export interface IndexMaintenanceDeps {
 export interface IndexMaintenance {
   readonly autoIndex: boolean
   /** 工具代理调用前的自动准备钩子；返回解析出的 indexed root（未索引且 autoIndex=false 时为 undefined）。 */
-  ensureReady(projectPath: string): Promise<string | undefined>
+  ensureReady(projectPath: string, signal?: AbortSignal): Promise<string | undefined>
   /** 手动 /init、/index 前清对应 root 的冷却（含从子目录 / 符号链接解析到 root）。 */
   clearCooldown(path: string): void
-  /** 清除 path 及其索引根/Git 根（含其下项目）的失败/冷却内存记录；不删除任何文件。 */
+  /** 清除 path 及其索引根/Git 根（含其下项目）的失败/冷却记录与校验缓存；不删除任何文件。 */
   forget(path: string): void
   /**
-   * checkout HEAD commit 变化后的自动维护：grace → 维护窗口内重读 status →
-   * 过期全量 index / 有 pendingChanges 增量 sync / 否则跳过。autoIndex=false 时直接跳过。
+   * 使成功校验缓存失效：传 path 清该路径/索引根/Git 根及子项；不传清全部。
+   * 手动维护、清理事件、watcher 回收、bridge 状态变化与 HEAD 变化都应调用。
+   */
+  invalidate(path?: string): void
+  /**
+   * checkout HEAD commit 变化后的自动维护：grace → 窗外只读预检 → 有明确
+   * rebuild/sync 需求才入维护窗口并重读 status 确认。autoIndex=false 时只清缓存。
    */
   handleHeadChange(root: string): Promise<void>
   /** 单个 root 的维护状态（失败 / 冷却 / 进行中），供 /diagnose、卡片与测试读取。 */
@@ -367,19 +282,147 @@ interface RootRecord {
   lastFailure?: IndexMaintenanceFailure
 }
 
+interface CacheToken {
+  epoch: number
+  version: number
+}
+
+interface StatusCacheEntry {
+  root: string
+  identity: string
+  expiresAt: number
+  epoch: number
+  version: number
+}
+
+interface Flight {
+  controller: AbortController
+  promise: Promise<unknown>
+  settled: boolean
+  waiters: number
+}
+
+/** 取消错误统一带 cancelled:true 与 name=AbortError，便于上层区分失败与取消。 */
+function cancellationError(signal?: AbortSignal): Error {
+  const reason = signal?.reason as unknown
+  if (reason instanceof Error && reason.name === 'AbortError' && (reason as { cancelled?: unknown }).cancelled === true) {
+    return reason
+  }
+  const reasonMessage = reason !== null && typeof reason === 'object'
+    && typeof (reason as { message?: unknown }).message === 'string'
+    ? (reason as { message: string }).message
+    : ''
+  const message = reasonMessage !== '' ? reasonMessage : 'CodeGraph bridge 自动维护已取消'
+  const error = new Error(message) as Error & { cancelled?: boolean; cause?: unknown }
+  error.name = 'AbortError'
+  error.cancelled = true
+  if (reason !== undefined) error.cause = reason
+  return error
+}
+
+function isCancellation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const candidate = error as Error & { cancelled?: unknown; code?: unknown }
+  return candidate.name === 'AbortError' || candidate.cancelled === true || candidate.code === 'ABORT_ERR'
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted === true) throw cancellationError(signal)
+}
+
+function cancellationOf(error: unknown, signal?: AbortSignal): Error {
+  if (error instanceof Error) {
+    const candidate = error as Error & { cancelled?: unknown; code?: unknown }
+    if (candidate.cancelled === true || candidate.code === 'ABORT_ERR') return error
+    if (candidate.name === 'AbortError') {
+      try {
+        candidate.cancelled = true
+      } catch { /* 冻结错误对象时保持原错误 */ }
+      return error
+    }
+  }
+  return cancellationError(signal)
+}
+
+/** 标记 assertStatusRoot 抛出的边界/无效状态错误，避免被当作 CLI 失败写冷却。 */
+function markBoundaryError(error: unknown): unknown {
+  if (error !== null && typeof error === 'object') {
+    try {
+      (error as { statusBoundary?: boolean }).statusBoundary = true
+    } catch { /* 冻结对象等不影响原错误抛出 */ }
+  }
+  return error
+}
+
+function isBoundaryError(error: unknown): boolean {
+  return error !== null && typeof error === 'object'
+    && (error as { statusBoundary?: unknown }).statusBoundary === true
+}
+
+function validateStatusRoot(root: string, status: unknown): void {
+  try {
+    assertStatusRoot(root, status)
+  } catch (error) {
+    throw markBoundaryError(error)
+  }
+}
+
+function boundaryError(message: string): Error {
+  return markBoundaryError(new Error(message)) as Error
+}
+
+function safeProjectIdentity(root: string): string | undefined {
+  try {
+    return projectIdentity(root)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 当前 root 是否存在可能被上游 CLI 越界借用的索引来源：
+ *   - root 位于 Git 工作树内但不是工作树根（同一仓库内的子项目索引）；
+ *   - linked worktree（主仓索引可能被 CLI 借用）；
+ *   - root 上方任意祖先目录还有有效索引（同仓父项目或父仓库）。
+ * 这些位置成功校验结果不能只靠缓存复用：数据库文件被原地改写但文件身份未变时，
+ * 只有重新读取权威 status 才能确认当前根。普通项目根无借用来源，仍走缓存快路径。
+ */
+function indexHasBorrowRisk(root: string): boolean {
+  const canonicalRoot = canonicalPath(root)
+  try {
+    const git = findGitWorktree(canonicalRoot)
+    if (git !== undefined && (git.linked || canonicalPath(git.root) !== canonicalRoot)) return true
+  } catch {
+    return true
+  }
+  try {
+    return ancestorIndexAboveGitRoot(canonicalRoot) !== undefined
+  } catch {
+    return true
+  }
+}
+
 /**
  * 创建自动索引维护协调器。
  *
- * 单飞键：`init:<realpath root>` / `fresh:<realpath root>`，同一路径的并发维护共享一个
- * Promise（等待者拿到与首个相同的成功/错误）。失败（含重建后仍过期）写入冷却，
- * 冷却期内同 root 的自动维护直接抛缓存错误；手动入口通过 clearCooldown 解除。
+ * 单飞键：`init:<realpath root>` / `fresh:<realpath root>` / `head:<realpath root>`，
+ * 同一路径的并发维护共享一个底层操作；每个等待者各自支持 AbortSignal，一个取消不会
+ * 中断仍有需求者的操作，只有所有等待者都取消才中止底层信号。取消不写失败冷却。
  */
 export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMaintenance {
   const autoIndex = deps.autoIndex
   const now = deps.now ?? (() => Date.now())
   const cooldownMs = deps.cooldownMs ?? DEFAULT_COOLDOWN_MS
+  const cacheTtlMs = deps.statusCacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS
+  const cacheMaxEntries = deps.statusCacheMaxEntries ?? DEFAULT_STATUS_CACHE_MAX_ENTRIES
   const records = new Map<string, RootRecord>()
-  const inFlight = new Map<string, Promise<void>>()
+  const flights = new Map<string, Flight>()
+  const statusCache = new Map<string, StatusCacheEntry>()
+  // 全局 epoch 只用于无参 invalidate 的全量清空；局部失效用每个 root 的版本号，
+  // 避免删 A 的成功缓存时把无关 B 的快路径一起废掉。在途检查记录开始时的 epoch/version，
+  // 期间对应条目被清空或失效就不再回写。
+  let cacheEpoch = 0
+  const cacheVersions = new Map<string, number>()
   // HEAD single-flight 期间的“再来一次”标记：合并多次变化，当前一轮结束后补跑。
   const headDirty = new Set<string>()
 
@@ -444,9 +487,9 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
   }
 
   const inFlightAction = (root: string): IndexMaintenanceInFlight | undefined => {
-    if (inFlight.has('init:' + root)) return 'init'
-    if (inFlight.has('fresh:' + root)) return 'index'
-    if (inFlight.has('head:' + root)) return 'head'
+    if (flights.has('init:' + root)) return 'init'
+    if (flights.has('fresh:' + root)) return 'index'
+    if (flights.has('head:' + root)) return 'head'
     return undefined
   }
 
@@ -469,11 +512,53 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
 
   function states(): IndexMaintenanceState[] {
     const roots = new Set<string>(records.keys())
-    for (const key of inFlight.keys()) {
+    for (const key of flights.keys()) {
       const separator = key.indexOf(':')
       if (separator !== -1) roots.add(key.slice(separator + 1))
     }
     return [...roots].sort().map((root) => stateOf(root))
+  }
+
+  const cacheVersionOf = (root: string): number => cacheVersions.get(root) ?? 0
+
+  const cacheTokenOf = (root: string): CacheToken => ({ epoch: cacheEpoch, version: cacheVersionOf(root) })
+
+  /** 局部失效：只删匹配的缓存、只递增受影响 root 的版本（含在途 fresh 检查）。 */
+  function invalidateCacheOnly(roots: Set<string>, forms: string[]): void {
+    const matches = (root: string): boolean => roots.has(root) || forms.some((base) => isPathInside(root, base))
+    const affected = new Set<string>()
+    for (const root of roots) affected.add(root)
+    for (const root of statusCache.keys()) {
+      if (matches(root)) affected.add(root)
+    }
+    for (const key of flights.keys()) {
+      if (!key.startsWith('fresh:')) continue
+      const root = key.slice('fresh:'.length)
+      if (matches(root)) affected.add(root)
+    }
+    for (const root of affected) cacheVersions.set(root, cacheVersionOf(root) + 1)
+    for (const root of [...statusCache.keys()]) {
+      if (matches(root)) statusCache.delete(root)
+    }
+  }
+
+  function invalidate(path?: string): void {
+    if (typeof path !== 'string' || path.trim() === '') {
+      cacheEpoch += 1
+      statusCache.clear()
+      return
+    }
+    const forms = pathForms(path)
+    const roots = new Set<string>(forms)
+    try {
+      const indexedRoot = deps.resolveIndexedRoot(path)
+      if (indexedRoot !== undefined) roots.add(canonicalPath(indexedRoot))
+    } catch { /* 解析失败时仍清 path 本身的缓存 */ }
+    try {
+      const gitRoot = findGitWorktreeRoot(path)
+      if (gitRoot !== undefined) roots.add(canonicalPath(gitRoot))
+    } catch { /* 同上 */ }
+    invalidateCacheOnly(roots, forms)
   }
 
   function clearCooldown(path: string): void {
@@ -486,7 +571,7 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     for (const root of roots) clearCooldownByRoot(root)
   }
 
-  /** 清掉 path 及其索引根/Git 根、以及位于 path 之下的内存记录；不碰任何文件。 */
+  /** 清掉 path 及其索引根/Git 根、以及位于 path 之下的内存记录与缓存；不碰任何文件。 */
   function forget(path: string): void {
     if (typeof path !== 'string' || path.trim() === '') return
     const forms = pathForms(path)
@@ -495,6 +580,7 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     if (indexedRoot !== undefined) roots.add(canonicalPath(indexedRoot))
     const gitRoot = findGitWorktreeRoot(path)
     if (gitRoot !== undefined) roots.add(canonicalPath(gitRoot))
+    invalidateCacheOnly(roots, forms)
     let changed = false
     for (const key of [...records.keys()]) {
       if (roots.has(key) || forms.some((base) => isPathInside(key, base))) {
@@ -511,101 +597,308 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     if (changed) notify()
   }
 
-  /** 已索引 root：读取 status，发现过期信号才在维护窗口内全量 index。 */
-  async function ensureFresh(root: string): Promise<void> {
-    const canonicalRoot = canonicalPath(root)
-    const key = 'fresh:' + canonicalRoot
-    const existing = inFlight.get(key)
-    if (existing !== undefined) return existing
-    const operation = (async (): Promise<void> => {
-      await Promise.resolve()
-      let status: unknown
-      try {
-        status = await deps.runStatus(canonicalRoot)
-      } catch (error) {
-        // autoIndex=false 时自动维护整体关闭：只读 status 失败也不该让调用失败。
-        if (!autoIndex) return
-        throw failWith(canonicalRoot, 'status', error)
-      }
-      const reasons = staleReasonsFromStatus(status)
-      if (reasons.length === 0) {
-        clearCooldownByRoot(canonicalRoot)
-        return
-      }
-      if (!autoIndex) return
-      if (activeCooldown(canonicalRoot) !== undefined) throw cooldownError(canonicalRoot)
+  function cacheFresh(root: string): boolean {
+    const entry = statusCache.get(root)
+    if (entry === undefined) return false
+    if (entry.epoch !== cacheEpoch || entry.version !== cacheVersionOf(root) || entry.expiresAt <= now()) {
+      statusCache.delete(root)
+      return false
+    }
+    // 可借祖先/子项目/工作树位置禁用成功缓存：数据库可能被原地改写而文件身份不变。
+    if (indexHasBorrowRisk(root)) {
+      statusCache.delete(root)
+      return false
+    }
+    const identity = safeProjectIdentity(root)
+    if (identity === undefined || identity !== entry.identity) {
+      statusCache.delete(root)
+      return false
+    }
+    // LRU：命中移到队尾。
+    statusCache.delete(root)
+    statusCache.set(root, entry)
+    return true
+  }
 
-      deps.logger?.log(`[dsh-codegraph] 自动重建：${canonicalRoot} — ${reasons.join('；')}`)
-      let result: { indexed: boolean; remaining: string[] }
-      try {
-        result = await deps.maintenance(async () => {
-          const recheck = await deps.runStatus(canonicalRoot)
-          const stillStale = staleReasonsFromStatus(recheck)
-          if (stillStale.length === 0) return { indexed: false, remaining: [] }
-          await deps.runIndex(canonicalRoot)
-          const after = await deps.runStatus(canonicalRoot)
-          return { indexed: true, remaining: staleReasonsFromStatus(after) }
-        })
-      } catch (error) {
-        throw failWith(canonicalRoot, 'index', error)
-      }
-      if (!result.indexed) {
-        clearCooldownByRoot(canonicalRoot)
-        return
-      }
-      if (result.remaining.length === 0) {
-        clearCooldownByRoot(canonicalRoot)
-        deps.logger?.log(`[dsh-codegraph] 自动重建完成：${canonicalRoot}`)
-        return
-      }
-      const message = `CodeGraph bridge 自动重建索引后仍然过期（路径：${canonicalRoot}）：重建后仍存在过期信号：${result.remaining.join('；')}`
-      throw recordFailure(canonicalRoot, 'index', canonicalRoot, message)
-    })()
-    inFlight.set(key, operation)
-    try {
-      await operation
-    } finally {
-      if (inFlight.get(key) === operation) inFlight.delete(key)
+  function cacheStore(root: string, token: CacheToken, identity: string): void {
+    if (cacheTtlMs <= 0 || cacheMaxEntries <= 0) return
+    // 在途期间发生过全量清空或该 root 的局部失效：旧校验结果不能写回缓存。
+    if (token.epoch !== cacheEpoch || token.version !== cacheVersionOf(root)) return
+    if (indexHasBorrowRisk(root)) return
+    // 写缓存前再核对一次库身份，调用方传入的必须是 status 完成前后一致的身份。
+    const current = safeProjectIdentity(root)
+    if (current === undefined || current !== identity) return
+    const entry: StatusCacheEntry = {
+      root,
+      identity,
+      expiresAt: now() + cacheTtlMs,
+      epoch: token.epoch,
+      version: token.version,
+    }
+    statusCache.delete(root)
+    statusCache.set(root, entry)
+    while (statusCache.size > cacheMaxEntries) {
+      const oldest = statusCache.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      statusCache.delete(oldest)
     }
   }
 
-  /** 未索引 Git root：在维护窗口内确认仍未索引后执行 init，随后复查新鲜度。 */
-  async function ensureInitialized(root: string): Promise<void> {
-    const canonicalRoot = canonicalPath(root)
-    const key = 'init:' + canonicalRoot
-    const existing = inFlight.get(key)
-    if (existing !== undefined) return existing
+  /**
+   * 加入或创建一个 single-flight。等待者各自的 signal 取消只影响自己；只有所有等待者
+   * 都取消时才中止底层 controller 信号。
+   */
+  function joinFlight<T>(
+    key: string,
+    run: (signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted === true) return Promise.reject(cancellationError(signal))
+    let flight = flights.get(key)
+    if (flight === undefined) {
+      const controller = new AbortController()
+      const created: Flight = { controller, promise: Promise.resolve(), settled: false, waiters: 0 }
+      const promise = (async (): Promise<T> => {
+        try {
+          return await run(controller.signal)
+        } finally {
+          created.settled = true
+          if (flights.get(key) === created) flights.delete(key)
+        }
+      })()
+      created.promise = promise
+      // 所有等待者都取消后 rejection 可能无人接收；先挂空 catch 避免未处理 rejection。
+      promise.catch(() => {})
+      if (!created.settled) flights.set(key, created)
+      flight = created
+    }
+    const joined = flight
+    return new Promise<T>((resolveWaiter, rejectWaiter) => {
+      joined.waiters += 1
+      let done = false
+      const cleanup = (): void => {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = (): void => {
+        if (done) return
+        done = true
+        cleanup()
+        joined.waiters -= 1
+        if (joined.waiters <= 0 && !joined.settled) joined.controller.abort(cancellationError(signal))
+        rejectWaiter(cancellationError(signal))
+      }
+      if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+      ;(joined.promise as Promise<T>).then((value) => {
+        if (done) return
+        done = true
+        cleanup()
+        joined.waiters -= 1
+        resolveWaiter(value)
+      }, (error: unknown) => {
+        if (done) return
+        done = true
+        cleanup()
+        joined.waiters -= 1
+        rejectWaiter(error)
+      })
+    })
+  }
+
+  /** 一次已索引 root 的新鲜度检查（窗外只读 status；过期才入窗重建）。 */
+  async function runFresh(canonicalRoot: string, flightSignal: AbortSignal): Promise<void> {
+    const cacheToken = cacheTokenOf(canonicalRoot)
+    throwIfAborted(flightSignal)
+    const identityBeforeStatus = safeProjectIdentity(canonicalRoot)
+    let status: unknown
+    try {
+      status = await deps.runStatus(canonicalRoot, flightSignal)
+    } catch (error) {
+      if (isCancellation(error) || flightSignal.aborted) throw cancellationOf(error, flightSignal)
+      if (!autoIndex) {
+        throw boundaryError(`无法确认当前项目的独立索引（${canonicalRoot}）：${messageOf(error)}；拒绝回落到父仓库或其他索引根`)
+      }
+      throw failWith(canonicalRoot, 'status', error)
+    }
+    throwIfAborted(flightSignal)
+    validateStatusRoot(canonicalRoot, status)
+    const identityAfterStatus = safeProjectIdentity(canonicalRoot)
+    const assessment = assessIndexStatus(status)
+    if (!autoIndex) return
+    if (assessment.decision === 'busy' || assessment.decision === 'incomplete') {
+      deps.logger?.log(`[dsh-codegraph] 自动索引检查跳过：${canonicalRoot}（${assessment.decision === 'busy' ? '索引正在重建' : '索引状态不完整'}）`)
+      return
+    }
+    if (assessment.decision !== 'rebuild') {
+      clearCooldownByRoot(canonicalRoot)
+      // 只有 status 完成前后库身份一致时才缓存；期间被替换的新库不能继承旧结果。
+      if (
+        cacheableAssessment(assessment)
+        && identityBeforeStatus !== undefined
+        && identityBeforeStatus === identityAfterStatus
+      ) {
+        cacheStore(canonicalRoot, cacheToken, identityAfterStatus)
+      }
+      return
+    }
+    if (findGitWorktree(canonicalRoot) === undefined) {
+      deps.logger?.log(`[dsh-codegraph] 自动重建跳过：${canonicalRoot} 不是 Git 项目（仅 Git 项目/worktree 自动重建）`)
+      clearCooldownByRoot(canonicalRoot)
+      return
+    }
     if (activeCooldown(canonicalRoot) !== undefined) throw cooldownError(canonicalRoot)
 
-    const operation = (async (): Promise<void> => {
-      await Promise.resolve()
+    deps.logger?.log(`[dsh-codegraph] 自动重建：${canonicalRoot} — ${assessment.reasons.join('；')}`)
+    let stage: 'status' | 'index' = 'status'
+    let result: { indexed: boolean; remaining: string[]; cacheIdentity?: string }
+    try {
+      result = await deps.maintenance(async (innerSignal) => {
+        const workSignal = innerSignal ?? flightSignal
+        throwIfAborted(workSignal)
+        stage = 'status'
+        const recheck = await deps.runStatus(canonicalRoot, workSignal)
+        throwIfAborted(workSignal)
+        validateStatusRoot(canonicalRoot, recheck)
+        const recheckAssessment = assessIndexStatus(recheck)
+        if (recheckAssessment.decision !== 'rebuild') return { indexed: false, remaining: [] }
+        // 写入前重新确认目标仍是同一个索引根（没有被换根/借到父仓），并核对库身份。
+        const targetIdentity = safeProjectIdentity(canonicalRoot)
+        assertWritableIndexTarget(canonicalRoot, targetIdentity)
+        stage = 'index'
+        await deps.runIndex(canonicalRoot, workSignal)
+        throwIfAborted(workSignal)
+        const identityBeforePostStatus = safeProjectIdentity(canonicalRoot)
+        const after = await deps.runStatus(canonicalRoot, workSignal)
+        throwIfAborted(workSignal)
+        validateStatusRoot(canonicalRoot, after)
+        const identityAfterPostStatus = safeProjectIdentity(canonicalRoot)
+        return {
+          indexed: true,
+          remaining: staleReasonsFromStatus(after),
+          cacheIdentity: identityBeforePostStatus !== undefined && identityBeforePostStatus === identityAfterPostStatus
+            ? identityAfterPostStatus
+            : undefined,
+        }
+      }, canonicalRoot, flightSignal)
+    } catch (error) {
+      if (isCancellation(error)) throw cancellationOf(error, flightSignal)
+      if (isBoundaryError(error)) throw error
+      throw failWith(canonicalRoot, stage, error)
+    }
+    if (!result.indexed) {
+      clearCooldownByRoot(canonicalRoot)
+      return
+    }
+    if (result.remaining.length === 0) {
+      clearCooldownByRoot(canonicalRoot)
+      if (result.cacheIdentity !== undefined) cacheStore(canonicalRoot, cacheToken, result.cacheIdentity)
+      deps.logger?.log(`[dsh-codegraph] 自动重建完成：${canonicalRoot}`)
+      return
+    }
+    const message = `CodeGraph bridge 自动重建索引后仍然过期（路径：${canonicalRoot}）：重建后仍存在过期信号：${result.remaining.join('；')}`
+    throw recordFailure(canonicalRoot, 'index', canonicalRoot, message)
+  }
+
+  /** 已索引 root：命中有效缓存直接返回；否则 single-flight 执行新鲜度检查。 */
+  async function ensureFresh(root: string, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal)
+    const canonicalRoot = canonicalPath(root)
+    if (cacheFresh(canonicalRoot)) return
+    await joinFlight('fresh:' + canonicalRoot, (flightSignal) => (
+      runFresh(canonicalRoot, flightSignal)
+    ), signal)
+  }
+
+  /** 未索引 Git root：在维护窗口内确认仍未索引后执行 init，随后复查新鲜度。 */
+  async function ensureInitialized(root: string, signal?: AbortSignal): Promise<void> {
+    const canonicalRoot = canonicalPath(root)
+    if (activeCooldown(canonicalRoot) !== undefined) throw cooldownError(canonicalRoot)
+    await joinFlight('init:' + canonicalRoot, async (flightSignal) => {
       try {
-        await deps.maintenance(async () => {
+        await deps.maintenance(async (innerSignal) => {
+          const workSignal = innerSignal ?? flightSignal
+          throwIfAborted(workSignal)
+          if (!rootStillPresent(canonicalRoot)) {
+            throw boundaryError(`自动初始化目标已不存在：${canonicalRoot}`)
+          }
+          const git = findGitWorktree(canonicalRoot)
+          if (git === undefined || canonicalPath(git.root) !== canonicalRoot) {
+            throw boundaryError(`自动初始化目标已不再是 Git 工作树根：${canonicalRoot}`)
+          }
           const found = deps.locateIndex(canonicalRoot)
-          if (found.state === 'indexed') return
+          if (found.state === 'indexed') {
+            const foundRoot = canonicalPath(found.projectPath ?? canonicalRoot)
+            if (foundRoot !== canonicalRoot) {
+              throw boundaryError(`自动初始化前解析到的索引根是 ${foundRoot} 而不是 ${canonicalRoot}，拒绝借用其他根`)
+            }
+            return
+          }
           deps.logger?.log(`[dsh-codegraph] 自动初始化索引：${canonicalRoot}`)
-          await deps.runInit(canonicalRoot)
+          await deps.runInit(canonicalRoot, workSignal)
+          throwIfAborted(workSignal)
+          // init 完成后再次确认写入目标没有被换根，防止把结果归到其他 Git 工作树/索引根。
+          if (!rootStillPresent(canonicalRoot)) {
+            throw boundaryError(`自动初始化完成后目标已不存在：${canonicalRoot}`)
+          }
+          const afterGit = findGitWorktree(canonicalRoot)
+          if (afterGit === undefined || canonicalPath(afterGit.root) !== canonicalRoot) {
+            throw boundaryError(`自动初始化完成后目标已不再是原 Git 工作树根：${canonicalRoot}`)
+          }
           const after = deps.locateIndex(canonicalRoot)
           if (after.state !== 'indexed') {
             throw new Error(`codegraph init 已完成，但 ${canonicalRoot} 仍不是已索引状态（state=${after.state}）`)
           }
-        })
+          const afterRoot = canonicalPath(after.projectPath ?? canonicalRoot)
+          if (afterRoot !== canonicalRoot) {
+            throw boundaryError(`codegraph init 后解析到的索引根是 ${afterRoot} 而不是 ${canonicalRoot}，拒绝借用其他根`)
+          }
+        }, canonicalRoot, flightSignal)
       } catch (error) {
+        if (isCancellation(error)) throw cancellationOf(error, flightSignal)
+        // 借根/目标被换根等边界错误不写冷却；CLI 失败/init 未产出有效索引才写冷却。
+        if (isBoundaryError(error)) throw error
         throw failWith(canonicalRoot, 'init', error)
       }
       clearCooldownByRoot(canonicalRoot)
       deps.logger?.log(`[dsh-codegraph] 自动初始化索引完成：${canonicalRoot}`)
-      await ensureFresh(canonicalRoot)
-    })()
-    inFlight.set(key, operation)
+      await ensureFresh(canonicalRoot, flightSignal)
+    }, signal)
+  }
+
+  function rootStillPresent(root: string): boolean {
     try {
-      await operation
-    } finally {
-      if (inFlight.get(key) === operation) inFlight.delete(key)
+      return existsSync(root)
+    } catch {
+      return false
     }
   }
 
-  async function ensureReady(projectPath: string): Promise<string | undefined> {
+  /**
+   * 写盘前最后确认：目标目录仍存在、解析出的索引根仍是已确认的 root（没有被换根或被
+   * 父仓库/其他根接管），且库身份与 status 确认时一致。任何一项变化都按边界错误拒绝，
+   * 不写冷却、不退回父库。
+   */
+  function assertWritableIndexTarget(root: string, expectedIdentity?: string): void {
+    if (!rootStillPresent(root)) throw boundaryError(`写入前目标目录已不存在：${root}`)
+    let indexedRoot: string | undefined
+    try {
+      indexedRoot = deps.resolveIndexedRoot(root)
+    } catch (error) {
+      throw markBoundaryError(error)
+    }
+    const resolved = indexedRoot === undefined ? undefined : canonicalPath(indexedRoot)
+    if (resolved !== root) {
+      throw boundaryError(`写入前确认的索引根已变化：期望 ${root}，当前解析为 ${resolved ?? '未索引'}；拒绝写入其他根`)
+    }
+    if (expectedIdentity !== undefined) {
+      const current = safeProjectIdentity(root)
+      if (current !== expectedIdentity) {
+        throw boundaryError(`写入前索引库身份已变化：${root}；拒绝把旧结果用于新库`)
+      }
+    }
+  }
+
+  async function ensureReady(projectPath: string, signal?: AbortSignal): Promise<string | undefined> {
+    throwIfAborted(signal)
     try {
       statSync(projectPath)
     } catch {
@@ -614,8 +907,23 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     const located = deps.locateIndex(projectPath)
     if (located.state === 'indexed') {
       const resolved = located.projectPath ?? projectPath
-      await ensureFresh(resolved)
-      return canonicalPath(resolved)
+      const root = canonicalPath(resolved)
+      const git = findGitWorktree(projectPath)
+      if (git !== undefined && !isPathInside(root, git.root)) {
+        throw new Error(
+          `CodeGraph bridge 拒绝借用其他仓库的索引：${projectPath} 解析到的索引根是 ${root}，`
+          + `越出了当前 Git 工作树 ${git.root}。请在当前仓库内建立自己的索引后重试。`,
+        )
+      }
+      throwIfAborted(signal)
+      if (!autoIndex) {
+        // 没有可借祖先（且不是子项目索引/linked worktree）时保持零 status 热路径；
+        // 存在借用风险时必须先用权威 status 确认当前根，失败/被换根直接拒绝，绝不回落父库。
+        if (indexHasBorrowRisk(root)) await ensureFresh(root, signal)
+        return root
+      }
+      if (!cacheFresh(root)) await ensureFresh(root, signal)
+      return root
     }
     const git = findGitWorktree(projectPath)
     if (!autoIndex) {
@@ -643,23 +951,25 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
         + '请手动运行 codegraph init，或确认 projectPath 指向项目根目录。',
       )
     }
-    await ensureInitialized(git.root)
+    await ensureInitialized(git.root, signal)
     return canonicalPath(git.root)
   }
 
   /**
    * HEAD 变化后的自动维护（阶段 3）。
    *
-   * 顺序：短暂 grace（等上游 1.6.7 自带的 checkout auto-sync 完成）→ 维护窗口内重新
-   * 读 status（窗口已关闭上游，避免和它抢文件锁）→ 有 stale 信号走全量 index（绝不
-   * 带 --force）→ 否则 pendingChangeCount>0 走增量 sync → 否则跳过。
+   * 顺序：短暂 grace（等上游 1.6.7 自带的 checkout auto-sync 完成）→ **维护窗口外**
+   * 只读 status 预检 → 只有明确 rebuild（stale 信号）或 sync（pendingChanges /
+   * pendingRefs / filesNeedingReindex）需求才进入维护窗口，在窗口内重读 status 确认后
+   * 执行 index 或 sync。busy/partial/failed 等保守跳过，不自动写盘。
    *
    * 约束：
-   *   - autoIndex=false 时绝不自动 index / sync；
-   *   - 同 root 单飞，连续 HEAD 事件共享同一个 Promise；
-   *   - 尊重阶段 2 已有的失败冷却（不绕过手动清冷却）；HEAD 路径自身失败只记录最近
-   *     错误与日志、不写冷却，下一次 HEAD 变化可以直接重试；
-   *   - 只有 status/index/sync 在维护窗口内执行，与阶段 2 的 init/rebuild 共用队列。
+   *   - autoIndex=false 时绝不自动 index / sync（仍清该 root 的校验缓存）；
+   *   - 同 root 单飞，连续 HEAD 事件共享同一个 Promise，dirty 合并补跑一次；
+   *   - 尊重已有的失败冷却（不绕过手动清冷却）；HEAD 路径自身失败只记录最近错误与
+   *     日志、不写冷却，下一次 HEAD 变化可以直接重试；
+   *   - status 校验失败（借根 / worktreeMismatch / 无效状态）只拒绝，不触发重建；
+   *   - 只有 status/index/sync 在维护窗口内执行，与 init/rebuild 共用窗口。
    */
   const headMaintenanceAllowed = (root: string): boolean => {
     if (deps.canRunHeadMaintenance === undefined) return true
@@ -670,17 +980,12 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     }
   }
 
-  const rootStillPresent = (root: string): boolean => {
-    try {
-      return existsSync(root)
-    } catch {
-      return false
-    }
-  }
-
-  /** 一轮 HEAD 维护：grace → 门禁/存在性复查 → 取得维护窗口 → 再复查 → status → index/sync。 */
-  async function runHeadCycle(canonicalRoot: string): Promise<void> {
+  async function runHeadCycle(canonicalRoot: string, flightSignal: AbortSignal): Promise<void> {
     if (!autoIndex) return
+    if (findGitWorktree(canonicalRoot) === undefined) {
+      deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot} 不是 Git 项目`)
+      return
+    }
     if (!headMaintenanceAllowed(canonicalRoot)) {
       deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot} 当前不允许执行（门禁关闭或 worktree 正在清理）`)
       return
@@ -690,6 +995,7 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
       if (deps.sleep !== undefined) await deps.sleep(graceMs)
       else await new Promise<void>((resolveDelay) => { setTimeout(resolveDelay, graceMs) })
     }
+    throwIfAborted(flightSignal)
     if (!autoIndex) return
     if (!headMaintenanceAllowed(canonicalRoot) || !rootStillPresent(canonicalRoot)) {
       deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot} 已不允许执行或目录已不存在`)
@@ -701,31 +1007,66 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     }
     let stage: 'status' | 'index' | 'sync' = 'status'
     try {
-      await deps.maintenance(async () => {
+      stage = 'status'
+      const preflight = await deps.runStatus(canonicalRoot, flightSignal)
+      throwIfAborted(flightSignal)
+      validateStatusRoot(canonicalRoot, preflight)
+      const preAssessment = assessIndexStatus(preflight)
+      if (!headWindowNeeded(preAssessment)) {
+        deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot}（窗外预检无明确重建/同步需求：${preAssessment.decision}）`)
+        return
+      }
+      await deps.maintenance(async (innerSignal) => {
+        const workSignal = innerSignal ?? flightSignal
+        throwIfAborted(workSignal)
         if (!autoIndex) return
         if (!headMaintenanceAllowed(canonicalRoot) || !rootStillPresent(canonicalRoot)) {
           deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护放弃：${canonicalRoot} 在取得维护窗口后已不允许执行、处于清理中或目录已不存在`)
           return
         }
+        if (activeCooldown(canonicalRoot) !== undefined) {
+          deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot} 处于失败冷却中（可用 /index 清冷却）`)
+          return
+        }
         stage = 'status'
-        const status = await deps.runStatus(canonicalRoot)
-        const reasons = staleReasonsFromStatus(status)
-        if (reasons.length > 0) {
-          deps.logger?.log(`[dsh-codegraph] HEAD 变化触发自动重建：${canonicalRoot} — ${reasons.join('；')}`)
+        const identityBeforeStatus = safeProjectIdentity(canonicalRoot)
+        const status = await deps.runStatus(canonicalRoot, workSignal)
+        throwIfAborted(workSignal)
+        validateStatusRoot(canonicalRoot, status)
+        const identityAfterStatus = safeProjectIdentity(canonicalRoot)
+        const assessment = assessIndexStatus(status)
+        if (!headWindowNeeded(assessment)) {
+          deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot}（窗口内复核无写入需求：${assessment.decision}）`)
+          return
+        }
+        // status 确认期间库被替换、或确认后目标索引根发生变化，都不得触发写盘。
+        if (identityBeforeStatus !== undefined && identityAfterStatus !== identityBeforeStatus) {
+          throw boundaryError(`HEAD 维护确认期间索引库身份已变化：${canonicalRoot}；拒绝写入`)
+        }
+        assertWritableIndexTarget(canonicalRoot, identityAfterStatus)
+        if (assessment.decision === 'rebuild') {
+          deps.logger?.log(`[dsh-codegraph] HEAD 变化触发自动重建：${canonicalRoot} — ${assessment.reasons.join('；')}`)
           stage = 'index'
-          await deps.runIndex(canonicalRoot)
+          await deps.runIndex(canonicalRoot, workSignal)
           deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动重建完成：${canonicalRoot}`)
           return
         }
-        const pending = pendingChangeCount(status)
-        if (pending > 0) {
-          deps.logger?.log(`[dsh-codegraph] HEAD 变化触发增量同步：${canonicalRoot}（待处理改动 ${pending}）`)
-          stage = 'sync'
-          await deps.runSync(canonicalRoot)
-          deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动同步完成：${canonicalRoot}`)
-        }
-      })
+        deps.logger?.log(
+          `[dsh-codegraph] HEAD 变化触发增量同步：${canonicalRoot}`
+          + `（待处理改动 ${assessment.pendingChanges}，待修复引用/文件 ${assessment.pendingRepairs}）`,
+        )
+        stage = 'sync'
+        await deps.runSync(canonicalRoot, workSignal)
+        deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动同步完成：${canonicalRoot}`)
+      }, canonicalRoot, flightSignal)
     } catch (error) {
+      if (isCancellation(error)) throw cancellationOf(error, flightSignal)
+      if (isBoundaryError(error)) {
+        const message = messageOf(error)
+        recordFailure(canonicalRoot, 'status', canonicalRoot, message, undefined, { cooldown: false })
+        deps.logger?.warn(`[dsh-codegraph] ${message}`)
+        throw new Error(message)
+      }
       const { message, stderrTail } = describeFailure(stage, canonicalRoot, error)
       recordFailure(canonicalRoot, stage, canonicalRoot, message, stderrTail, { cooldown: false })
       deps.logger?.warn(`[dsh-codegraph] ${message}`)
@@ -734,37 +1075,38 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
   }
 
   async function handleHeadChange(root: string): Promise<void> {
-    if (!autoIndex) return
     const canonicalRoot = canonicalPath(root)
+    // HEAD 变化立即让该 root 的成功校验缓存失效（即使 autoIndex=false 也不让缓存跨 HEAD）。
+    invalidate(canonicalRoot)
+    if (!autoIndex) return
     const key = 'head:' + canonicalRoot
-    const existing = inFlight.get(key)
-    if (existing !== undefined) {
+    if (flights.has(key)) {
       // single-flight 期间再次变化：合并成一个 dirty 标记，当前一轮结束后自动补跑一次。
       headDirty.add(canonicalRoot)
-      return existing
+      return flights.get(key)!.promise as Promise<void>
     }
     if (activeCooldown(canonicalRoot) !== undefined) {
       deps.logger?.log(`[dsh-codegraph] HEAD 变化后的自动维护跳过：${canonicalRoot} 处于失败冷却中（可用 /index 清冷却）`)
       return
     }
-    const operation = (async (): Promise<void> => {
+    await joinFlight(key, async (flightSignal) => {
       await Promise.resolve()
-      for (;;) {
-        await runHeadCycle(canonicalRoot)
-        if (!autoIndex || !headDirty.has(canonicalRoot)) return
-        headDirty.delete(canonicalRoot)
-      }
-    })()
-    inFlight.set(key, operation)
-    try {
-      await operation
-    } finally {
-      if (inFlight.get(key) === operation) {
-        inFlight.delete(key)
+      try {
+        for (;;) {
+          try {
+            await runHeadCycle(canonicalRoot, flightSignal)
+          } finally {
+            // 写后/失败后都让缓存失效，下一次 ensureReady 必须重新核对 status。
+            invalidate(canonicalRoot)
+          }
+          if (!autoIndex || !headDirty.has(canonicalRoot)) return
+          headDirty.delete(canonicalRoot)
+        }
+      } finally {
         // 失败/forget 后不留下无人消费的 dirty；下一次真实 HEAD 事件会重新触发。
         headDirty.delete(canonicalRoot)
       }
-    }
+    })
   }
 
   return {
@@ -772,6 +1114,7 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
     ensureReady,
     clearCooldown,
     forget,
+    invalidate,
     handleHeadChange,
     state,
     states,

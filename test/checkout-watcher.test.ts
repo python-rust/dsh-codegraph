@@ -28,6 +28,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
   }
 }
 
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise })
+  return { promise, resolve }
+}
+
 function makeGitRepo(prefix: string, withIndex = false): string {
   const dir = mkdtempSync(join(sandbox, prefix + '-'))
   mkdirSync(join(dir, '.git'), { recursive: true })
@@ -409,6 +415,268 @@ describe('createCheckoutWatcher', () => {
     watcher.unwatchWithin(repo)
     expect(watcher.watchedRoots()).toEqual([])
     expect(fake.allClosed()).toBe(true)
+  })
+})
+
+describe('createCheckoutWatcher 资源上限与空闲回收', () => {
+  it('默认最多保留 8 个 root，超出按 LRU 淘汰最久未使用项并触发 onEvicted', async () => {
+    const repos = Array.from({ length: 9 }, (_, index) => makeGitRepo('lru-default-' + index))
+    const fake = createFakeFsWatch()
+    const onEvicted = vi.fn()
+    const onVanished = vi.fn()
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead: () => 'h',
+      pollIntervalMs: 0,
+      onEvicted,
+      onVanished,
+    })
+    for (const repo of repos) expect(watcher.watch(repo)).toBe(true)
+    const roots = repos.map((repo) => realpathSync(repo))
+    expect(watcher.watchedRoots()).toHaveLength(8)
+    expect(onEvicted).toHaveBeenCalledTimes(1)
+    expect(onEvicted).toHaveBeenCalledWith(roots[0])
+    expect(onVanished).not.toHaveBeenCalled()
+    expect(watcher.watchedRoots()).not.toContain(roots[0])
+    expect(fake.calls.filter((call) => call.path.startsWith(roots[0] as string)).every((call) => call.handle.closed)).toBe(true)
+    expect(fake.calls.some((call) => call.path.startsWith(roots[8] as string) && !call.handle.closed)).toBe(true)
+    watcher.dispose()
+  })
+
+  it('外部 watch 使用刷新 LRU 顺序；淘汰项释放全部 fs.watch 句柄，其余保持打开', async () => {
+    const r1 = makeGitRepo('lru-1')
+    const r2 = makeGitRepo('lru-2')
+    const r3 = makeGitRepo('lru-3')
+    const root1 = realpathSync(r1)
+    const root2 = realpathSync(r2)
+    const root3 = realpathSync(r3)
+    const fake = createFakeFsWatch()
+    const onEvicted = vi.fn()
+    const onVanished = vi.fn()
+    let clock = 1_000
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead: () => 'h',
+      pollIntervalMs: 0,
+      maxRoots: 2,
+      idleTimeoutMs: 600_000,
+      now: () => clock,
+      onEvicted,
+      onVanished,
+    })
+    expect(watcher.watch(r1)).toBe(true)
+    clock += 1
+    expect(watcher.watch(r2)).toBe(true)
+    clock += 1
+    // 幂等 watch 仍算外部使用：把 r1 移到最近使用端，r2 成为 LRU。
+    expect(watcher.watch(r1)).toBe(true)
+    expect(watcher.watchedRoots()).toEqual([root2, root1])
+    clock += 1
+    expect(watcher.watch(r3)).toBe(true)
+    expect(onEvicted).toHaveBeenCalledTimes(1)
+    expect(onEvicted).toHaveBeenCalledWith(root2)
+    expect(onVanished).not.toHaveBeenCalled()
+    expect(watcher.watchedRoots()).toEqual([root1, root3])
+    expect(fake.calls.filter((call) => call.path.startsWith(root2)).every((call) => call.handle.closed)).toBe(true)
+    expect(fake.calls.some((call) => call.path.startsWith(root1) && !call.handle.closed)).toBe(true)
+    expect(fake.calls.some((call) => call.path.startsWith(root3) && !call.handle.closed)).toBe(true)
+    watcher.dispose()
+  })
+
+  it('轮询不续租：pollIntervalMs>0 时空闲 entry 仍按 idleTimeoutMs 自动回收', async () => {
+    const repo = makeGitRepo('idle-poll')
+    const root = realpathSync(repo)
+    const fake = createFakeFsWatch()
+    const onEvicted = vi.fn()
+    const onVanished = vi.fn()
+    let headCalls = 0
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead: () => {
+        headCalls += 1
+        return 'h'
+      },
+      debounceMs: 5,
+      pollIntervalMs: 10,
+      idleTimeoutMs: 45,
+      onEvicted,
+      onVanished,
+    })
+    watcher.watch(repo)
+    await waitFor(() => onEvicted.mock.calls.length === 1, 1500)
+    const callsAtEviction = headCalls
+    expect(headCalls).toBeGreaterThanOrEqual(2)
+    expect(onEvicted).toHaveBeenCalledWith(root)
+    expect(onVanished).not.toHaveBeenCalled()
+    expect(watcher.watchedRoots()).toEqual([])
+    expect(fake.allClosed()).toBe(true)
+    await sleep(30)
+    expect(onEvicted).toHaveBeenCalledTimes(1)
+    // 空闲回收同时停掉轮询 timer，不再继续调用 resolveHead。
+    expect(headCalls).toBe(callsAtEviction)
+    watcher.dispose()
+  })
+
+  it('pollIntervalMs=0 也能空闲回收，之后 watch 按需重建并重新建立 HEAD 基线', async () => {
+    const repo = makeGitRepo('idle-zero')
+    const root = realpathSync(repo)
+    const fake = createFakeFsWatch()
+    let head: string | null | undefined = 'a1'
+    const onEvicted = vi.fn()
+    const onVanished = vi.fn()
+    const onHeadChange = vi.fn()
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead: () => head,
+      debounceMs: 5,
+      pollIntervalMs: 0,
+      idleTimeoutMs: 35,
+      onEvicted,
+      onVanished,
+      onHeadChange,
+    })
+    expect(watcher.watch(repo)).toBe(true)
+    await watcher.checkNow(repo)
+    expect(onHeadChange).not.toHaveBeenCalled()
+    const initialCalls = fake.calls.length
+    await waitFor(() => onEvicted.mock.calls.length === 1, 1500)
+    expect(onEvicted).toHaveBeenCalledWith(root)
+    expect(watcher.watchedRoots()).toEqual([])
+    expect(fake.allClosed()).toBe(true)
+    expect(onVanished).not.toHaveBeenCalled()
+
+    // 按需再建：重新挂句柄、重新起步基线，不把回收期间 HEAD 变化当成本次变化。
+    head = 'a2'
+    expect(watcher.watch(repo)).toBe(true)
+    expect(watcher.watchedRoots()).toEqual([root])
+    expect(fake.calls.length).toBeGreaterThan(initialCalls)
+    expect(fake.calls.slice(initialCalls).some((call) => !call.handle.closed)).toBe(true)
+    await watcher.checkNow(repo)
+    expect(onHeadChange).not.toHaveBeenCalled()
+    head = 'a3'
+    await watcher.checkNow(repo)
+    expect(onHeadChange).toHaveBeenCalledTimes(1)
+    expect(onHeadChange).toHaveBeenCalledWith(root, { previous: 'a2', head: 'a3' })
+    watcher.dispose()
+    expect(fake.allClosed()).toBe(true)
+  })
+
+  it('显式 unwatch/dispose 释放句柄与定时器，不触发 onEvicted，空闲 timer 不再运行', async () => {
+    const r1 = makeGitRepo('release-1')
+    const r2 = makeGitRepo('release-2')
+    const fake = createFakeFsWatch()
+    const onEvicted = vi.fn()
+    const onVanished = vi.fn()
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead: () => 'h',
+      pollIntervalMs: 10,
+      idleTimeoutMs: 30,
+      onEvicted,
+      onVanished,
+    })
+    watcher.watch(r1)
+    watcher.watch(r2)
+    await watcher.checkNow(r1)
+    watcher.unwatch(r1)
+    expect(onEvicted).not.toHaveBeenCalled()
+    expect(watcher.watchedRoots()).toEqual([realpathSync(r2)])
+    expect(fake.calls.filter((call) => call.path.startsWith(realpathSync(r1))).every((call) => call.handle.closed)).toBe(true)
+    watcher.dispose()
+    expect(fake.allClosed()).toBe(true)
+    expect(watcher.watchedRoots()).toEqual([])
+    await sleep(70)
+    expect(onEvicted).not.toHaveBeenCalled()
+    expect(onVanished).not.toHaveBeenCalled()
+  })
+
+  it('回收后在途 HEAD 检查恢复时不得再写状态或触发回调', async () => {
+    const repo = makeGitRepo('inflight-evict')
+    const other = makeGitRepo('inflight-other')
+    const root = realpathSync(repo)
+    const otherRoot = realpathSync(other)
+    const fake = createFakeFsWatch()
+    const first = deferred<string | null | undefined>()
+    const perRoot: Record<string, number> = {}
+    const resolveHead = vi.fn((candidate: string) => {
+      const count = (perRoot[candidate] ?? 0) + 1
+      perRoot[candidate] = count
+      return candidate === root && count === 1 ? first.promise : 'later'
+    })
+    const onHeadChange = vi.fn()
+    const onEvicted = vi.fn()
+    let clock = 0
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead,
+      pollIntervalMs: 0,
+      debounceMs: 5,
+      maxRoots: 2,
+      idleTimeoutMs: 50,
+      now: () => clock,
+      onHeadChange,
+      onEvicted,
+    })
+    watcher.watch(repo)
+    const pending = watcher.checkNow(repo)
+    await waitFor(() => perRoot[root] === 1)
+    // 在途检查之外还有一个防抖中的检查请求，回收时也必须一并清掉。
+    fake.emit(join(root, '.git', 'HEAD'))
+    clock = 500
+    // 新 root 的 watch 会先回收已过期 entry；旧 entry 的检查仍在途。
+    expect(watcher.watch(other)).toBe(true)
+    expect(onEvicted).toHaveBeenCalledWith(root)
+    expect(watcher.watchedRoots()).toEqual([otherRoot])
+    first.resolve('stale-head')
+    await pending
+    await sleep(20)
+    expect(perRoot[root]).toBe(1)
+    expect(onHeadChange).not.toHaveBeenCalled()
+    expect(watcher.watchedRoots()).toEqual([otherRoot])
+    watcher.dispose()
+  })
+
+  it('检查串行防积压：在途检查期间的事件与多次 checkNow 合并为至多一次后续检查', async () => {
+    const repo = makeGitRepo('serialize')
+    const root = realpathSync(repo)
+    const fake = createFakeFsWatch()
+    const first = deferred<string | null | undefined>()
+    const second = deferred<string | null | undefined>()
+    let calls = 0
+    const resolveHead = vi.fn(() => {
+      calls += 1
+      if (calls === 1) return first.promise
+      if (calls === 2) return second.promise
+      return 'third'
+    })
+    const onHeadChange = vi.fn()
+    const watcher = createCheckoutWatcher({
+      fsWatch: fake.watch,
+      resolveHead,
+      debounceMs: 5,
+      pollIntervalMs: 0,
+      onHeadChange,
+    })
+    watcher.watch(repo)
+    await waitFor(() => resolveHead.mock.calls.length === 1)
+    fake.emit(join(root, '.git', 'HEAD'))
+    fake.emit(join(root, '.git', 'logs', 'HEAD'))
+    fake.emit(join(root, '.git', 'HEAD'), 'rename')
+    await sleep(20)
+    const pending1 = watcher.checkNow(repo)
+    const pending2 = watcher.checkNow(repo)
+    await sleep(20)
+    expect(resolveHead).toHaveBeenCalledTimes(1)
+    first.resolve('h1')
+    await waitFor(() => resolveHead.mock.calls.length === 2)
+    second.resolve('h2')
+    await Promise.all([pending1, pending2])
+    expect(resolveHead).toHaveBeenCalledTimes(2)
+    await sleep(30)
+    expect(resolveHead).toHaveBeenCalledTimes(2)
+    expect(onHeadChange).toHaveBeenCalledTimes(1)
+    expect(onHeadChange).toHaveBeenCalledWith(root, { previous: 'h1', head: 'h2' })
+    watcher.dispose()
   })
 })
 

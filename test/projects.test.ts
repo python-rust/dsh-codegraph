@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { rmStubDir, writeStubCli } from './stub-cli.js'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.js'
@@ -61,6 +61,11 @@ function mount(opts: { defaultPath: string; sessions?: unknown[] } = { defaultPa
   const stub = writeStubCli(stubDir, 'cg-stub', `
 const args = process.argv.slice(2)
 if (args[0] === '--version') { process.stdout.write('1.6.0'); process.exit(0) }
+if (args[0] === 'status') {
+  const target = args[args.length - 1]
+  process.stdout.write(JSON.stringify({ initialized: true, projectPath: target, version: '1.6.0', lastIndexed: '2026-12-21T00:00:00.000Z', index: { reindexRecommended: false } }))
+  process.exit(0)
+}
 process.stdout.write(JSON.stringify({ initialized: true, index: { reindexRecommended: false } }))
 `)
   const routes = new Map<string, { handler: (req: unknown, res: unknown) => Promise<unknown> }>()
@@ -121,12 +126,13 @@ process.stdout.write(JSON.stringify({ initialized: true, index: { reindexRecomme
   return { call, callRemote }
 }
 
-/** 造一个已索引项目（可选带子目录，用来验归并）。 */
+/** 造一个已索引项目：codegraph.db 按真实 SQLite 文件头规模（≥100 字节）写入。 */
 function indexedProject(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   mkdirSync(join(dir, '.codegraph'), { recursive: true })
-  writeFileSync(join(dir, '.codegraph', 'codegraph.db'), '')
-  return dir
+  writeFileSync(join(dir, '.codegraph', 'codegraph.db'), Buffer.concat([Buffer.from('SQLite format 3\0', 'binary'), Buffer.alloc(84)]))
+  // 统一解析按真实路径返回索引根（macOS 的 /var → /private/var），列表键也随之规范化。
+  return realpathSync(dir)
 }
 
 describe('P2 项目列表', () => {

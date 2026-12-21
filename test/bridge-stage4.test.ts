@@ -27,6 +27,7 @@ const stage4 = vi.hoisted(() => {
     maintenanceCalls: number
     startError: Error | undefined
     gate: Promise<void> | undefined
+    stopGate: Promise<void> | undefined
     onStateChange: (() => void) | undefined
     deps: BridgeDeps | undefined
   } = {
@@ -37,11 +38,16 @@ const stage4 = vi.hoisted(() => {
     maintenanceCalls: 0,
     startError: undefined,
     gate: undefined,
+    stopGate: undefined,
     onStateChange: undefined,
     deps: undefined,
   }
   const migrationOverride: { next: ((input: { patchFile: string; homeLayerFile?: string }) => Promise<unknown>) | undefined } = { next: undefined }
-  const watcher = { created: 0, watches: [] as string[] }
+  const watcher: {
+    created: number
+    watches: string[]
+    instance: { checkNow(root: string): Promise<void>; watchedRoots(): string[] } | undefined
+  } = { created: 0, watches: [], instance: undefined }
   return { bridge, migrationOverride, watcher }
 })
 
@@ -55,6 +61,7 @@ vi.mock('../src/bridge.js', async (importOriginal) => {
       stage4.bridge.starts = 0
       stage4.bridge.stops = 0
       stage4.bridge.gate = undefined
+      stage4.bridge.stopGate = undefined
       stage4.bridge.onStateChange = deps.onStateChange
       stage4.bridge.deps = deps
       return {
@@ -71,13 +78,14 @@ vi.mock('../src/bridge.js', async (importOriginal) => {
         },
         async stop(): Promise<void> {
           stage4.bridge.stops += 1
+          if (stage4.bridge.stopGate !== undefined) await stage4.bridge.stopGate
           stage4.bridge.status = { state: 'stopped', tools: [], registeredTools: 0 }
           stage4.bridge.onStateChange?.()
         },
         async restart(): Promise<void> {},
-        async runMaintenance<T>(work: () => Promise<T>): Promise<T> {
+        async runMaintenance<T>(work: (signal?: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
           stage4.bridge.maintenanceCalls += 1
-          return work()
+          return work(signal)
         },
         status: () => stage4.bridge.status,
       }
@@ -103,19 +111,24 @@ vi.mock('../src/checkout-watcher.js', async (importOriginal) => {
     createCheckoutWatcher: (deps: Parameters<typeof actual.createCheckoutWatcher>[0]) => {
       const watcher = actual.createCheckoutWatcher(deps)
       stage4.watcher.created += 1
-      return {
+      const wrapped = {
         ...watcher,
         watch(root: string) {
           stage4.watcher.watches.push(root)
           return watcher.watch(root)
         },
       }
+      stage4.watcher.instance = wrapped
+      return wrapped
     },
   }
 })
 
 const stage4Sandbox = mkdtempSync(join(tmpdir(), 'dsh-cg-stage4-'))
 const originalDshHome = process.env.DSH_HOME
+
+/** 有效索引夹具：project-resolution 只认 >=100 字节的 codegraph.db（不打开 DB）。 */
+const validIndexDb = (): Buffer => Buffer.concat([Buffer.from('SQLite format 3\0', 'latin1'), Buffer.alloc(84)])
 const stubCommand = writeStubCli(stage4Sandbox, 'stage4-cli', [
   "if (process.argv.includes('--version')) console.log('1.6.7')",
   'else console.log(JSON.stringify(process.argv.slice(2)))',
@@ -224,8 +237,10 @@ function mountStage4(options: MountOptions): Stage4Mount {
   stage4.bridge.maintenanceCalls = 0
   stage4.watcher.created = 0
   stage4.watcher.watches = []
+  stage4.watcher.instance = undefined
   stage4.bridge.startError = undefined
   stage4.bridge.gate = undefined
+  stage4.bridge.stopGate = undefined
   stage4.bridge.deps = undefined
   process.env.DSH_HOME = options.home
 
@@ -233,7 +248,7 @@ function mountStage4(options: MountOptions): Stage4Mount {
   const sections = new Map<string, { name: string; text: string }>()
   const settingsStore: Record<string, unknown> = { ...(options.initialSettings ?? {}) }
   const listeners = new Map<string, Set<(...args: unknown[]) => unknown>>()
-  const effects: Array<() => void> = []
+  const effects: Array<() => unknown> = []
   const eventDisposers: Array<() => void> = []
   const envCallbacks: Array<() => void> = []
   const toolsCallbacks: Array<() => void> = []
@@ -262,7 +277,7 @@ function mountStage4(options: MountOptions): Stage4Mount {
   }
   const effect = (fn: () => unknown): unknown => {
     const cleanup = fn()
-    if (typeof cleanup === 'function') effects.push(cleanup as () => void)
+    if (typeof cleanup === 'function') effects.push(cleanup as () => unknown)
     return cleanup
   }
   const emit = (name: string, ...args: unknown[]): void => {
@@ -304,7 +319,7 @@ function mountStage4(options: MountOptions): Stage4Mount {
       const run = (extra: Record<string, unknown>): void => {
         try {
           const returned = callback(sub(extra))
-          if (typeof returned === 'function') effects.push(returned as () => void)
+          if (typeof returned === 'function') effects.push(returned as () => unknown)
         } catch (error) {
           errors.push(error)
         }
@@ -367,18 +382,26 @@ function mountStage4(options: MountOptions): Stage4Mount {
     },
     emitCleanup: (event) => { emit('worktree/cleanup', event) },
     isSubscribed: (name) => (listeners.get(name)?.size ?? 0) > 0,
-    cleanup: () => {
-      if (cleaned) return
-      cleaned = true
-      for (const cleanup of effects.splice(0).reverse()) {
-        try { cleanup() } catch { /* 测试收尾 */ }
-      }
-      for (const dispose of eventDisposers.splice(0)) {
-        try { dispose() } catch { /* 测试收尾 */ }
-      }
-      if (originalDshHome === undefined) delete process.env.DSH_HOME
-      else process.env.DSH_HOME = originalDshHome
+    cleanupAsync: async () => {
+      await Promise.all(runCleanup())
     },
+    cleanup: () => {
+      void runCleanup()
+    },
+  }
+  function runCleanup(): unknown[] {
+    if (cleaned) return []
+    cleaned = true
+    const results: unknown[] = []
+    for (const cleanup of effects.splice(0).reverse()) {
+      try { results.push(cleanup()) } catch { /* 测试收尾 */ }
+    }
+    for (const dispose of eventDisposers.splice(0)) {
+      try { dispose() } catch { /* 测试收尾 */ }
+    }
+    if (originalDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = originalDshHome
+    return results
   }
 }
 
@@ -675,12 +698,12 @@ describe('阶段 4：bridge-only 装配与旧托管行迁移', () => {
     mkdirSync(join(worktree, '.git'))
     writeFileSync(join(worktree, '.git', 'HEAD'), 'ref: refs/heads/main\n')
     mkdirSync(join(worktree, '.codegraph'))
-    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), 'old-index')
+    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), validIndexDb())
     const indexed = join(stage4Sandbox, 'indexed-' + Date.now())
     mkdirSync(join(indexed, '.git'), { recursive: true })
     writeFileSync(join(indexed, '.git', 'HEAD'), 'ref: refs/heads/main\n')
     mkdirSync(join(indexed, '.codegraph'))
-    writeFileSync(join(indexed, '.codegraph', 'codegraph.db'), '')
+    writeFileSync(join(indexed, '.codegraph', 'codegraph.db'), validIndexDb())
     const mount = mountStage4({ home, config: { autoIndex: false, defaultPath: indexed } })
     try {
       await waitFor(() => mount.isSubscribed('worktree/cleanup'))
@@ -700,6 +723,17 @@ describe('阶段 4：bridge-only 装配与旧托管行迁移', () => {
 
       // DSH confirmed removed：即使 autoIndex=false，残留 .codegraph 也必须清理。
       mount.emitCleanup({ sessionId: 's1', path: worktree, cleanup: { revision: 1, status: 'scheduled' } })
+      // scheduled 清理期间：MCP 调用最终复核拒绝进入上游（beforeCall / afterAcquire 都拦住）。
+      await expect(deps!.beforeCall!({
+        name: 'mcp__codegraph__codegraph_explore',
+        args: { query: 'q', projectPath: worktree },
+        projectPath: worktree,
+      })).rejects.toThrow()
+      expect(() => deps!.afterAcquire!({
+        name: 'mcp__codegraph__codegraph_explore',
+        args: { query: 'q', projectPath: worktree },
+        projectPath: worktree,
+      })).toThrow()
       mount.emitCleanup({ sessionId: 's1', path: worktree, cleanup: { revision: 1, status: 'removed' } })
       await waitFor(() => !existsSync(join(worktree, '.codegraph')))
       expect(existsSync(join(worktree, '.codegraph', 'codegraph.db'))).toBe(false)
@@ -713,6 +747,149 @@ describe('阶段 4：bridge-only 装配与旧托管行迁移', () => {
       mount.cleanup()
     }
     expect(mount.isSubscribed('worktree/cleanup')).toBe(false)
+  })
+
+  it('bridge 超时取 indexTimeoutMs（0 映射到上限），并暴露接线观察信号与 autoIndex 提示', async () => {
+    const home = createHome('timeout')
+    const mount = mountStage4({ home, config: { indexTimeoutMs: 12_345 } })
+    try {
+      await waitFor(() => stage4.bridge.starts >= 1)
+      expect(stage4.bridge.deps?.toolCallTimeoutMs).toBe(12_345)
+      expect(typeof stage4.bridge.deps?.beforeCall).toBe('function')
+      expect(typeof stage4.bridge.deps?.afterAcquire).toBe('function')
+      await waitFor(() => mount.sections.has('plugin:dsh-codegraph:usage'))
+      expect(mount.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('Auto-index: on')
+      const status = await call(mount, '/api/dsh-codegraph/default-path')
+      expect(typeof status.body?.watchedRoots).toBe('number')
+      expect((status.body?.bridge as Record<string, unknown>).state).toBe('ready')
+    } finally {
+      mount.cleanup()
+    }
+
+    const home2 = createHome('timeout-zero')
+    const mount2 = mountStage4({ home: home2, config: { indexTimeoutMs: 0, autoIndex: false } })
+    try {
+      await waitFor(() => stage4.bridge.starts >= 1)
+      expect(stage4.bridge.deps?.toolCallTimeoutMs).toBe(2_147_483_647)
+      await waitFor(() => mount2.sections.has('plugin:dsh-codegraph:usage'))
+      expect(mount2.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('Auto-index: off')
+    } finally {
+      mount2.cleanup()
+    }
+  })
+
+  it('afterAcquire 用同一 call 复核准入根/库：pending 清除后，准入时索引已消失的旧调用仍被拒', async () => {
+    const home = createHome('acquire')
+    const repo = join(stage4Sandbox, 'acquire-' + Date.now())
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    mkdirSync(join(repo, '.codegraph'), { recursive: true })
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), validIndexDb())
+    const mount = mountStage4({ home, config: { autoIndex: false, defaultPath: repo } })
+    try {
+      await waitFor(() => mount.isSubscribed('worktree/cleanup'))
+      const deps = stage4.bridge.deps!
+      const call = {
+        name: 'mcp__codegraph__codegraph_explore',
+        args: { query: 'q', projectPath: repo },
+        projectPath: repo,
+      }
+      await deps.beforeCall!(call)
+      expect(() => deps.afterAcquire!(call)).not.toThrow()
+      expect(() => deps.afterAcquire!({ ...call, signal: AbortSignal.abort() })).toThrow()
+
+      mount.emitCleanup({ sessionId: 's1', path: repo, cleanup: { revision: 1, status: 'scheduled' } })
+      expect(() => deps.afterAcquire!(call)).toThrow()
+      mount.emitCleanup({ sessionId: 's1', path: repo, cleanup: { revision: 1, status: 'removed' } })
+      await waitFor(() => !existsSync(join(repo, '.codegraph')))
+      // 等 pending 清除：新的 beforeCall 通过；但旧 call 的准入根已消失，仍必须被拒。
+      await waitFor(async () => {
+        try {
+          await deps.beforeCall!({ ...call, args: { query: 'next', projectPath: repo } })
+          return true
+        } catch {
+          return false
+        }
+      })
+      expect(() => deps.afterAcquire!(call)).toThrow(/索引根或索引库已变化/)
+    } finally {
+      mount.cleanup()
+    }
+  })
+
+  it('plugin lifecycle 卸载 cleanup 返回 Promise：await bridge.stop 后才结算', async () => {
+    const home = createHome('shutdown-await')
+    const mount = mountStage4({ home })
+    let releaseStop!: () => void
+    stage4.bridge.stopGate = new Promise<void>((resolve) => { releaseStop = resolve })
+    let settled = false
+    try {
+      await waitFor(() => stage4.bridge.starts >= 1)
+      const pending = mount.cleanupAsync().then(() => { settled = true })
+      await sleep(10)
+      expect(stage4.bridge.stops).toBeGreaterThan(0)
+      expect(settled).toBe(false)
+      releaseStop()
+      await pending
+      expect(settled).toBe(true)
+    } finally {
+      releaseStop()
+      stage4.bridge.stopGate = undefined
+      await mount.cleanupAsync()
+    }
+  })
+
+  it('pending 清理期间被跳过 HEAD 检查的 watched root：retained 后补一次检查', async () => {
+    const home = createHome('pending-head')
+    const repo = join(stage4Sandbox, 'pending-head-' + Date.now())
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    mkdirSync(join(repo, '.codegraph'), { recursive: true })
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), validIndexDb())
+    const logFile = join(stage4Sandbox, 'pending-head-status-' + Date.now() + '.log')
+    writeFileSync(logFile, '')
+    const cli = writeStubCli(stage4Sandbox, 'pending-head-cli-' + Date.now(), [
+      'const args = process.argv.slice(2)',
+      "if (args[0] === '--version') { console.log('1.6.7'); process.exit(0) }",
+      "if (args[0] === 'status') {",
+      '  const target = args[args.length - 1]',
+      '  fs.appendFileSync(' + JSON.stringify(logFile) + ", 'status\\n')",
+      "  console.log(JSON.stringify({ initialized: true, projectPath: target, pendingChanges: { added: 0, modified: 0, removed: 0 }, version: '1.6.7', index: { builtWithVersion: '1.6.7', builtWithExtractionVersion: 25, currentExtractionVersion: 25, reindexRecommended: false } }))",
+      '  process.exit(0)',
+      '}',
+      "console.log('ok')",
+    ].join('\n'))
+    const countStatus = (): number => readFileSync(logFile, 'utf8').split('\n').filter((line) => line !== '').length
+    const mount = mountStage4({ home, config: { command: cli, autoIndex: true, defaultPath: repo } })
+    try {
+      await waitFor(() => mount.isSubscribed('worktree/cleanup') && stage4.bridge.status.state === 'ready')
+      const deps = stage4.bridge.deps!
+      const call = {
+        name: 'mcp__codegraph__codegraph_explore',
+        args: { query: 'q', projectPath: repo },
+        projectPath: repo,
+      }
+      await deps.beforeCall!(call)
+      const watcher = stage4.watcher.instance!
+      await waitFor(() => watcher.watchedRoots().length > 0)
+      // 建立 HEAD 基线，并等 beforeCall 的 ensureReady status 落盘计数。
+      await watcher.checkNow(repo)
+      const before = countStatus()
+      expect(before).toBeGreaterThan(0)
+
+      mount.emitCleanup({ sessionId: 's1', path: repo, cleanup: { revision: 1, status: 'scheduled' } })
+      writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/feature\n')
+      await watcher.checkNow(repo)
+      // pending 期间 watcher 已推进 lastHead，但 HEAD 维护被跳过（无新增 status）。
+      await sleep(80)
+      expect(countStatus()).toBe(before)
+
+      mount.emitCleanup({ sessionId: 's1', path: repo, cleanup: { revision: 1, status: 'retained' } })
+      // retained 清 pending 后对仍被 watch 的 root 补一次 HEAD 检查（grace 后 status）。
+      await waitFor(() => countStatus() > before, 6_000)
+    } finally {
+      mount.cleanup()
+    }
   })
 
   it('config fallback（无 settings 服务）：仍走同一 refreshBridge 完成迁移并启动', async () => {

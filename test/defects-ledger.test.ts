@@ -15,7 +15,7 @@
  *   2. 编号在表里是补零写法（`CG01`），与「现状」行里的范围写法（`CG01–CG29`）不是一回事；
  *   3. 已关闭的 CG32–CG34 **仍在表格里**（带着关闭理由），所以必须减掉，不能算成已修。
  */
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 const DEFECTS = readFileSync(new URL('../DEFECTS.md', import.meta.url), 'utf8')
@@ -113,18 +113,27 @@ describe('DEFECTS.md：现状行必须与表格现算一致', () => {
  * 撤掉，换成双向覆盖：表里缺一条、或表里多一条源码不存在的，都红。
  */
 describe('README 的 API 表：路由必须与源码双向一致', () => {
-  const SRC = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
+  // 路由已按职责拆出（project-routes.ts 等）：扫描 src 下所有 TS 模块，避免新路由模块逃过守卫。
+  const SRC_DIR = new URL('../src/', import.meta.url)
+  const SOURCES = readdirSync(SRC_DIR)
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => readFileSync(new URL(name, SRC_DIR), 'utf8'))
+  const registeredRoutes = (): string[] => [...new Set(SOURCES.flatMap((src) =>
+    [...src.matchAll(/path: '\/api\/dsh-codegraph\/([a-z/-]+)'/g)].map((m) => m[1])))]
 
   it('README 路由表不许列源码里不存在的路由（幽灵路由）', () => {
     // 路由名允许斜杠：summary/list、summary/rename 等嵌套路由同样参与双向校验。
-    const registered = new Set([...SRC.matchAll(/path: '\/api\/dsh-codegraph\/([a-z/-]+)'/g)].map((m) => m[1]))
+    const registered = new Set(registeredRoutes())
+    expect(registered.size, '没有从源码解析出任何路由（选择器失效了）').toBeGreaterThan(0)
     const listed = [...README.matchAll(/`\/api\/dsh-codegraph\/([a-z/-]+)/g)].map((m) => m[1])
     const ghosts = [...new Set(listed.filter((name) => !registered.has(name)))]
     expect(ghosts, `README 路由表列了源码里不存在的路由：${ghosts.join(', ')}`).toEqual([])
   })
 
   it('README 的路由表覆盖了全部路由（新增路由必须进表）', () => {
-    const registered = [...SRC.matchAll(/path: '\/api\/dsh-codegraph\/([a-z/-]+)'/g)].map((m) => m[1])
+    const registered = registeredRoutes()
+    // 拆出的项目路由模块必须被扫到，否则上面的空结果/覆盖检查会假绿。
+    expect(registered).toEqual(expect.arrayContaining(['status', 'sync', 'cancel', 'settings', 'diagnose']))
     const missing = registered.filter((name) => !README.includes(`/api/dsh-codegraph/${name}`))
     expect(missing, `以下路由没写进 README 路由表：${missing.join(', ')}`).toEqual([])
   })

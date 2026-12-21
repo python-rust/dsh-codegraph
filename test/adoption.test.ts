@@ -9,6 +9,7 @@ import {
   describeAdoption,
   emptyCounts,
   foldToolCall,
+  resolveIndexedRoot,
   summarizeAdoption,
   type AdoptionTable,
 } from '../src/index.js'
@@ -47,6 +48,9 @@ function toolCallEvent(name: unknown): Record<string, unknown> {
     data: { turn: 1, step: 1, callId: 'call-1', name, arguments: '{}' },
   }
 }
+
+/** 有效索引夹具：project-resolution 只认 >=100 字节的 codegraph.db（不打开 DB，读 header）。 */
+const validIndexDb = (): Buffer => Buffer.concat([Buffer.from('SQLite format 3\0', 'latin1'), Buffer.alloc(84)])
 
 /*
  * 隔离（CG68）：本文件**真的调用 `apply()`**，而 `apply()` 的兜底 effect 会按
@@ -393,7 +397,10 @@ describe('P1 采纳率：session/event 接线', () => {
     const sub = join(repo, 'packages', 'api')
     mkdirSync(sub, { recursive: true })
     mkdirSync(join(repo, '.codegraph'), { recursive: true })
-    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), '')
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), validIndexDb())
+    // 新解析器返回真实路径（macOS /tmp → /private/tmp），项目键按规范化索引根归并。
+    const repoRoot = resolveIndexedRoot(repo)
+    expect(repoRoot).toBeDefined()
     const plain = mkdtempSync(join(tmpdir(), 'cg-adopt-plain-'))
 
     const harness = mountWithEvents(repo)
@@ -410,7 +417,7 @@ describe('P1 采纳率：session/event 接线', () => {
       expect(all.status).toBe(200)
       const summaries = all.body?.summaries as Array<Record<string, unknown>>
       expect(Array.isArray(summaries)).toBe(true)
-      const repoRow = summaries.find((row) => row.project === repo)
+      const repoRow = summaries.find((row) => row.project === repoRoot)
       expect(repoRow, '子目录会话应归并到已索引仓库根').toBeDefined()
       expect(repoRow?.codegraph).toBe(2)
       expect(repoRow?.file).toBe(1)
@@ -422,12 +429,12 @@ describe('P1 采纳率：session/event 接线', () => {
       expect(plainRow?.other).toBe(1)
 
       // 排序：探索次数多的在前
-      expect(summaries[0]?.project).toBe(repo)
+      expect(summaries[0]?.project).toBe(repoRoot)
 
       // 带 path 的查询：按同一个归并口径取该项目
       const one = await harness.call(`/api/dsh-codegraph/metrics?path=${encodeURIComponent(sub)}`)
       expect(one.status).toBe(200)
-      expect(one.body?.project).toBe(repo)
+      expect(one.body?.project).toBe(repoRoot)
       // 本用例的事件是 2 次 explore + 1 次 grep（都是发现类）→ 窄口径 2/3 ≈ 67%
       expect(String(one.body?.text)).toContain('→ 67%')
 
@@ -451,7 +458,7 @@ describe('P1 采纳率：session/event 接线', () => {
   it('采纳率也进诊断包：先分清「没用」还是「用了不对」', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'cg-adopt-diag-'))
     mkdirSync(join(repo, '.codegraph'), { recursive: true })
-    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), '')
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), validIndexDb())
 
     const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
     const routes = new Map<string, { handler: (req: unknown, res: unknown) => Promise<unknown> }>()

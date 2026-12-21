@@ -16,7 +16,7 @@
  * 顺带覆盖 runCodegraph 的 cmd.exe 分支——此前整个文件在 Windows 上跳过，
  * 而 Windows 恰好是这条链路唯一出过 ENOENT 的平台。
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,16 +27,28 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { rmStubDir } from './stub-cli.js'
 import { apply, describeMcpToolState, isWeakEdge, staleReasonsFromStatus } from '../src/index.js'
 import type { ProbeTuning } from '../src/index.js'
+import { createOperationCoordinator } from '../src/operation-coordinator.js'
+import { createProjectRoutes } from '../src/project-routes.js'
+import type { ProjectRoutesDeps } from '../src/project-routes.js'
 
 // 路由集成测试用可控的 bridge 假实现：真实 bridge 依赖宿主 mcp-client/scope，测试里
 // 永远起不来；假实现暴露 status/onStateChange，让 prompt 门禁与 /default-path 可断言。
 const bridgeMock = vi.hoisted(() => {
-  interface MockStatus { state: string; tools: string[]; registeredTools: number; error?: string }
+  interface MockStatus {
+    state: string
+    tools: string[]
+    registeredTools: number
+    error?: string
+    recoveryError?: string
+    maintenanceBlocked?: boolean
+  }
   const state: {
     status: MockStatus
     starts: number
     stops: number
     startError: Error | undefined
+    /** 下一次 runMaintenance 收尾后模拟重连失败，把状态置为 failed + recoveryError。 */
+    recoveryAfterMaintenance: string | undefined
     onStateChange: (() => void) | undefined
     beforeCall: ((call: unknown) => Promise<void>) | undefined
     onProjectPath: ((projectPath: string) => void) | undefined
@@ -45,6 +57,7 @@ const bridgeMock = vi.hoisted(() => {
     starts: 0,
     stops: 0,
     startError: undefined,
+    recoveryAfterMaintenance: undefined,
     onStateChange: undefined,
     beforeCall: undefined,
     onProjectPath: undefined,
@@ -62,6 +75,7 @@ vi.mock('../src/bridge.js', () => ({
     bridgeMock.starts = 0
     bridgeMock.stops = 0
     bridgeMock.startError = undefined
+    bridgeMock.recoveryAfterMaintenance = undefined
     bridgeMock.onStateChange = deps.onStateChange
     bridgeMock.beforeCall = deps.beforeCall
     bridgeMock.onProjectPath = deps.onProjectPath
@@ -82,14 +96,35 @@ vi.mock('../src/bridge.js', () => ({
         bridgeMock.onStateChange?.()
       },
       async restart(): Promise<void> {},
-      async runMaintenance<T>(work: () => Promise<T>): Promise<T> { return work() },
+      async runMaintenance<T>(work: (signal?: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+        const value = await work(signal)
+        // 写成功但 MCP 重连失败：写结果仍原样返回，由 status().recoveryError 暴露。
+        if (bridgeMock.recoveryAfterMaintenance !== undefined) {
+          bridgeMock.status = {
+            ...bridgeMock.status,
+            state: 'failed',
+            tools: [],
+            registeredTools: 0,
+            recoveryError: bridgeMock.recoveryAfterMaintenance,
+          }
+          bridgeMock.onStateChange?.()
+        }
+        return value
+      },
       status: () => bridgeMock.status,
     }
   },
 }))
 
 /** 直接改假 bridge 状态并触发 onStateChange（模拟 ready / failed / starting 等）。 */
-function setBridgeState(partial: { state?: string; tools?: string[]; registeredTools?: number; error?: string }): void {
+function setBridgeState(partial: {
+  state?: string
+  tools?: string[]
+  registeredTools?: number
+  error?: string
+  recoveryError?: string
+  maintenanceBlocked?: boolean
+}): void {
   bridgeMock.status = { ...bridgeMock.status, ...partial }
   bridgeMock.onStateChange?.()
 }
@@ -112,11 +147,21 @@ const someFile = join(sandbox, 'a-file.txt')
  * 「两段都注入」的用例，生效路径都必须落在这样的目录上；反过来，未索引目录
  * 只该拿到公告段——那正是新增的门禁用例要钉的行为。
  */
+/**
+ * 写一个真实的 SQLite 文件头规模（≥100 字节）的 codegraph.db。
+ * 统一解析不打开 DB、只认 codegraph.db 名称与 SQLite 文件头大小；空文件或短于文件头
+ * 的占位库必须被视为非索引，测试夹具有效索引时也要按真实形状造。
+ */
+function writeIndexDatabase(dir: string): void {
+  mkdirSync(join(dir, '.codegraph'), { recursive: true })
+  writeFileSync(join(dir, '.codegraph', 'codegraph.db'), Buffer.concat([Buffer.from('SQLite format 3\0', 'binary'), Buffer.alloc(84)]))
+}
+
 function indexedProject(name: string): string {
   const dir = mkdtempSync(join(sandbox, name))
-  mkdirSync(join(dir, '.codegraph'), { recursive: true })
-  writeFileSync(join(dir, '.codegraph', 'codegraph.db'), '')
-  return dir
+  writeIndexDatabase(dir)
+  // 统一解析返回 realpath 规范化的索引根（macOS 的 /var → /private/var）。
+  return realpathSync(dir)
 }
 
 beforeAll(() => {
@@ -190,7 +235,22 @@ function writeStubCliAt(file: string, body: string): void {
   chmodSync(file, 0o755)
 }
 
-const echoCli = () => stubCli('echo-cli', 'console.log(JSON.stringify(process.argv.slice(2)))')
+// 对齐真实 CLI：status 返回合法 projectPath（路由写前/有借用风险的读前会核对）。
+const STATUS_JSON_LINE = "console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', lastIndexed: '2026-12-21T00:00:00.000Z', index: { reindexRecommended: false, builtWithVersion: '1.6.0', builtWithExtractionVersion: 25, currentExtractionVersion: 25, state: 'complete' } }))"
+const echoCli = () => stubCli('echo-cli', [
+  'const args = process.argv.slice(2)',
+  "if (args[0] === 'status') {",
+  '  ' + STATUS_JSON_LINE,
+  '} else {',
+  '  console.log(JSON.stringify(args))',
+  '}',
+].join('\n'))
+const statusSleepCli = () => stubCli('status-sleep-cli', [
+  'const args = process.argv.slice(2)',
+  "if (args[0] === 'status') {",
+  '  ' + STATUS_JSON_LINE,
+  '} else { setTimeout(() => {}, 10_000) }',
+].join('\n'))
 /**
  * 冒充 `codegraph init`：真的把 `<target>/.codegraph/codegraph.db` 建出来。
  *
@@ -205,7 +265,7 @@ const INIT_STUB_BODY = [
   "if (args[0] === 'init') {",
   '  const target = args[args.length - 1]',
   "  fs.mkdirSync(path.join(target, '.codegraph'), { recursive: true })",
-  "  fs.writeFileSync(path.join(target, '.codegraph', 'codegraph.db'), '')",
+  "  fs.writeFileSync(path.join(target, '.codegraph', 'codegraph.db'), Buffer.concat([Buffer.from('SQLite format 3\\0', 'binary'), Buffer.alloc(84)]))",
   '}',
   'console.log(JSON.stringify(args))',
 ]
@@ -364,22 +424,43 @@ async function call(
 
 describe('宿主路由（stub CLI）', () => {
   it('index：indexForce 打开时 --force 排在 -- 之前并透传到 CLI', async () => {
+    const dir = indexedProject('index-force-on-')
     const routes = mountRoutes(echoCli(), { indexForce: true })
-    const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: project } })
+    const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
     expect(capture.status).toBe(200)
-    expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--force', '--', project]))
+    expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--force', '--', dir]))
   })
 
   it('index：indexForce 关闭时不带 --force', async () => {
+    const dir = indexedProject('index-force-off-')
     const routes = mountRoutes(echoCli())
-    const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: project } })
-    expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--', project]))
+    const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
+    expect(capture.status).toBe(200)
+    expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--', dir]))
+  })
+
+  it('写成功但 MCP 重连失败：apply 接线返回 200 ok:true 并带 bridgeWarning', async () => {
+    const dir = indexedProject('write-bridge-warning-')
+    const routes = mountRoutes(echoCli())
+    bridgeMock.recoveryAfterMaintenance = 'upstream reconnect failed: boom'
+    try {
+      const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
+      expect(capture.status).toBe(200)
+      expect(capture.body?.ok).toBe(true)
+      expect(capture.body?.indexed).toBeUndefined()
+      expect(capture.body?.bridgeWarning).toBe('upstream reconnect failed: boom')
+      expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--', dir]))
+    } finally {
+      bridgeMock.recoveryAfterMaintenance = undefined
+    }
   })
 
   it('sync：走 `sync -- <path>`', async () => {
+    const dir = indexedProject('sync-argv-')
     const routes = mountRoutes(echoCli())
-    const capture = await call(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: project } })
-    expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', project]))
+    const capture = await call(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: dir } })
+    expect(capture.status).toBe(200)
+    expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', dir]))
   })
 
   it('init：走 `init --yes --local-only -- <path>`，不带 -f / --force', async () => {
@@ -413,8 +494,7 @@ describe('宿主路由（stub CLI）', () => {
   it('init：已初始化过的目录不重复 init（409），提示改用重建索引', async () => {
     // 同样自造：409 的判定读的是目标目录的索引态，用共享夹具会与上一条互相污染
     const already = mkdtempSync(join(sandbox, 'init-already-'))
-    mkdirSync(join(already, '.codegraph'), { recursive: true })
-    writeFileSync(join(already, '.codegraph', 'codegraph.db'), '')
+    writeIndexDatabase(already)
     const routes = mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: already } })
     expect(capture.status).toBe(409)
@@ -463,8 +543,9 @@ describe('宿主路由（stub CLI）', () => {
   })
 
   it('索引类超时：报错点名 indexTimeoutMs（查询档不影响它）', async () => {
-    const routes = mountRoutes(sleepCli(), { cliTimeoutMs: 300, indexTimeoutMs: 300 })
-    const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: project } })
+    const dir = indexedProject('index-timeout-')
+    const routes = mountRoutes(statusSleepCli(), { cliTimeoutMs: 300, indexTimeoutMs: 300 })
+    const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
     expect(capture.status).toBe(500)
     expect(String(capture.body?.error)).toContain('indexTimeoutMs')
   })
@@ -884,18 +965,41 @@ describe('披露面守卫：公告段 ≤70 / 使用指引段 ≤600，且不背
     }
   })
 
-  it('使用指引段 ≤600 字符，三条独有信息都在（索引判据 / --path / 别 init）', async () => {
-    const mount = mountFull(echoCli(), { defaultPath: indexed() })
-    await waitFor(() => mount.sections.size === 2)
-    const usage = mount.sections.get('plugin:dsh-codegraph:usage')?.text ?? ''
-    expect(usage.length, `使用指引段 ${usage.length} 字符（上限 600）`).toBeLessThanOrEqual(600)
+  it('使用指引段 ≤600 字符：on/off 两分支都保留 CLI 名、MCP 名、--path 与别 init', async () => {
+    const commandOn = echoCli()
+    const onMount = mountFull(commandOn, { defaultPath: indexed() })
+    await waitFor(() => onMount.sections.size === 2)
+    const usageOn = onMount.sections.get('plugin:dsh-codegraph:usage')?.text ?? ''
+    expect(usageOn.length, `使用指引段(on) ${usageOn.length} 字符（上限 600）`).toBeLessThanOrEqual(600)
     // ① 何时用它：`.codegraph/` 里要有索引库（CLI 自己的安装目录不算）
-    expect(usage).toContain('.codegraph/')
-    // ② 两个入口：MCP 工具 + shell 兜底，`--path` 换项目
-    expect(usage).toContain('mcp__codegraph__codegraph_explore')
-    expect(usage).toContain('--path')
+    expect(usageOn).toContain('.codegraph/')
+    // ② 两个入口：MCP 工具 + shell 兜底，`--path` 换项目；CLI 名按配置渲染
+    expect(usageOn).toContain('mcp__codegraph__codegraph_explore')
+    expect(usageOn).toContain('--path')
+    expect(usageOn).toContain(commandOn)
+    expect(usageOn).toContain('codegraph init')
     // ③ 失败怎么办：没有索引就用常规搜索，且**别**替用户跑 init
-    expect(usage).toContain("don't run")
+    expect(usageOn).toContain("don't run")
+    // autoIndex=on：Git 未索引由 bridge 在 Git 根初始化，非 Git 走常规搜索
+    expect(usageOn).toContain('Auto-index: on.')
+    expect(usageOn).toContain('bridge initializes at the Git root')
+    expect(usageOn).not.toContain('Auto-index: off.')
+
+    const commandOff = echoCli()
+    const offMount = mountFull(commandOff, { defaultPath: indexed(), autoIndex: false })
+    await waitFor(() => offMount.sections.size === 2)
+    const usageOff = offMount.sections.get('plugin:dsh-codegraph:usage')?.text ?? ''
+    expect(usageOff.length, `使用指引段(off) ${usageOff.length} 字符（上限 600）`).toBeLessThanOrEqual(600)
+    expect(usageOff).toContain('.codegraph/')
+    expect(usageOff).toContain('mcp__codegraph__codegraph_explore')
+    expect(usageOff).toContain('--path')
+    expect(usageOff).toContain(commandOff)
+    expect(usageOff).toContain('codegraph init')
+    expect(usageOff).toContain("don't run")
+    expect(usageOff).toContain('Auto-index: off.')
+    expect(usageOff).toContain('No `.codegraph/` index? Use normal search')
+    expect(usageOff).not.toContain('Auto-index: on.')
+    expect(usageOff).not.toContain('bridge initializes at the Git root')
   })
 })
 
@@ -1040,10 +1144,11 @@ describe('CG01：POST body 畸形/非对象一律 400，不再静默改用默认
   })
 
   it('空对象仍是合法的「用户没指定路径」——走默认项目', async () => {
-    const routes = mountRoutes(echoCli())
+    const dir = indexedProject('cg01-default-sync-')
+    const routes = mountRoutes(echoCli(), { defaultPath: dir })
     const capture = await call(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: {} })
     expect(capture.status).toBe(200)
-    expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', project]))
+    expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', dir]))
   })
 })
 
@@ -1051,8 +1156,7 @@ describe('CG02：路由层的祖先口径', () => {
   /** 造一个已索引的「仓库」与其子目录。 */
   function repoWithSub(): { root: string; sub: string } {
     const root = mkdtempSync(join(sandbox, 'cg02-root-'))
-    mkdirSync(join(root, '.codegraph'), { recursive: true })
-    writeFileSync(join(root, '.codegraph', 'codegraph.db'), '')
+    writeIndexDatabase(root)
     const sub = join(root, 'packages', 'app')
     mkdirSync(sub, { recursive: true })
     return { root, sub }
@@ -1093,13 +1197,14 @@ describe('CG02：路由层的祖先口径', () => {
 
 describe('CG05：超时/取消的兜底', () => {
   it('请求断连（res close 且未写完）会中止正在跑的索引命令（CG30）', async () => {
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const dir = indexedProject('cg30-disconnect-')
+    const routes = mountRoutes(statusSleepCli(), { indexTimeoutMs: 10_000 })
     let fireClose: (() => void) | undefined
     const capture = fakeRes((event, listener) => {
       if (event === 'close') fireClose = listener
     })
     const pending = routes.get('/api/dsh-codegraph/index')!.handler(
-      fakeReq({ method: 'POST', body: { path: project } }),
+      fakeReq({ method: 'POST', body: { path: dir } }),
       capture.res,
     )
     await new Promise((resolve) => setTimeout(resolve, 80))
@@ -1111,17 +1216,18 @@ describe('CG05：超时/取消的兜底', () => {
   })
 
   it('POST /cancel 能取消登记中的索引命令；空表时 cancelled=0', async () => {
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const dir = indexedProject('cg05-cancel-')
+    const routes = mountRoutes(statusSleepCli(), { indexTimeoutMs: 10_000 })
     const capture = fakeRes()
-    const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: project } }), capture.res)
+    const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: dir } }), capture.res)
     await new Promise((resolve) => setTimeout(resolve, 80))
-    const cancel = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: project } })
+    const cancel = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: dir } })
     expect(cancel.status).toBe(200)
     expect(cancel.body?.cancelled).toBe(1)
     await pending
     expect(capture.status).toBe(500)
     expect(String(capture.body?.error)).toContain('已取消')
-    const again = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: project } })
+    const again = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: dir } })
     expect(again.body?.cancelled).toBe(0)
   })
 
@@ -1132,7 +1238,7 @@ describe('CG05：超时/取消的兜底', () => {
     const root = indexedProject('cg52-root-')
     const sub = join(root, 'packages', 'sub')
     mkdirSync(sub, { recursive: true })
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const routes = mountRoutes(statusSleepCli(), { indexTimeoutMs: 10_000 })
 
     const capture = fakeRes()
     const pending = routes.get('/api/dsh-codegraph/uninit')!.handler(fakeReq({ method: 'POST', body: { path: sub } }), capture.res)
@@ -1155,24 +1261,26 @@ describe('CG05：超时/取消的兜底', () => {
   it('CG53：/cancel 的畸形 body 回 400，且**没有**顺手取消任何运行', async () => {
     // 以前 /cancel 用裸 readBody，把「body 没读出来」当成「没指定 path」→ 一个被截断的
     // `{path:"x"}` 会**升级**成「取消全部」，把别的项目正在跑的索引一起杀掉。
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const dir = indexedProject('cg53-bad-body-')
+    const routes = mountRoutes(statusSleepCli(), { indexTimeoutMs: 10_000 })
     const capture = fakeRes()
-    const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: project } }), capture.res)
+    const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: dir } }), capture.res)
     await new Promise((resolve) => setTimeout(resolve, 80))
     const bad = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', rawBody: '{"path":' })
     expect(bad.status).toBe(400)
     expect(String(bad.body?.error)).toContain('invalid JSON body')
     // 运行还在（证明 400 那一步没有把全部杀掉）：合法 body 才取消
-    const ok = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: project } })
+    const ok = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: dir } })
     expect(ok.body?.cancelled).toBe(1)
     await pending
     expect(String(capture.body?.error)).toContain('已取消')
   })
 
   it('CG53：`{}`（合法 JSON、未指定 path）仍然 = 取消全部', async () => {
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const dir = indexedProject('cg53-cancel-all-')
+    const routes = mountRoutes(statusSleepCli(), { indexTimeoutMs: 10_000 })
     const capture = fakeRes()
-    const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: project } }), capture.res)
+    const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: dir } }), capture.res)
     await new Promise((resolve) => setTimeout(resolve, 80))
     const all = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: {} })
     expect(all.status).toBe(200)
@@ -1543,7 +1651,7 @@ describe('P1 索引生命周期：unlock 与过期信号', () => {
 })
 
 describe('P1 索引生命周期：staleReasonsFromStatus（自动重建的判定核心）', () => {
-  it('四种过期信号都能读出来（顶层与 index.* 嵌套两种位置）', () => {
+  it('只认 reindexRecommended 与提取器版本落后（CLI 版本差与 worktreeMismatch 不再触发重建）', () => {
     // 真实 status --json 的形状（本机 codegraph 1.6.0 实测）
     expect(staleReasonsFromStatus({
       initialized: true,
@@ -1558,15 +1666,15 @@ describe('P1 索引生命周期：staleReasonsFromStatus（自动重建的判定
       },
     })).toEqual([
       'CLI 建议重建索引（reindexRecommended）',
-      '索引由 CLI 1.1.1 构建，当前 CLI 是 1.6.0',
       '索引的提取器版本 24 已落后于当前的 25',
-      '索引与当前 worktree 不匹配',
     ])
-    // 嵌套在 index.* 下（CLI 版本间字段位置有差异）同样要读到
+    // 嵌套在 index.* 下的 reindexRecommended 同样要读到；仅 CLI 版本不同不算重建理由
     expect(staleReasonsFromStatus({
       version: '1.6.0',
       index: { reindexRecommended: true, builtWithVersion: '1.1.1' },
-    })).toHaveLength(2)
+    })).toEqual(['CLI 建议重建索引（reindexRecommended）'])
+    // worktreeMismatch 是边界问题（assertStatusRoot 拒绝），不混入自动重建原因
+    expect(staleReasonsFromStatus({ initialized: true, version: '1.6.0', worktreeMismatch: { worktreeRoot: '/w', indexRoot: '/m' } })).toEqual([])
   })
 
   it('新鲜的索引：零信号（重建完的真实形状）', () => {
@@ -1624,5 +1732,781 @@ describe('弱边判定（isWeakEdge）：看边的解析置信度，不看方法
     expect(isWeakEdge('not json')).toBe(false)
     expect(isWeakEdge('null')).toBe(false)
     expect(isWeakEdge('{"confidence":"0.4"}')).toBe(false)
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * 统一项目解析 / 写前复核 / 队列取消 / bridgeWarning（独立路由工厂契约）
+ * ------------------------------------------------------------------ */
+
+interface DirectCallLog {
+  clearCooldown: string[]
+  invalidate: string[]
+  watch: string[]
+  unwatch: string[]
+  failure: Array<{ kind: string; path: string; error: unknown }>
+  notes: unknown[]
+}
+
+function mountDirectRoutes(
+  command: string,
+  options: {
+    defaultPath?: string
+    bridgeStatus?: Record<string, unknown>
+    bridgeStatusHook?: () => { recoveryError?: string } | undefined
+    assertAllowed?: (path: string) => void
+  } = {},
+) {
+  const calls: DirectCallLog = { clearCooldown: [], invalidate: [], watch: [], unwatch: [], failure: [], notes: [] }
+  const bridgeState = {
+    status: { state: 'ready', tools: ['codegraph_explore'], registeredTools: 1, ...(options.bridgeStatus ?? {}) } as Record<string, unknown>,
+  }
+  const bridge = {
+    status: () => bridgeState.status,
+    async runMaintenance<T>(work: (signal?: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+      return work(signal)
+    },
+  }
+  const operations = createOperationCoordinator({
+    bridge: bridge as never,
+    assertAllowed: options.assertAllowed,
+  })
+  const deps: ProjectRoutesDeps = {
+    ctx: {} as never,
+    cli: { command, cliTimeoutMs: 5_000, indexTimeoutMs: 5_000, indexForce: false },
+    defaultPath: options.defaultPath ?? project,
+    runtime: () => ({ current: { defaultPath: options.defaultPath ?? project } }),
+    projects: { note: (path) => { calls.notes.push(path) } },
+    operations,
+    indexMaintenance: {
+      clearCooldown: (path) => { calls.clearCooldown.push(path) },
+      invalidate: (path) => { calls.invalidate.push(path) },
+    },
+    watchIndexedRoot: (candidate) => { calls.watch.push(candidate) },
+    unwatchIndexedRoot: (root) => { calls.unwatch.push(root) },
+    recordFailure: (kind, path, error) => { calls.failure.push({ kind, path, error }) },
+    bridgeStatus: options.bridgeStatusHook ?? (() => bridgeState.status as { recoveryError?: string }),
+  }
+  const routes = new Map<string, CapturedRoute>()
+  for (const route of createProjectRoutes(deps)) routes.set(route.path, route as unknown as CapturedRoute)
+  return { routes, calls, operations, bridgeState }
+}
+
+/** 可阻塞的 stub：status 回对齐 projectPath 的真实形状；写命令含 blocker 时等 release。 */
+function writeBlockingStub(name: string, blocker: string, logFile: string, releaseFile: string): string {
+  const body = [
+    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+    '(async () => {',
+    '  const args = process.argv.slice(2)',
+    `  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')`,
+    "  if (args[0] === 'status') {",
+    '    ' + STATUS_JSON_LINE,
+    '    return',
+    '  }',
+    `  if (args[0] !== 'status' && args.includes(${JSON.stringify(blocker)})) {`,
+    '    const start = Date.now()',
+    `    while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() - start < 8000) {`,
+    '      await new Promise((resolve) => setTimeout(resolve, 20))',
+    '    }',
+    '  }',
+    '  console.log(JSON.stringify(args))',
+    '})().catch((error) => { console.error(error); process.exit(1) })',
+  ].join('\n')
+  return writeStubCli(name, body)
+}
+
+function readLoggedArgs(logFile: string): string[][] {
+  if (!existsSync(logFile)) return []
+  const raw = readFileSync(logFile, 'utf8').trim()
+  if (raw === '') return []
+  return raw.split('\n').map((line) => JSON.parse(line) as string[])
+}
+
+/** 只取真实写命令（跳过路由写前/读前权威校验的 status）。 */
+function readLoggedWriteArgs(logFile: string): string[][] {
+  return readLoggedArgs(logFile).filter((args) => args[0] !== 'status')
+}
+/** 记录所有 argv 的 stub；status 用给定 JS 片段回包（对齐真实 CLI 语义）。 */
+function loggedStatusCli(name: string, logFile: string, statusBody: string): string {
+  return stubCli(name, [
+    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+    'const args = process.argv.slice(2)',
+    `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')`,
+    "if (args[0] === 'status') {",
+    '  ' + statusBody,
+    '} else {',
+    '  console.log(JSON.stringify(args))',
+    '}',
+  ].join('\n'))
+}
+
+describe('统一项目解析：不借父仓、init 落 Git 根、假库与 linked worktree', () => {
+  it('未初始化子仓且父仓有库：读查询/状态/写路由拒绝借父仓，init 落子仓 Git 根', async () => {
+    const parent = realpathSync(mkdtempSync(join(sandbox, 'borrow-parent-')))
+    mkdirSync(join(parent, '.git'))
+    writeIndexDatabase(parent)
+    const nested = join(parent, 'packages', 'sub')
+    mkdirSync(join(nested, '.git'), { recursive: true })
+    const deep = join(nested, 'src')
+    mkdirSync(deep, { recursive: true })
+    const logFile = join(sandbox, 'borrow-calls.log')
+    const release = join(sandbox, 'borrow-release')
+    const stub = writeBlockingStub('borrow-stub', '__never__', logFile, release)
+    const h = mountDirectRoutes(stub)
+    const param = `path=${encodeURIComponent(deep)}`
+    for (const route of ['query?q=x', 'callers?symbol=x', 'callees?symbol=x', 'impact?symbol=x', 'node?name=x', 'files', 'explore?q=x', 'context?q=x']) {
+      const sep = route.includes('?') ? '&' : '?'
+      const out = await call(h.routes, `/api/dsh-codegraph/${route.split('?')[0]}`, { url: `/api/dsh-codegraph/${route}${sep}${param}` })
+      expect(out.status, route).toBe(500)
+      expect(String(out.body?.error), route).toMatch(/拒绝借用父仓库索引|没有自己的 CodeGraph 索引/)
+    }
+    // 状态：不启动 CLI（会借父仓），按本地未初始化返回，不展示父仓统计
+    const status = await call(h.routes, '/api/dsh-codegraph/status', { url: `/api/dsh-codegraph/status?${param}` })
+    expect(status.status).toBe(200)
+    expect((status.body?.status as Record<string, unknown>).initialized).toBe(false)
+    expect((status.body?.status as Record<string, unknown>).projectPath).toBe(deep)
+    for (const route of ['sync', 'index']) {
+      const out = await call(h.routes, `/api/dsh-codegraph/${route}`, { method: 'POST', body: { path: deep } })
+      expect(out.status, route).toBe(500)
+      expect(String(out.body?.error), route).toContain('没有可')
+    }
+    const uninit = await call(h.routes, '/api/dsh-codegraph/uninit', { method: 'POST', body: { path: deep } })
+    expect(uninit.status).toBe(409)
+    expect(String(uninit.body?.error)).toContain('没有可撤销的索引')
+    // 以上读/写预检都不应拉起 CLI
+    expect(readLoggedArgs(logFile)).toEqual([])
+    // 手动 init 落到子仓自己的 Git 根（不是请求子目录，也不是父仓）
+    const init = await call(h.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: deep } })
+    expect(init.status).toBe(200)
+    expect(init.body?.path).toBe(nested)
+    expect(init.body?.indexed).toBe(true)
+    expect(readLoggedArgs(logFile)).toEqual([['init', '--yes', '--local-only', '--', nested]])
+    expect(h.calls.watch).toContain(nested)
+    expect(h.calls.invalidate).toContain(deep)
+  })
+
+  it('linked worktree 无自有索引：读查询/状态不借主仓，init 落 worktree 根', async () => {
+    const worktree = realpathSync(mkdtempSync(join(sandbox, 'linked-wt-')))
+    writeFileSync(join(worktree, '.git'), 'gitdir: /somewhere/else\n')
+    const h = mountDirectRoutes(echoCli())
+    const query = await call(h.routes, '/api/dsh-codegraph/query', {
+      url: `/api/dsh-codegraph/query?q=x&path=${encodeURIComponent(worktree)}`,
+    })
+    expect(query.status).toBe(500)
+    expect(String(query.body?.error)).toContain('拒绝借用主仓库')
+    const status = await call(h.routes, '/api/dsh-codegraph/status', {
+      url: `/api/dsh-codegraph/status?path=${encodeURIComponent(worktree)}`,
+    })
+    expect(status.status).toBe(200)
+    expect((status.body?.status as Record<string, unknown>).initialized).toBe(false)
+    const init = await call(h.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: worktree } })
+    expect(init.status).toBe(200)
+    expect(init.body?.path).toBe(worktree)
+    expect(String(init.body?.output)).toContain(JSON.stringify(['init', '--yes', '--local-only', '--', worktree]))
+  })
+
+  it('假库（零字节/短于 SQLite 文件头）：status 不采信 CLI initialized:true，写路由拒绝', async () => {
+    const fake = realpathSync(mkdtempSync(join(sandbox, 'fake-db-')))
+    mkdirSync(join(fake, '.codegraph'), { recursive: true })
+    writeFileSync(join(fake, '.codegraph', 'codegraph.db'), Buffer.alloc(40))
+    const logFile = join(sandbox, 'fake-status.log')
+    const stub = writeStubCli('fake-status-cli', [
+      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+      'const args = process.argv.slice(2)',
+      `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')`,
+      "if (args[0] === 'status') { console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', lastIndexed: null })) }",
+      'else console.log(JSON.stringify(args))',
+    ].join('\n'))
+    const h = mountDirectRoutes(stub)
+    const status = await call(h.routes, '/api/dsh-codegraph/status', { url: `/api/dsh-codegraph/status?path=${encodeURIComponent(fake)}` })
+    expect(status.status).toBe(200)
+    const local = status.body?.status as Record<string, unknown>
+    expect(local.initialized).toBe(false)
+    expect(local.projectPath).toBe(fake)
+    expect(String(status.body?.raw)).toContain('\"initialized\":false')
+    const index = await call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: fake } })
+    expect(index.status).toBe(500)
+    expect(String(index.body?.error)).toContain('没有可重建的索引')
+    const uninit = await call(h.routes, '/api/dsh-codegraph/uninit', { method: 'POST', body: { path: fake } })
+    expect(uninit.status).toBe(409)
+    expect(String(uninit.body?.error)).toContain('没有可撤销的索引')
+    // 假库上的写预检与 uninit 都在解析阶段拒绝，不再启动 CLI（只有 /status 那一次）
+    expect(readLoggedArgs(logFile)).toHaveLength(1)
+    expect(h.calls.invalidate).toContain(fake)
+  })
+
+  it('status 校验：CLI projectPath 不符或 worktreeMismatch 时回本地未初始化并保留边界信息', async () => {
+    const dir = realpathSync(mkdtempSync(join(sandbox, 'status-mismatch-')))
+    writeIndexDatabase(dir)
+    const stub = stubCli('status-mismatch-cli', [
+      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+      'const args = process.argv.slice(2)',
+      "console.log(JSON.stringify({ initialized: true, projectPath: '/somewhere/else', version: '1.6.0', worktreeMismatch: { worktreeRoot: '/a', indexRoot: '/b' } }))",
+    ].join('\n'))
+    const h = mountDirectRoutes(stub)
+    const status = await call(h.routes, '/api/dsh-codegraph/status', {
+      url: `/api/dsh-codegraph/status?path=${encodeURIComponent(dir)}`,
+    })
+    expect(status.status).toBe(200)
+    const local = status.body?.status as Record<string, unknown>
+    expect(local.initialized).toBe(false)
+    expect(local.projectPath).toBe(dir)
+    expect(local.worktreeMismatch).toEqual({ worktreeRoot: '/a', indexRoot: '/b' })
+    expect(String(status.body?.raw)).not.toContain('/somewhere/else')
+  })
+})
+
+describe('写队列契约：排队取消不幽灵写、目标变化中止、bridgeWarning 与关闭未确认阻断', () => {
+  it('排队中的写操作被 /cancel 立即放弃，不执行 CLI、不影响运行中的前一个操作', async () => {
+    const blocker = indexedProject('queue-blocker-')
+    const target = indexedProject('queue-target-')
+    const logFile = join(sandbox, 'queue-cancel.log')
+    const release = join(sandbox, 'queue-cancel.release')
+    const stub = writeBlockingStub('queue-cancel-stub', blocker, logFile, release)
+    const h = mountDirectRoutes(stub)
+    const first = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(logFile).length > 0)
+    const second = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: target } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const cancel = await call(h.routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: target } })
+    expect(cancel.status).toBe(200)
+    expect(cancel.body?.cancelled).toBe(1)
+    const secondOut = await second
+    expect(secondOut.status).toBe(500)
+    expect(String(secondOut.body?.error)).toContain('已取消')
+    writeFileSync(release, 'go')
+    const firstOut = await first
+    expect(firstOut.status).toBe(200)
+    expect(readLoggedWriteArgs(logFile)).toEqual([['index', '--', blocker]])
+  })
+
+  it('排队期间子项目索引消失（解析根变化）：取得窗口后复核中止，不执行 CLI', async () => {
+    const blocker = indexedProject('target-blocker-')
+    const repo = realpathSync(mkdtempSync(join(sandbox, 'target-repo-')))
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    writeIndexDatabase(repo)
+    const sub = join(repo, 'packages', 'sub')
+    mkdirSync(sub, { recursive: true })
+    writeIndexDatabase(sub)
+    const logFile = join(sandbox, 'target-change.log')
+    const release = join(sandbox, 'target-change.release')
+    const stub = writeBlockingStub('target-change-stub', blocker, logFile, release)
+    const h = mountDirectRoutes(stub)
+    const first = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(logFile).length > 0)
+    const second = call(h.routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: sub } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    // 子项目自己的索引在排队中消失：解析根退回同一 Git 边界内的 repo 根
+    rmSync(join(sub, '.codegraph'), { recursive: true, force: true })
+    writeFileSync(release, 'go')
+    const firstOut = await first
+    expect(firstOut.status).toBe(200)
+    const secondOut = await second
+    expect(secondOut.status).toBe(500)
+    expect(String(secondOut.body?.error)).toContain('写入目标已变化')
+    expect(String(secondOut.body?.error)).toContain(repo)
+    expect(readLoggedWriteArgs(logFile)).toEqual([['index', '--', blocker]])
+  })
+
+  it('写成功但 bridge 重连失败：仍返回 ok:true 原写结果并带 bridgeWarning（init/uninit 同形）', async () => {
+    const dir = indexedProject('bridge-warning-')
+    const h = mountDirectRoutes(echoCli(), { bridgeStatusHook: () => ({ recoveryError: 'upstream reconnect failed: boom' }) })
+    const index = await call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
+    expect(index.status).toBe(200)
+    expect(index.body?.ok).toBe(true)
+    expect(index.body?.bridgeWarning).toBe('upstream reconnect failed: boom')
+    expect(String(index.body?.output)).toContain(JSON.stringify(['index', '--', dir]))
+    expect(h.calls.invalidate).toContain(dir)
+    const uninitDir = indexedProject('bridge-warning-uninit-')
+    const uninit = await call(h.routes, '/api/dsh-codegraph/uninit', { method: 'POST', body: { path: uninitDir } })
+    expect(uninit.status).toBe(200)
+    expect(uninit.body?.ok).toBe(true)
+    expect(uninit.body?.indexed).toBe(false)
+    expect(uninit.body?.bridgeWarning).toBe('upstream reconnect failed: boom')
+    expect(h.calls.unwatch).toContain(uninitDir)
+    expect(h.calls.invalidate).toContain(uninitDir)
+  })
+
+  it('failed 且关闭未确认（maintenanceBlocked）：写路由拒绝直跑 CLI', async () => {
+    const dir = indexedProject('bridge-blocked-')
+    const logFile = join(sandbox, 'blocked-write.log')
+    const release = join(sandbox, 'blocked-write.release')
+    const stub = writeBlockingStub('blocked-write-stub', '__never__', logFile, release)
+    const h = mountDirectRoutes(stub, {
+      bridgeStatus: { state: 'failed', tools: [], registeredTools: 0, maintenanceBlocked: true, recoveryError: 'old closure unconfirmed' },
+    })
+    const out = await call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
+    expect(out.status).toBe(500)
+    expect(String(out.body?.error)).toContain('maintenance is unavailable')
+    expect(String(out.body?.error)).toContain('old closure unconfirmed')
+    expect(readLoggedArgs(logFile)).toEqual([])
+    expect(h.calls.invalidate).toContain(dir)
+  })
+
+  it('排队中请求断连：立即放弃排队写，不产生幽灵写', async () => {
+    const blocker = indexedProject('disconnect-blocker-')
+    const target = indexedProject('disconnect-target-')
+    const logFile = join(sandbox, 'disconnect-queue.log')
+    const release = join(sandbox, 'disconnect-queue.release')
+    const stub = writeBlockingStub('disconnect-queue-stub', blocker, logFile, release)
+    const h = mountDirectRoutes(stub)
+    const first = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(logFile).length > 0)
+    let fireClose: (() => void) | undefined
+    const capture = fakeRes((event, listener) => {
+      if (event === 'close') fireClose = listener
+    })
+    const pending = h.routes.get('/api/dsh-codegraph/index')!.handler(
+      fakeReq({ method: 'POST', body: { path: target } }),
+      capture.res,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(fireClose).toBeTypeOf('function')
+    fireClose?.()
+    await pending
+    expect(capture.status).toBe(500)
+    expect(String(capture.body?.error)).toContain('已取消')
+    writeFileSync(release, 'go')
+    expect((await first).status).toBe(200)
+    expect(readLoggedWriteArgs(logFile)).toEqual([['index', '--', blocker]])
+  })
+
+  it('排队期间目标变化（子目录新出现嵌套 Git 仓）：init 复核中止，不落任何写', async () => {
+    const blocker = indexedProject('init-change-blocker-')
+    const outer = realpathSync(mkdtempSync(join(sandbox, 'init-change-outer-')))
+    mkdirSync(join(outer, '.git'))
+    const sub = join(outer, 'sub')
+    mkdirSync(sub)
+    const logFile = join(sandbox, 'init-change.log')
+    const release = join(sandbox, 'init-change.release')
+    const stub = writeBlockingStub('init-change-stub', blocker, logFile, release)
+    const h = mountDirectRoutes(stub)
+    const first = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(logFile).length > 0)
+    const second = call(h.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: sub } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    // 排队期间子目录变成自己的嵌套 Git 仓：init 目标从 outer 变为 sub
+    mkdirSync(join(sub, '.git'))
+    writeFileSync(release, 'go')
+    expect((await first).status).toBe(200)
+    const secondOut = await second
+    expect(secondOut.status).toBe(500)
+    expect(String(secondOut.body?.error)).toContain('写入目标已变化')
+    expect(readLoggedWriteArgs(logFile)).toEqual([['index', '--', blocker]])
+  })
+})
+
+describe('权威索引校验与取消边界', () => {
+  it('≥100 字节无 schema 假库：写路由在窗口内被 status 拒绝，不执行写命令', async () => {
+    const fake = realpathSync(mkdtempSync(join(sandbox, 'fake-schema-')))
+    mkdirSync(join(fake, '.codegraph'), { recursive: true })
+    writeFileSync(join(fake, '.codegraph', 'codegraph.db'), Buffer.alloc(256, 0x41))
+    const logFile = join(sandbox, 'fake-schema.log')
+    const stub = loggedStatusCli('fake-schema-cli', logFile, "console.log(JSON.stringify({ initialized: false, projectPath: args[args.length - 1], version: '1.6.0' }))")
+    const h = mountDirectRoutes(stub)
+    for (const route of ['sync', 'index', 'uninit']) {
+      const out = await call(h.routes, `/api/dsh-codegraph/${route}`, { method: 'POST', body: { path: fake } })
+      expect(out.status, route).toBe(500)
+      expect(String(out.body?.error), route).toContain('尚未初始化')
+    }
+    expect(readLoggedWriteArgs(logFile)).toEqual([])
+    expect(readLoggedArgs(logFile).filter((args) => args[0] === 'status')).toHaveLength(3)
+    expect(h.calls.invalidate).toContain(fake)
+  })
+
+  it('status 缺字段/projectPath 不符/worktreeMismatch/非法 JSON：写入口全部拒绝', async () => {
+    const dir = indexedProject('status-authority-')
+    const cases: Array<[string, string, RegExp]> = [
+      ['missing-fields', "console.log(JSON.stringify({ initialized: true }))", /projectPath/],
+      ['wrong-root', "console.log(JSON.stringify({ initialized: true, projectPath: '/somewhere/else', version: '1.6.0' }))", /projectPath/],
+      ['mismatch', "console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', worktreeMismatch: { worktreeRoot: '/a', indexRoot: '/b' } }))", /worktreeMismatch/],
+      ['bad-json', "console.log('not json')", /不是合法 JSON/],
+    ]
+    for (const [name, statusBody, pattern] of cases) {
+      const logFile = join(sandbox, `status-authority-${name}.log`)
+      const stub = loggedStatusCli(`status-authority-${name}`, logFile, statusBody)
+      const h = mountDirectRoutes(stub)
+      const out = await call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: dir } })
+      expect(out.status, name).toBe(500)
+      expect(String(out.body?.error), name).toMatch(pattern)
+      expect(readLoggedWriteArgs(logFile), name).toEqual([])
+    }
+  })
+
+  it('同路径换库：排队期间替换 codegraph.db，写前身份复核拒绝', async () => {
+    const blocker = indexedProject('identity-blocker-')
+    const target = indexedProject('identity-target-')
+    const logFile = join(sandbox, 'identity-swap.log')
+    const release = join(sandbox, 'identity-swap.release')
+    const stub = writeBlockingStub('identity-swap-stub', blocker, logFile, release)
+    const h = mountDirectRoutes(stub)
+    const first = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(logFile).length > 0)
+    const second = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: target } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const replacement = join(sandbox, 'identity-replacement.db')
+    writeFileSync(replacement, Buffer.concat([Buffer.from('SQLite format 3' + String.fromCharCode(0), 'binary'), Buffer.alloc(84)]))
+    renameSync(replacement, join(target, '.codegraph', 'codegraph.db'))
+    writeFileSync(release, 'go')
+    expect((await first).status).toBe(200)
+    const secondOut = await second
+    expect(secondOut.status).toBe(500)
+    expect(String(secondOut.body?.error)).toContain('写入目标已变化')
+    expect(String(secondOut.body?.error)).toContain('索引库已被替换')
+    expect(readLoggedWriteArgs(logFile)).toEqual([['index', '--', blocker]])
+  })
+
+  it('可借祖先的读：子项目与 linked worktree 全部读路由先跑权威 status，不匹配即拒绝', async () => {
+    const repo = realpathSync(mkdtempSync(join(sandbox, 'read-borrow-')))
+    mkdirSync(join(repo, '.git'))
+    writeIndexDatabase(repo)
+    const sub = join(repo, 'packages', 'sub')
+    mkdirSync(sub, { recursive: true })
+    writeIndexDatabase(sub)
+    const logFile = join(sandbox, 'read-borrow.log')
+    const stub = loggedStatusCli('read-borrow-cli', logFile, "console.log(JSON.stringify({ initialized: true, projectPath: '/somewhere/else', version: '1.6.0' }))")
+    const h = mountDirectRoutes(stub)
+    const routes = ['query?q=x', 'callers?symbol=x', 'callees?symbol=x', 'impact?symbol=x', 'node?name=x', 'files', 'explore?q=x', 'context?q=x']
+    for (const route of routes) {
+      const sep = route.includes('?') ? '&' : '?'
+      const out = await call(h.routes, `/api/dsh-codegraph/${route.split('?')[0]}`, {
+        url: `/api/dsh-codegraph/${route}${sep}path=${encodeURIComponent(sub)}`,
+      })
+      expect(out.status, route).toBe(500)
+      expect(String(out.body?.error), route).toContain('无法确认当前项目的独立索引')
+      expect(String(out.body?.error), route).toContain('projectPath')
+    }
+    expect(readLoggedWriteArgs(logFile)).toEqual([])
+    expect(readLoggedArgs(logFile).filter((args) => args[0] === 'status')).toHaveLength(routes.length)
+
+    const worktree = realpathSync(mkdtempSync(join(sandbox, 'read-linked-')))
+    writeFileSync(join(worktree, '.git'), 'gitdir: /somewhere/else\n')
+    writeIndexDatabase(worktree)
+    const wtLog = join(sandbox, 'read-linked.log')
+    const wtStub = loggedStatusCli('read-linked-cli', wtLog, "console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', worktreeMismatch: { worktreeRoot: '/a', indexRoot: '/b' } }))")
+    const wt = mountDirectRoutes(wtStub)
+    const wtOut = await call(wt.routes, '/api/dsh-codegraph/query', {
+      url: `/api/dsh-codegraph/query?q=x&path=${encodeURIComponent(worktree)}`,
+    })
+    expect(wtOut.status).toBe(500)
+    expect(String(wtOut.body?.error)).toContain('无法确认当前项目的独立索引')
+    expect(String(wtOut.body?.error)).toContain('worktreeMismatch')
+    expect(readLoggedWriteArgs(wtLog)).toEqual([])
+  })
+
+  it('可借祖先的读：status 对齐 projectPath 后放行；无可借祖先的 Git 根不跑 status', async () => {
+    const repo = realpathSync(mkdtempSync(join(sandbox, 'read-light-')))
+    mkdirSync(join(repo, '.git'))
+    writeIndexDatabase(repo)
+    const sub = join(repo, 'packages', 'sub')
+    mkdirSync(sub, { recursive: true })
+    writeIndexDatabase(sub)
+    const subLog = join(sandbox, 'read-sub.log')
+    const subHarness = mountDirectRoutes(loggedStatusCli('read-sub-cli', subLog, STATUS_JSON_LINE))
+    const subOut = await call(subHarness.routes, '/api/dsh-codegraph/query', {
+      url: `/api/dsh-codegraph/query?q=x&path=${encodeURIComponent(sub)}`,
+    })
+    expect(subOut.status).toBe(200)
+    expect(readLoggedWriteArgs(subLog)).toEqual([['query', '--json', '--path', sub, '--limit', '10', '--', 'x']])
+    expect(readLoggedArgs(subLog).filter((args) => args[0] === 'status')).toHaveLength(1)
+
+    const rootLog = join(sandbox, 'read-root.log')
+    const rootHarness = mountDirectRoutes(loggedStatusCli('read-root-cli', rootLog, STATUS_JSON_LINE))
+    const rootOut = await call(rootHarness.routes, '/api/dsh-codegraph/query', {
+      url: `/api/dsh-codegraph/query?q=x&path=${encodeURIComponent(repo)}`,
+    })
+    expect(rootOut.status).toBe(200)
+    expect(readLoggedArgs(rootLog).filter((args) => args[0] === 'status')).toHaveLength(0)
+    expect(readLoggedWriteArgs(rootLog)).toEqual([['query', '--json', '--path', repo, '--limit', '10', '--', 'x']])
+  })
+
+  it('unlock 在祖先可借时强制 status 确认并对齐索引根；不确认拒绝；无索引保留幂等', async () => {
+    const root = indexedProject('unlock-ancestor-root-')
+    const sub = join(root, 'packages', 'app')
+    mkdirSync(sub, { recursive: true })
+    const okLog = join(sandbox, 'unlock-ancestor-ok.log')
+    const ok = mountDirectRoutes(loggedStatusCli('unlock-ancestor-ok', okLog, STATUS_JSON_LINE))
+    const out = await call(ok.routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: sub } })
+    expect(out.status).toBe(200)
+    expect(out.body?.path).toBe(root)
+    expect(readLoggedWriteArgs(okLog)).toEqual([['unlock', '--', root]])
+    expect(readLoggedArgs(okLog).filter((args) => args[0] === 'status')).toHaveLength(1)
+
+    const deniedLog = join(sandbox, 'unlock-ancestor-denied.log')
+    const denied = mountDirectRoutes(loggedStatusCli('unlock-ancestor-denied', deniedLog, "console.log(JSON.stringify({ initialized: false, projectPath: args[args.length - 1], version: '1.6.0' }))"))
+    const deniedOut = await call(denied.routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: sub } })
+    expect(deniedOut.status).toBe(500)
+    expect(String(deniedOut.body?.error)).toContain('尚未初始化')
+    expect(readLoggedWriteArgs(deniedLog)).toEqual([])
+
+    const plain = realpathSync(mkdtempSync(join(sandbox, 'unlock-plain-')))
+    const plainLog = join(sandbox, 'unlock-plain.log')
+    const plainHarness = mountDirectRoutes(loggedStatusCli('unlock-plain', plainLog, "console.log('should-not-run')"))
+    const plainOut = await call(plainHarness.routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: plain } })
+    expect(plainOut.status).toBe(200)
+    expect(readLoggedWriteArgs(plainLog)).toEqual([['unlock', '--', plain]])
+    expect(readLoggedArgs(plainLog).filter((args) => args[0] === 'status')).toHaveLength(0)
+  })
+
+  it('unlock 在 Git 边界外有父仓索引时同样拒绝借用，不执行 unlock', async () => {
+    const parent = realpathSync(mkdtempSync(join(sandbox, 'unlock-parent-')))
+    mkdirSync(join(parent, '.git'))
+    writeIndexDatabase(parent)
+    const nested = join(parent, 'nested')
+    mkdirSync(join(nested, '.git'), { recursive: true })
+    const logFile = join(sandbox, 'unlock-parent.log')
+    const statusBody = "console.log(JSON.stringify({ initialized: true, projectPath: " + JSON.stringify(parent) + ", version: '1.6.0' }))"
+    const h = mountDirectRoutes(loggedStatusCli('unlock-parent-cli', logFile, statusBody))
+    const out = await call(h.routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: nested } })
+    expect(out.status).toBe(500)
+    expect(String(out.body?.error)).toContain('projectPath')
+    expect(readLoggedWriteArgs(logFile)).toEqual([])
+  })
+
+  it('unlock 排队期间 .git 边界之上新出现可借索引：窗口复核拒绝，不执行 unlock', async () => {
+    const blocker = indexedProject('unlock-queue-blocker-')
+    const parent = realpathSync(mkdtempSync(join(sandbox, 'unlock-queue-parent-')))
+    const repo = join(parent, 'repo')
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    const logFile = join(sandbox, 'unlock-queue.log')
+    const release = join(sandbox, 'unlock-queue.release')
+    const stub = writeBlockingStub('unlock-queue-stub', blocker, logFile, release)
+    const h = mountDirectRoutes(stub)
+    const first = call(h.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(logFile).length > 0)
+    const second = call(h.routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: repo } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    // 排队期间 Git 根上级新出现有效索引（resolveIndexedRoot 止步 .git，看不到它）
+    writeIndexDatabase(parent)
+    writeFileSync(release, 'go')
+    expect((await first).status).toBe(200)
+    const secondOut = await second
+    expect(secondOut.status).toBe(500)
+    expect(String(secondOut.body?.error)).toContain('写入目标已变化')
+    expect(String(secondOut.body?.error)).toContain('可出现借用的索引')
+    expect(readLoggedWriteArgs(logFile)).toEqual([['index', '--', blocker]])
+  })
+
+  it('unlock 无可借索引的未索引 Git 根：不跑 status，保留既有幂等 unlock', async () => {
+    const cleanParent = realpathSync(mkdtempSync(join(sandbox, 'unlock-clean-parent-')))
+    const cleanRepo = join(cleanParent, 'repo')
+    mkdirSync(join(cleanRepo, '.git'), { recursive: true })
+    const cleanLog = join(sandbox, 'unlock-clean.log')
+    const clean = mountDirectRoutes(loggedStatusCli('unlock-clean-cli', cleanLog, "console.log('should-not-run')"))
+    const out = await call(clean.routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: cleanRepo } })
+    expect(out.status).toBe(200)
+    expect(readLoggedWriteArgs(cleanLog)).toEqual([['unlock', '--', cleanRepo]])
+    expect(readLoggedArgs(cleanLog).filter((args) => args[0] === 'status')).toHaveLength(0)
+  })
+
+  it('/cancel 只取消路由登记的请求，不误取消同路径自动维护', async () => {
+    const dir = indexedProject('cancel-scope-')
+    const h = mountDirectRoutes(echoCli())
+    let autoStarted!: () => void
+    const started = new Promise<void>((resolve) => { autoStarted = resolve })
+    let releaseAuto!: () => void
+    const gate = new Promise<void>((resolve) => { releaseAuto = resolve })
+    let autoAborted = false
+    const auto = h.operations.run(dir, async (signal) => {
+      signal.addEventListener('abort', () => { autoAborted = true })
+      autoStarted()
+      await gate
+      return 'auto-done'
+    })
+    await started
+    const capture = fakeRes()
+    const pending = h.routes.get('/api/dsh-codegraph/index')!.handler(
+      fakeReq({ method: 'POST', body: { path: dir } }),
+      capture.res,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const cancel = await call(h.routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: dir } })
+    expect(cancel.body?.cancelled).toBe(1)
+    await pending
+    expect(capture.status).toBe(500)
+    expect(String(capture.body?.error)).toContain('已取消')
+    expect(autoAborted).toBe(false)
+    releaseAuto()
+    await expect(auto).resolves.toBe('auto-done')
+  })
+})
+
+describe('手工修复可疑库与非 Git 读借根风险', () => {
+  it('≥100B 无 schema 假库：权威 status initialized:false 才允许手工安全 init；独立子仓回退可修复，窗口内变正库/结果不明均拒绝', async () => {
+    const direct = realpathSync(mkdtempSync(join(sandbox, 'init-repair-direct-')))
+    mkdirSync(join(direct, '.codegraph'), { recursive: true })
+    writeFileSync(join(direct, '.codegraph', 'codegraph.db'), Buffer.alloc(256, 0x41))
+    const directLog = join(sandbox, 'init-repair-direct.log')
+    const directHarness = mountDirectRoutes(loggedStatusCli(
+      'init-repair-direct-cli',
+      directLog,
+      "console.log(JSON.stringify({ initialized: false, projectPath: args[args.length - 1], version: '1.6.0' }))",
+    ))
+    const directInit = await call(directHarness.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: direct } })
+    expect(directInit.status).toBe(200)
+    expect(directInit.body?.path).toBe(direct)
+    expect(directInit.body?.indexed).toBe(true)
+    expect(readLoggedArgs(directLog).filter((args) => args[0] === 'status')).toHaveLength(2)
+    expect(readLoggedWriteArgs(directLog)).toEqual([['init', '--yes', '--local-only', '--', direct]])
+    expect(directHarness.calls.watch).toContain(direct)
+
+    // 子仓被 CLI 回退到其祖先，但目标是独立 Git 根：允许在子仓自己的根修复，绝不写父仓。
+    const parent = realpathSync(mkdtempSync(join(sandbox, 'init-repair-parent-')))
+    mkdirSync(join(parent, '.git'))
+    writeIndexDatabase(parent)
+    const nested = join(parent, 'nested')
+    mkdirSync(join(nested, '.git'), { recursive: true })
+    mkdirSync(join(nested, '.codegraph'), { recursive: true })
+    writeFileSync(join(nested, '.codegraph', 'codegraph.db'), Buffer.alloc(256, 0x41))
+    const nestedLog = join(sandbox, 'init-repair-nested.log')
+    const nestedStatus = "console.log(JSON.stringify({ initialized: true, projectPath: " + JSON.stringify(parent) + ", version: '1.6.0' }))"
+    const nestedHarness = mountDirectRoutes(loggedStatusCli('init-repair-nested-cli', nestedLog, nestedStatus))
+    const nestedInit = await call(nestedHarness.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: nested } })
+    expect(nestedInit.status).toBe(200)
+    expect(nestedInit.body?.path).toBe(nested)
+    expect(readLoggedWriteArgs(nestedLog)).toEqual([['init', '--yes', '--local-only', '--', nested]])
+    expect(nestedHarness.calls.watch).toContain(nested)
+    expect(nestedHarness.calls.watch).not.toContain(parent)
+
+    // 仍是有效库/结果不明的 status 一律拒绝，不执行 init。
+    const rejected: Array<[string, string, RegExp]> = [
+      ['missing-path', "console.log(JSON.stringify({ initialized: false, version: '1.6.0' }))", /projectPath/],
+      ['bad-json', "console.log('not json')", /不是合法 JSON/],
+      ['ambiguous', "console.log(JSON.stringify({ initialized: true, projectPath: '/somewhere/else', version: '1.6.0' }))", /projectPath/],
+    ]
+    for (const [name, statusBody, pattern] of rejected) {
+      const dir = realpathSync(mkdtempSync(join(sandbox, 'init-repair-' + name + '-')))
+      mkdirSync(join(dir, '.codegraph'), { recursive: true })
+      writeFileSync(join(dir, '.codegraph', 'codegraph.db'), Buffer.alloc(256, 0x41))
+      const logFile = join(sandbox, 'init-repair-' + name + '.log')
+      const harness = mountDirectRoutes(loggedStatusCli('init-repair-' + name + '-cli', logFile, statusBody))
+      const out = await call(harness.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: dir } })
+      expect(out.status, name).toBe(500)
+      expect(String(out.body?.error), name).toMatch(pattern)
+      expect(readLoggedWriteArgs(logFile), name).toEqual([])
+      expect(harness.calls.watch, name).toEqual([])
+    }
+
+    // 排队窗口内假库被换成有效库（status 变为 initialized:true）：写前复核返回 409，不执行 init。
+    const blocker = indexedProject('init-repair-blocker-')
+    const queued = realpathSync(mkdtempSync(join(sandbox, 'init-repair-queued-')))
+    mkdirSync(join(queued, '.codegraph'), { recursive: true })
+    writeFileSync(join(queued, '.codegraph', 'codegraph.db'), Buffer.alloc(256, 0x41))
+    const modeFile = join(sandbox, 'init-repair-window.mode')
+    writeFileSync(modeFile, 'uninitialized')
+    const queueLog = join(sandbox, 'init-repair-window.log')
+    const release = join(sandbox, 'init-repair-window.release')
+    const queueStub = writeStubCli('init-repair-window-cli', [
+      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+      '(async () => {',
+      '  const args = process.argv.slice(2)',
+      `  fs.appendFileSync(${JSON.stringify(queueLog)}, JSON.stringify(args) + String.fromCharCode(10))`,
+      "  if (args[0] === 'status') {",
+      '    const target = args[args.length - 1]',
+      `    if (target === ${JSON.stringify(queued)}) {`,
+      `      if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'valid') console.log(JSON.stringify({ initialized: true, projectPath: target, version: '1.6.0' }))`,
+      "      else console.log(JSON.stringify({ initialized: false, projectPath: target, version: '1.6.0' }))",
+      '    } else {',
+      '      ' + STATUS_JSON_LINE,
+      '    }',
+      '    return',
+      '  }',
+      `  if (args.includes(${JSON.stringify(blocker)})) {`,
+      '    const start = Date.now()',
+      `    while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() - start < 8000) {`,
+      '      await new Promise((resolve) => setTimeout(resolve, 20))',
+      '    }',
+      '  }',
+      '  console.log(JSON.stringify(args))',
+      '})().catch((error) => { console.error(error); process.exit(1) })',
+    ].join('\n'))
+    const queueHarness = mountDirectRoutes(queueStub)
+    const first = call(queueHarness.routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedWriteArgs(queueLog).length > 0)
+    const second = call(queueHarness.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: queued } })
+    await waitFor(() => readLoggedArgs(queueLog).some((args) => args[0] === 'status' && args.at(-1) === queued))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    writeFileSync(modeFile, 'valid')
+    writeFileSync(release, 'go')
+    expect((await first).status).toBe(200)
+    const secondOut = await second
+    expect(secondOut.status).toBe(409)
+    expect(String(secondOut.body?.error)).toContain('已有索引')
+    expect(readLoggedWriteArgs(queueLog)).toEqual([['index', '--', blocker]])
+    expect(queueHarness.calls.watch).not.toContain(queued)
+  })
+
+  it('非 Git 自身有候选但更高层也有索引：读路由同样先跑权威 status，CLI 借根时拒绝', async () => {
+    const parent = realpathSync(mkdtempSync(join(sandbox, 'read-nongit-parent-')))
+    writeIndexDatabase(parent)
+    const child = join(parent, 'child')
+    mkdirSync(child)
+    writeIndexDatabase(child)
+    const logFile = join(sandbox, 'read-nongit.log')
+    const borrowedStatus = "console.log(JSON.stringify({ initialized: true, projectPath: " + JSON.stringify(parent) + ", version: '1.6.0' }))"
+    const h = mountDirectRoutes(loggedStatusCli('read-nongit-cli', logFile, borrowedStatus))
+    const routes = ['query?q=x', 'callers?symbol=x', 'callees?symbol=x', 'impact?symbol=x', 'node?name=x', 'files', 'explore?q=x', 'context?q=x']
+    for (const route of routes) {
+      const sep = route.includes('?') ? '&' : '?'
+      const out = await call(h.routes, '/api/dsh-codegraph/' + route.split('?')[0], {
+        url: '/api/dsh-codegraph/' + route + sep + 'path=' + encodeURIComponent(child),
+      })
+      expect(out.status, route).toBe(500)
+      expect(String(out.body?.error), route).toContain('无法确认当前项目的独立索引')
+      expect(String(out.body?.error), route).toContain('projectPath')
+    }
+    expect(readLoggedWriteArgs(logFile)).toEqual([])
+    expect(readLoggedArgs(logFile).filter((args) => args[0] === 'status')).toHaveLength(routes.length)
+
+    const alignedLog = join(sandbox, 'read-nongit-aligned.log')
+    const aligned = mountDirectRoutes(loggedStatusCli('read-nongit-aligned-cli', alignedLog, STATUS_JSON_LINE))
+    const ok = await call(aligned.routes, '/api/dsh-codegraph/query', {
+      url: '/api/dsh-codegraph/query?q=x&path=' + encodeURIComponent(child),
+    })
+    expect(ok.status).toBe(200)
+    expect(readLoggedArgs(alignedLog).filter((args) => args[0] === 'status')).toHaveLength(1)
+    expect(readLoggedWriteArgs(alignedLog)).toEqual([['query', '--json', '--path', child, '--limit', '10', '--', 'x']])
+  })
+})
+
+describe('未索引 Git 子目录的 unlock 协调路径', () => {
+  it('真实接线：以 Git 根过协调队列，仍对原请求目录幂等 unlock 并保留路径响应', async () => {
+    const repo = realpathSync(mkdtempSync(join(sandbox, 'unlock-sub-repo-')))
+    mkdirSync(join(repo, '.git'))
+    const sub = join(repo, 'packages', 'app')
+    mkdirSync(sub, { recursive: true })
+    const logFile = join(sandbox, 'unlock-sub.log')
+    const routes = mountRoutes(loggedStatusCli('unlock-sub-cli', logFile, STATUS_JSON_LINE))
+    const out = await call(routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: sub } })
+    expect(out.status).toBe(200)
+    expect(out.body?.path).toBe(sub)
+    const calls = readLoggedArgs(logFile).filter((args) => args[0] === 'unlock' || args[0] === 'status')
+    expect(calls).toEqual([['unlock', '--', sub]])
+  })
+
+  it('排队中的未索引 Git 子目录 unlock：/cancel 按用户路径生效，不执行解锁', async () => {
+    const blocker = indexedProject('unlock-sub-blocker-')
+    const repo = realpathSync(mkdtempSync(join(sandbox, 'unlock-sub-cancel-repo-')))
+    mkdirSync(join(repo, '.git'))
+    const sub = join(repo, 'src', 'app')
+    mkdirSync(sub, { recursive: true })
+    const logFile = join(sandbox, 'unlock-sub-cancel.log')
+    const release = join(sandbox, 'unlock-sub-cancel.release')
+    const stub = writeBlockingStub('unlock-sub-cancel-cli', blocker, logFile, release)
+    const routes = mountRoutes(stub)
+    const first = call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: blocker } })
+    await waitFor(() => readLoggedArgs(logFile).some((args) => args[0] === 'index' && args.includes(blocker)))
+    const second = call(routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: sub } })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const cancel = await call(routes, '/api/dsh-codegraph/cancel', { method: 'POST', body: { path: sub } })
+    expect(cancel.status).toBe(200)
+    expect(cancel.body?.cancelled).toBe(1)
+    const secondOut = await second
+    expect(secondOut.status).toBe(500)
+    expect(String(secondOut.body?.error)).toContain('已取消')
+    writeFileSync(release, 'go')
+    expect((await first).status).toBe(200)
+    expect(readLoggedArgs(logFile).filter((args) => args[0] === 'unlock')).toEqual([])
+    expect(readLoggedArgs(logFile).filter((args) => args[0] === 'index' && args.includes(blocker))).toEqual([['index', '--', blocker]])
   })
 })

@@ -14,8 +14,17 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { BridgeService, BridgeStatus } from './bridge.js';
 import type { ExternalCodegraphRowInfo, FileMigrationSummary, MigrationStatus } from './managed-mcp-migrate.js';
-import { findGitWorktreeRoot, indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs } from './index-maintenance.js';
-export { findGitWorktreeRoot, indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs, };
+import { indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs } from './index-maintenance.js';
+export { contextArgs, exploreArgs, filesArgs } from './project-routes.js';
+export { findGitWorktreeRoot } from './project-resolution.js';
+export { indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs, };
+export { bucketToolCall, describeAdoption, emptyCounts, foldToolCall, summarizeAdoption } from './adoption.js';
+export type { AdoptionCounts, AdoptionSummary, AdoptionTable, MetricsAccess, ToolCallBucket } from './adoption.js';
+export type { ProjectEntry, ProjectSummary } from './project-registry.js';
+export { buildSummaryMessages, readProjectFacts } from './project-summary.js';
+export type { ProjectFacts } from './project-summary.js';
+export { indexState, locateIndex, resolveIndexedRoot } from './project-resolution.js';
+export type { IndexLookup, IndexState } from './project-resolution.js';
 export interface Config {
     /** 关闭整个插件（不注册路由、不发布提示、不迁移也不写 profile）。默认开。 */
     enabled?: boolean;
@@ -74,126 +83,6 @@ export interface Config {
  * 忽略而不阻断加载。
  */
 export declare const Config: z;
-/** 一次 tool/call 的归类结果：codegraph / 文件探索 / 其它（不计入分母）。 */
-export type ToolCallBucket = 'codegraph' | 'file' | 'other';
-/**
- * 纯函数：把一次工具调用归类。
- *
- * 判定顺序（每一步都有理由）：
- *   1. codegraph 优先——万一某个自定义工具名两头都沾，宁可记成 codegraph
- *      （少算分母＝对既有实现更保守）；
- *   2. 媒体 / web 类直接判 other，不参与分母；
- *   3. 其余按文件探索模式匹配。
- */
-export declare function bucketToolCall(name: unknown): ToolCallBucket;
-/** 一个项目的采纳率计数：codegraph 调用数 / 文件探索调用数。 */
-export interface AdoptionCounts {
-    codegraph: number;
-    /** 宽口径分母：所有文件探索类调用（含 `read`）。 */
-    file: number;
-    /**
-     * 窄口径分母：**发现类**调用（grep / glob / search / find / list）。
-     *
-     * 为什么要单独记：`read` 在真实历史里占绝对的多数（实测 1956 次 vs grep 100 次），
-     * 而它多半是「打开我已经知道要改的那个文件」——codegraph 替代的是**找东西**，
-     * 不是读一个已知路径。把 read 算进分母等于要求它替代一个它本就不该替代的场景，
-     * 采纳率会被永久压到个位数（实测宽口径 2.2% vs 窄口径 28.8%）。
-     */
-    discovery: number;
-    /** 其它工具调用（不计入采纳率，但能说明「这个会话到底在干什么」）。 */
-    other: number;
-}
-/** 按项目（会话 cwd 解析出的索引根）聚合的表。 */
-export type AdoptionTable = Map<string, AdoptionCounts>;
-export declare const emptyCounts: () => AdoptionCounts;
-/**
- * 纯函数：把一次工具调用折进表里，返回新的计数（不修改入参）。
- *
- * 为什么按键为「项目根」而不是会话 id：采纳率要回答的是「**这个仓库**里模型用不用
- * codegraph」，而同一个仓库可以有很多会话（换会话、开子 agent、重启宿主）。按会话
- * 分会把数据打散成一堆都不到 10 次的小样本，没有统计意义。项目根的解析口径与
- * 注入门禁、项目列表与采纳率完全一致（`resolveIndexedRoot` 命中祖先索引），所以
- * 「仪表说这个项目已索引」与「提示词确实注入了」永远同步。
- */
-export declare function foldToolCall(table: AdoptionTable, name: unknown, projectKey: string): AdoptionTable;
-/** 一个项目的采纳率摘要（给卡片与 `/metrics` 用）。 */
-export interface AdoptionSummary {
-    /** 项目键（已索引仓库根；拿不到索引时是会话 cwd）。 */
-    project: string;
-    /** 该项目是否真是有效索引——决定这个项目的数字有没有意义。 */
-    indexed: boolean;
-    codegraph: number;
-    file: number;
-    discovery: number;
-    other: number;
-    /** 宽口径分母（codegraph + 所有文件探索调用）。 */
-    exploratory: number;
-    /** 窄口径分母（codegraph + 发现类调用）——**这个才是该看的数**。 */
-    discoveryTotal: number;
-    /**
-     * 宽口径采纳率：codegraph / exploratory。分母为 0 时 undefined，**不是 0**
-     * （「一次都没探索」与「探索了但全用 grep」是两回事）。
-     *
-     * 注意它通常很低（实测 2.2%），因为 `read` 占了分母的绝大多数——**不要**用它
-     * 下结论，用 `discoveryRate`。
-     */
-    rate?: number;
-    /** 窄口径采纳率：codegraph / discoveryTotal。实测 28.8%，这才是有效指标。 */
-    discoveryRate?: number;
-}
-export declare function summarizeAdoption(project: string, counts: AdoptionCounts, indexed: boolean): AdoptionSummary;
-/**
- * 把采纳率拍成一句人话（诊断包用）。
- *
- * CG55：注释此前写的是「卡片与诊断包共用，避免两处文案漂移」——**不成立**：卡片在
- * 浏览器半体，import 不到宿主半体的函数，它用的是 `client-src/pure.js` 的 `adoptionText`
- * （另一份实现）。两份各自有测试，措辞已经开始分叉（空态那句就不一样）。这里是宿主侧
- * 那份，改文案时请同时看 pure.js 的 adoptionText——`test/adoption.test.ts` 里有一条
- * 用例拿同一个 summary 比对两边的**百分比**，数字口径漂了会红，但文案措辞仍需人工同步。
- */
-export declare function describeAdoption(summary: AdoptionSummary): string;
-/**
- * 目标目录的索引状态：
- *   - `indexed`：本目录或某个祖先（到 git 根为止）有带索引库的 `.codegraph/`；
- *   - `missing`：一路上（到 git 根 / 文件系统根为止）连 `.codegraph/` 都没有；
- *   - `not-a-project`：路上第一个 `.codegraph/` 存在却没有索引库——最典型的就是
- *     **家目录**（`~/.codegraph` 是 codegraph CLI 的安装目录）。
- */
-export type IndexState = 'indexed' | 'missing' | 'not-a-project';
-/** locateIndex 的结果：状态 + 命中的项目根（只有 indexed 才有）。 */
-export interface IndexLookup {
-    state: IndexState;
-    /** 持有 .codegraph/ 索引库的目录（可能是 path 本身，也可能是祖先）。 */
-    projectPath?: string;
-}
-/**
- * 判定项目索引，并把命中根一起带出来（CG02）。
- *
- * 两件事都不能只看「本目录有没有 `.codegraph/`」：
- *
- * 1. **向上解析**：CLI 自己从 `--path` 向上找 `.codegraph/`（`codegraph status --json
- *    -- packages/codegraph` 实测返回 `projectPath=<仓库根>`、`initialized:true`）。旧的
- *    只看本目录实现让 monorepo 子目录里的会话永远判定「未索引」：旧版本会永久回落、
- *    「设为默认项目」回 400 还诱导用户在子目录里再 init 一份嵌套索引、卡片同一屏先说
- *    「已索引」又说「不是有效索引」。现在与 CLI 同口径：从 path 向上走到**git 根为止**
- *    （没有 .git 就走到文件系统根），命中第一个带索引库的 `.codegraph/` 即 indexed，
- *    根就是那个目录。CLI 从项目根向上找得到，从子目录向上也找得到，两边等价。
- * 2. **不能把家目录算成项目**：codegraph CLI 的安装目录就是 `~/.codegraph`（`current ->
- *    versions/<v>`、`bundles/`、`codegraph.lock`，没有任何 .db）。按目录存在判会把
- *    MCP 的 cwd 钉在家目录上并报告一切正常，而 `codegraph status --json -- ~` 实际
- *    返回 `initialized:false`。所以一路向上遇到第一个 `.codegraph/`（不管有没有库）
- *    就停——它是 CLI 的停止点：有库 → indexed；没库 → not-a-project。
- *
- * 读目录失败（权限等）按「此处没有」处理继续向上——宁可不动现有 cwd，也不把好配置改坏。
- */
-export declare function locateIndex(path: string): IndexLookup;
-/** 只取状态的便捷形式（既有导出，保持签名不变）。 */
-export declare function indexState(path: string): IndexState;
-/**
- * 命中已索引时返回项目根（可能向上跳了几级），否则 undefined。
- * 「设为默认项目」的祖先判定与 init/index 路由都用根：在子目录里操作不会把索引钉在半山腰（CG02）。
- */
-export declare function resolveIndexedRoot(path: string): string | undefined;
 /** 旧托管行迁移结果摘要（/default-path、/diagnose 对外 DTO）。 */
 export interface MigrationSummary {
     status: MigrationStatus;
@@ -238,16 +127,6 @@ export declare function checkoutWatcherAllowed(input: {
     autoIndex?: boolean;
 }): boolean;
 /**
- * `codegraph files` 参数（P2）。只读：列索引里的文件结构。
- * `--json` 走结构化输出，卡片按行渲染；`--filter` / `--pattern` / `--max-depth`
- * 都是 CLI 自带的旋钮，透传即可（不替用户做取舍）。
- */
-export declare function filesArgs(cwd: string, options?: {
-    filter?: string;
-    pattern?: string;
-    maxDepth?: number;
-}): string[];
-/**
  * 这条索引边是不是「按名字猜」的（弱边）。
  *
  * 用途：需要区分「精确解析出来的依赖」与「索引兜底猜出来的同名绑定」时用（例如
@@ -259,47 +138,9 @@ export declare function filesArgs(cwd: string, options?: {
  * 说成猜的——那会让用户白白去核对一次。
  */
 export declare function isWeakEdge(metadata: string | null | undefined): boolean;
-/**
- * `codegraph context` 参数（P2）：为一个任务话题组装上下文（相关符号 + 关系 + 代码块）。
- * 与 `explore` 的区别是它面向「一个任务」而不是「一个区域」。
- */
-export declare function contextArgs(cwd: string, task: string, options?: {
-    maxNodes?: number;
-}): string[];
-/**
- * `codegraph explore` 参数（P2）：旗舰子命令，与 MCP 的 `codegraph_explore` 同输出。
- * 卡片补它是因为**模型**那条路走 MCP、而人在卡片上此前够不着同一个能力。
- */
-export declare function exploreArgs(cwd: string, query: string, options?: {
-    maxFiles?: number;
-}): string[];
 export { escapeArgument, escapeCommand, taskkillArgs, windowsCommandLine } from '@hyzyn/dsh-kit';
-/** 一次调用的结局：成功带 stdout，失败带错误。 */
-export type CliRunOutcome = {
-    ok: true;
-    stdout: string;
-} | {
-    ok: false;
-    error: Error;
-};
-/**
- * 收尾判定（纯函数，便于覆盖「超时与 close 竞态」）。
- *
- * 为什么必须显式带 `timedOut`：超时时我们先置标志再收进程树，而被杀的子进程会先
- * 触发 `close`——不认这个标志的话，close 分支会抢先以「Command failed: …」结案，
- * `cliErrorMessage` 就认不出超时，卡片报的错也不会点名 `cliTimeoutMs` /
- * `indexTimeoutMs`（Windows CI 上实测到的就是这个）。反过来，**非**超时的信号死亡
- * （被用户 / OOM 杀掉）不会进这个分支，卡片也就不会谎报「超时」。
- */
-export declare function settleCliRun(input: {
-    command: string;
-    args: string[];
-    timeoutMs: number;
-    timedOut: boolean;
-    code: number | null;
-    stdout: string;
-    stderr: string;
-}): CliRunOutcome;
+export type { CliRunOutcome } from './cli-process.js';
+export { settleCliRun } from './cli-process.js';
 /** CLI 探测结果：只判真假的实现会丢掉 ENOENT / 非零退出 / 超时的区别，卡片只能猜原因。 */
 export interface CliProbeResult {
     ok: boolean;
@@ -348,114 +189,6 @@ export interface ProbeTuning {
     /** 超时后的自动重试延迟（毫秒）序列；长度即重试次数上限。 */
     probeRetryDelaysMs?: number[];
 }
-/** 登记表里的一项（给卡片用）。 */
-export interface ProjectEntry {
-    /** 索引所在的仓库根（不是会话 cwd——monorepo 子目录会归到根）。 */
-    path: string;
-    /** 目录名（`basename(path)`）：项目汇总左栏把它当显示名，省掉前端再切一次。 */
-    name: string;
-    /** 已索引 / 未索引（后者也列，但标出来，因为「一键切换」对它是无效操作）。 */
-    indexed: boolean;
-    /** 距上次使用的毫秒数；已索引的项目在前，两组内分别按最近使用排序。 */
-    seenAgoMs: number;
-    /** 最近一次是**怎么**被看到的（排障用，也解释它为何在列表里）。 */
-    via: string;
-    /**
-     * 用户手动隐藏（PS1 列表项级开关）。
-     *
-     * 隐藏只影响**左栏是否列出**：注册记录、`seenAgoMs`、索引本身都不动——所以它是可逆的，
-     * 在全局设置里能勾回来。不要把它实现成「从注册表删掉」：那样用户没有恢复入口，
-     * 只能去删 `codegraph-projects.json`。
-     */
-    hidden: boolean;
-    /** AI 写的「这个项目在做什么」；没有时前端退回规则句。 */
-    summary?: ProjectSummary;
-    /**
-     * 用户自定义的项目名（维护页可改）。空 = 用目录名。
-     *
-     * 只影响**显示**：注册表的键始终是路径，所以改名不会让项目「换一个」，
-     * 也不会影响索引、挂载与会话匹配。
-     */
-    displayName?: string;
-}
-/** AI 生成的项目描述（一句话）。 */
-export interface ProjectSummary {
-    /** 一句话，中文，≤ 60 字。 */
-    text: string;
-    /** 生成时刻（毫秒）。 */
-    at: number;
-    /** 生成用的模型，`provider/model` 形式（界面显示「由 X 生成」）；手改时为 `manual`。 */
-    model: string;
-    /**
-     * 生成时依据的材料摘要（文件数 / 上次索引时间）——用来判断「这份描述是否已经过时」，
-     * 也是排障时「它当时看到了什么」的唯一线索。
-     */
-    basis: {
-        fileCount: number;
-        lastIndexed: string;
-    };
-    /**
-     * 来源：`ai` = 自动校准；`manual` = 用户手改。
-     *
-     * `manual` 会被自动校准**跳过**——否则用户刚写的那句话会在下一次后台生成时被覆盖掉，
-     * 看起来就像「改了又变回去」。
-     */
-    source: 'ai' | 'manual';
-}
-/** 一个项目「写给模型看」的事实快照。字段全部来自本地目录与 codegraph status。 */
-export interface ProjectFacts {
-    path: string;
-    name: string;
-    /** 顶层目录名 + 该目录里探测到的构建文件（判断子系统技术栈）。 */
-    topDirs: Array<{
-        name: string;
-        manifests: string[];
-    }>;
-    /** 顶层散落文件数（不算子目录里的）——用来识别「杂物间」。 */
-    looseFiles: number;
-    /** 顶层探测到的构建文件。 */
-    manifests: string[];
-    /** README 首段（已截断）。 */
-    readme: string;
-}
-/**
- * 读项目的「外形事实」：顶层目录、构建文件、README 首段。
- *
- * 刻意**不递归**：只 stat 顶层条目（一个项目通常几十个），成本固定在毫秒级。
- * 递归扫会在大仓库上变成一次遍历几万文件，而这个描述是后台任务，不该占 IO。
- */
-export declare function readProjectFacts(projectPath: string, name: string): ProjectFacts;
-/**
- * 组装「让模型写一句项目描述」的提示词。
- *
- * 输出要求写死在 system 里而不是 user：模型对 system 的服从度更高，而这条约束
- * （一句话、≤60 字、不编造业务）是唯一影响可用性的东西。
- */
-export declare function buildSummaryMessages(facts: ProjectFacts, status: {
-    fileCount?: unknown;
-    nodeCount?: unknown;
-    edgeCount?: unknown;
-    languages?: unknown;
-}): {
-    system: string;
-    user: string;
-};
-/** `/metrics` 访问口：路由只读快照。 */
-export interface MetricsAccess {
-    snapshot(): {
-        projects: Record<string, AdoptionCounts>;
-        summaries: AdoptionSummary[];
-        /**
-         * 按「是否有效索引」分组的合计（实测结论：必须分组——未索引项目里模型本来
-         * 就不该用它，混进来会把整体采纳率拉低且毫无意义。见 docs/adoption-audit.md）。
-         */
-        grouped: {
-            indexed: AdoptionSummary;
-            unindexed: AdoptionSummary;
-        };
-        since: number;
-    };
-}
 /** 路由读取 bridge / 迁移状态的最小访问口（由 apply 闭包提供）。 */
 export interface BridgeRuntimeInfo {
     bridge: BridgeService;
@@ -463,6 +196,8 @@ export interface BridgeRuntimeInfo {
     blockedReason?: string;
     /** 首次迁移完成（成功/阻断/跳过）后 resolve；GET 状态接口可等待它。 */
     waitForMigration: () => Promise<void>;
+    /** 观察信号：checkout watcher 当前保留的 root 数（确认新版接线已生效）。 */
+    watchedRoots?: () => number;
 }
 /** 「这个会话能拿到几个 codegraph 工具」的如实回答（bridge-only）。 */
 export interface McpToolState {

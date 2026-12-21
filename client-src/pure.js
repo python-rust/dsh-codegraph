@@ -33,26 +33,49 @@ export function pendingFiles(status) {
   const changes = status?.pendingChanges ?? status?.index?.pendingChanges
   return ['added', 'modified', 'removed'].reduce((total, key) => {
     const count = changes?.[key]
-    return Number.isSafeInteger(count) && count > 0 ? total + count : total
+    return typeof count === 'number' && Number.isFinite(count) && count > 0 ? total + count : total
   }, 0)
 }
 
-/** 与后端 HEAD 维护一样，过期的索引需要重建，sync 不能修复它。 */
+function indexStateOf(status) {
+  const meta = status.index && typeof status.index === 'object' ? status.index : {}
+  const state = meta.state ?? status.state
+  return typeof state === 'string' && state !== '' ? state : undefined
+}
+
+function repairCountsOf(status) {
+  const meta = status.index && typeof status.index === 'object' ? status.index : {}
+  return [meta.pendingRefs ?? status.pendingRefs, meta.filesNeedingReindex ?? status.filesNeedingReindex]
+    .filter((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+}
+
+/**
+ * 与宿主 src/index-policy.ts 的 assessIndexStatus 同口径（判定顺序也一致）：
+ *   - worktreeMismatch → boundary（边界问题，不触发重建）；
+ *   - busy：rebuildInProgress===true 或 index.state==='indexing'（截断索引也不当可写）；
+ *   - rebuild：staleReasons 非空（仅 CLI reindexRecommended / 提取器版本落后）；
+ *   - partial / failed → incomplete（保守：不自动重建、不自动 sync）；
+ *   - pendingRefs / filesNeedingReindex / pendingChanges → sync；
+ *   - 三个 pendingChanges 键显式为 0 → current；否则 unknown。
+ */
 export function syncDecision(status) {
-  if (status?.initialized === false) return 'unindexed'
-  if (status?.initialized !== true) return 'unknown'
-  if (status.rebuildInProgress || (status.index?.state === 'indexing' && status.rebuildInProgress !== false)) return 'busy'
-  if (staleReasons(status).length || (status.index?.state && status.index.state !== 'complete')) return 'rebuild'
+  if (!status || typeof status !== 'object') return 'unknown'
+  if (status.initialized === false) return 'unindexed'
+  if (status.initialized !== true) return 'unknown'
+  if (worktreeMismatchFromStatus(status)) return 'boundary'
+  const state = indexStateOf(status)
+  if (status.rebuildInProgress === true || state === 'indexing') return 'busy'
+  if (staleReasons(status).length > 0) return 'rebuild'
+  if (state === 'partial' || state === 'failed') return 'incomplete'
   // 上游 sync 也能补齐中断的引用解析，以及语法恢复后仍缺少符号的文件。
-  const repairs = [status.index?.pendingRefs, status.index?.filesNeedingReindex]
-  if (pendingFiles(status) > 0 || repairs.some((n) => Number.isSafeInteger(n) && n > 0)) return 'sync'
+  if (pendingFiles(status) > 0 || repairCountsOf(status).length > 0) return 'sync'
   const pending = status.pendingChanges ?? status.index?.pendingChanges
   return ['added', 'modified', 'removed'].every((key) => pending?.[key] === 0) ? 'current' : 'unknown'
 }
 
 /** 每个项目写入前才读状态，避免整批预检后排队时变旧。失败只影响当前项目。 */
 export const syncProjects = async (projects, { readStatus, sync, progress, signal }) => {
-  const result = { synced: 0, current: 0, skipped: [], failed: [] }
+  const result = { synced: 0, current: 0, skipped: [], failed: [], warnings: [] }
   const checked = new Set()
   for (const project of projects) {
     if (signal.aborted) break
@@ -65,7 +88,10 @@ export const syncProjects = async (projects, { readStatus, sync, progress, signa
       const decision = syncDecision(status)
       if (decision === 'sync') {
         progress(project, 'syncing', checked.size)
-        await sync(project.path)
+        const response = await sync(project.path)
+        const warning = response && typeof response === 'object'
+          && typeof response.bridgeWarning === 'string' ? response.bridgeWarning.trim() : ''
+        if (warning !== '') result.warnings.push({ project, warning })
         result.synced++
       } else if (decision === 'current') {
         result.current++
@@ -81,12 +107,10 @@ export const syncProjects = async (projects, { readStatus, sync, progress, signa
 }
 
 /**
- * CG11：索引「可信吗」的判定。CLI 的 status --json 里躺着四个可用性字段
- * （本机 1.6.0 实测）：index.reindexRecommended、index.builtWithVersion（对
- * version）、builtWithExtractionVersion（对 currentExtractionVersion）、
- * worktreeMismatch。CLI 明说「建议重建」时，卡片只报「● 已索引」而 MCP 继续给
- * 旧提取器产出的图——这是最容易被当成「codegraph 结果不准」的那类状态。字段
- * 位置随 CLI 版本可能有顶层 / 嵌套差异，两处都读。
+ * CG11：索引「可信吗」的判定。与宿主 index-policy 的 staleReasonsFromStatus 同口径：
+ * 只有 CLI reindexRecommended 与提取器版本落后需要全量重建。CLI 软件版本字符串不同
+ * 不再算过期（升级 CLI 不重建用户索引）；worktreeMismatch 是边界问题，交给
+ * worktreeBoundaryIssue 单独展示。字段位置随 CLI 版本可能有顶层 / 嵌套差异，两处都读。
  */
 /* ------------------------------------------------------------------ *
  * 文案：交给调用方（本文件不 import 目录）
@@ -112,6 +136,85 @@ function isWorktreeMismatchSignal(value) {
   return value === true || (value !== null && typeof value === 'object' && !Array.isArray(value))
 }
 
+/** 取 worktreeMismatch 原始值（布尔或对象），无信号返回 null。 */
+function worktreeMismatchValueOf(status) {
+  if (!status || typeof status !== 'object') return null
+  const meta = status.index && typeof status.index === 'object' ? status.index : {}
+  if (isWorktreeMismatchSignal(status.worktreeMismatch)) return status.worktreeMismatch
+  return isWorktreeMismatchSignal(meta.worktreeMismatch) ? meta.worktreeMismatch : null
+}
+
+/** CLI 报告索引与当前 worktree 不匹配（顶层或 index.* 均可）。 */
+export function worktreeMismatchFromStatus(status) {
+  return worktreeMismatchValueOf(status) !== null
+}
+
+/**
+ * worktreeMismatch 的边界问题文案（无此信号时返回 ''）。它不是重建建议：
+ * 宿主会按边界错误拒绝写入，界面只说明问题与正确动作。
+ */
+export function worktreeBoundaryIssue(status, t = identityT) {
+  if (!status || typeof status !== 'object') return ''
+  const raw = worktreeMismatchValueOf(status)
+  if (raw === null) return ''
+  const worktree = raw !== true && typeof raw.worktreeRoot === 'string' && raw.worktreeRoot !== '' ? raw.worktreeRoot : ''
+  const index = raw !== true && typeof raw.indexRoot === 'string' && raw.indexRoot !== '' ? raw.indexRoot : ''
+  return worktree !== '' && index !== ''
+    ? t('status.worktreeBoundaryPaths', { worktree, index })
+    : t('status.worktreeBoundary')
+}
+
+/**
+ * initialized:false 且带 worktreeMismatch 的真实响应（CLI 的 status 校验失败后本地降级）：
+ * 当前工作树没有自己的索引，不能按「借用了另一个工作树的索引」叙述，也不能说「索引已移除」；
+ * 只指向正确工作树的 Git 根，让用户在那里创建独立索引。
+ */
+export function worktreeUnindexedIssue(status, t = identityT) {
+  if (syncDecision(status) !== 'unindexed' || !worktreeMismatchFromStatus(status)) return ''
+  const raw = worktreeMismatchValueOf(status)
+  const worktree = raw !== true && raw !== null && typeof raw.worktreeRoot === 'string' && raw.worktreeRoot !== ''
+    ? raw.worktreeRoot
+    : ''
+  const index = raw !== true && raw !== null && typeof raw.indexRoot === 'string' && raw.indexRoot !== ''
+    ? raw.indexRoot
+    : ''
+  return worktree !== '' && index !== ''
+    ? t('status.worktreeInitPaths', { worktree, index })
+    : t('status.worktreeInit')
+}
+
+/** indexing / busy 或 partial / failed 的状态说明；不推荐任何自动重建动作。 */
+export function indexStateNotice(status, t = identityT) {
+  if (!status || typeof status !== 'object') return ''
+  const state = indexStateOf(status)
+  if (status.rebuildInProgress === true || state === 'indexing') return t('status.busyNotice')
+  if (state === 'partial' || state === 'failed') return t('status.incompleteNotice', { state })
+  return ''
+}
+
+/**
+ * 状态区**唯一**的提示：先由 syncDecision 决定展示哪一条，避免同时出现互相矛盾的建议。
+ * 例如 busy 即使带有 reindexRecommended 也只报正在索引；partial + reindexRecommended 按宿主
+ * 的 rebuild 展示重建提示，而不是「不会自动重建」的 incomplete 提示。
+ */
+export function indexStatusNotice(status, t = identityT) {
+  const decision = syncDecision(status)
+  if (decision === 'unindexed') return worktreeUnindexedIssue(status, t)
+  if (decision === 'boundary') return worktreeBoundaryIssue(status, t)
+  if (decision === 'busy') return t('status.busyNotice')
+  if (decision === 'rebuild') {
+    const reasons = staleReasons(status, t)
+    return reasons.length > 0
+      ? t('status.staleWarning', { reasons: reasons.join(t('list.separator')) })
+      : ''
+  }
+  if (decision === 'incomplete') {
+    const state = indexStateOf(status)
+    return state === undefined ? '' : t('status.incompleteNotice', { state })
+  }
+  return ''
+}
+
 export function staleReasons(status, t = identityT) {
   if (!status || typeof status !== 'object') return []
   const meta = status.index && typeof status.index === 'object' ? status.index : {}
@@ -119,17 +222,10 @@ export function staleReasons(status, t = identityT) {
   if (status.reindexRecommended === true || meta.reindexRecommended === true) {
     reasons.push(t('status.reasonReindex'))
   }
-  const builtWith = meta.builtWithVersion ?? status.builtWithVersion
-  if (typeof builtWith === 'string' && builtWith !== '' && typeof status.version === 'string' && builtWith !== status.version) {
-    reasons.push(t('status.reasonBuiltWith', { built: builtWith, current: status.version }))
-  }
   const builtExtraction = meta.builtWithExtractionVersion ?? status.builtWithExtractionVersion
   const currentExtraction = meta.currentExtractionVersion ?? status.currentExtractionVersion
   if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number' && builtExtraction < currentExtraction) {
     reasons.push(t('status.reasonExtraction', { built: builtExtraction, current: currentExtraction }))
-  }
-  if (isWorktreeMismatchSignal(status.worktreeMismatch) || isWorktreeMismatchSignal(meta.worktreeMismatch)) {
-    reasons.push(t('status.reasonWorktree'))
   }
   return reasons
 }

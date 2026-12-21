@@ -1,14 +1,21 @@
 /**
- * 桥接层第一阶段核心契约测试。全部用假 host / 假 mcp-client，不启动真实进程。
+ * 桥接层核心契约测试。全部用假 host / 假官方 McpClientHost，不启动真实进程。
  */
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { appendExplorePathHint, createBridge, prepareBridgeDefinition, validateBridgeProjectPath } from '../src/bridge.js'
-import type { BridgeDeps } from '../src/bridge.js'
+import {
+  appendExplorePathHint,
+  createBridge,
+  DEFAULT_TOOL_CALL_TIMEOUT_MS,
+  MAX_TOOL_CALL_TIMEOUT_MS,
+  prepareBridgeDefinition,
+  validateBridgeProjectPath,
+} from '../src/bridge.js'
+import type { BridgeDeps, ToolDefinitionLike } from '../src/bridge.js'
+import type { McpCloseResult, McpConnectionStatus } from '../src/mcp-runtime.js'
 import { createWorktreeLifecycle } from '../src/worktree-lifecycle.js'
-import type { ToolDefinitionLike } from '../src/bridge.js'
 
 const sharedNeutral = mkdtempSync(join(tmpdir(), 'dsh-codegraph-bridge-test-'))
 afterAll(() => rmSync(sharedNeutral, { recursive: true, force: true }))
@@ -28,7 +35,13 @@ interface HarnessOptions {
   /** 私有 scope 里 mcp-client 渲染的 instructions；Error 用来模拟 assemble 失败。 */
   instructions?: string | Error
   beforeCall?: BridgeDeps['beforeCall']
+  afterAcquire?: BridgeDeps['afterAcquire']
   onProjectPath?: BridgeDeps['onProjectPath']
+  onStateChange?: () => void
+  toolCallTimeoutMs?: number
+  env?: Record<string, string>
+  /** 官方 host.mount 被调用时触发；用于模拟挂载同时 tools 服务消失。 */
+  onMount?: (connection: number) => void
 }
 
 function deferred<T = void>() {
@@ -72,15 +85,47 @@ function privateDefinitions(
   ]
 }
 
+interface FakeConnection {
+  number: number
+  key: object
+  config: Record<string, unknown>
+  status: McpConnectionStatus
+  listeners: Set<(status: McpConnectionStatus) => void | Promise<void>>
+  /** 官方 handle.registers 按定义身份确认的当前 generation 定义。 */
+  registered: Set<ToolDefinitionLike>
+  scopeDefinitions: ToolDefinitionLike[]
+  disposeResult: McpCloseResult | undefined
+  disposed: boolean
+  disposeCalls: number
+  activated: boolean
+}
+
+interface IsolatedControl {
+  __isolatedHost?: string
+  __scopeKey?: object
+}
+
 function makeHarness(options: HarnessOptions = {}) {
   const mounts: Array<{ config: Record<string, unknown>; key: object }> = []
+  const connections: FakeConnection[] = []
   const fiberDisposed: number[] = []
+  let toolsAvailable = true
+  let activeMounts = 0
+  let maxActiveMounts = 0
+  /** 测试可让指定连接的首次官方 dispose 暂停，以覆盖 await destroyConnection 期间的取消/竞态。 */
+  const disposeGates = new Map<number, { started: ReturnType<typeof deferred>; gate: ReturnType<typeof deferred> }>()
   const scopeDisposed: object[] = []
+  const isolates: Array<{ key: object; name: string }> = []
+  const createScopeCalls: Array<{ ctx: unknown; key: object }> = []
+  const hostContexts: unknown[] = []
+  const validateCalls: Array<{ input: unknown; path: string[] }> = []
+  const activationFailures: McpCloseResult[] = []
   const upstreamExecuteCalls: Array<{ connection: number; args: Record<string, unknown> }> = []
   const registerCalls: ToolDefinitionLike[] = []
   const logs: string[] = []
   const warnings: string[] = []
   const projectPaths: string[] = []
+  let stateChangeCount = 0
   const rootTools = new Map<string, ToolDefinitionLike>()
   for (const initial of options.initialRootTools ?? []) rootTools.set(initial.name, initial)
   const definitionsByScope = new WeakMap<object, ToolDefinitionLike[]>()
@@ -112,7 +157,6 @@ function makeHarness(options: HarnessOptions = {}) {
       return name === 'MCP_SERVERS' ? 400 : 0
     },
   }
-
   const hostContext: Record<string, unknown> = {
     on: (name: string, listener: (...args: unknown[]) => void) => {
       const set = listeners.get(name) ?? new Set<(...args: unknown[]) => void>()
@@ -122,7 +166,6 @@ function makeHarness(options: HarnessOptions = {}) {
     },
   }
   if (rootPromptMode !== 'missing') {
-    // 与真实插件 ctx 一致：root systemPrompt 通过 ctx.get('systemPrompt') 取。
     hostContext.get = (name: string) => (name === 'systemPrompt' ? rootPrompt : undefined)
   }
   const emit = (name: string): void => {
@@ -152,43 +195,128 @@ function makeHarness(options: HarnessOptions = {}) {
       }
     },
   }
-  const fakeClient = { apply: () => {} }
+  function emitStatus(connectionNumber: number, status: McpConnectionStatus): void {
+    const conn = connections[connectionNumber - 1]
+    if (conn === undefined) throw new Error('unknown connection #' + connectionNumber)
+    conn.status = status
+    for (const listener of [...conn.listeners]) void listener(status)
+  }
+  function mountConnection(config: Record<string, unknown>, key: object) {
+    const number = ++connectionCount
+    options.onMount?.(number)
+    const activationFailure = activationFailures.shift()
+    const conn: FakeConnection = {
+      number,
+      key,
+      config: { ...config },
+      status: { state: 'connecting', attempt: 0 },
+      listeners: new Set(),
+      registered: new Set(),
+      scopeDefinitions: [],
+      disposeResult: activationFailure ?? { closeConfirmed: true },
+      disposed: false,
+      disposeCalls: 0,
+      activated: activationFailure === undefined,
+    }
+    connections.push(conn)
+    activeMounts += 1
+    maxActiveMounts = Math.max(maxActiveMounts, activeMounts)
+    mounts.push({ config: { ...config }, key })
+    const handle = {
+      current: () => conn.status,
+      onChange: (callback: (status: McpConnectionStatus) => void | Promise<void>) => {
+        conn.listeners.add(callback)
+        return () => { conn.listeners.delete(callback) }
+      },
+      registers: (definition: unknown) => conn.registered.has(definition as ToolDefinitionLike),
+      closure: () => (conn.disposeResult ?? { closeConfirmed: false }),
+    }
+    const instance = {
+      ready: activationFailure === undefined
+        ? Promise.resolve(handle)
+        : Promise.reject(new Error('activation failed #' + number)),
+      dispose: async (): Promise<McpCloseResult | undefined> => {
+        conn.disposeCalls += 1
+        if (conn.disposeCalls === 1) {
+          fiberDisposed.push(number)
+          activeMounts -= 1
+        }
+        const gate = disposeGates.get(number)
+        if (gate !== undefined) {
+          gate.started.resolve()
+          await gate.gate.promise
+        }
+        const result = conn.disposeResult
+        conn.disposed = true
+        conn.registered.clear()
+        conn.scopeDefinitions = []
+        conn.status = { state: 'closed', result: result ?? { closeConfirmed: true } }
+        for (const listener of [...conn.listeners]) void listener(conn.status)
+        return result
+      },
+    }
+    if (activationFailure === undefined) {
+      const base = privateDefinitions(number, execute)
+      const provided = nextConnectionDefinitions?.(number, base) ?? base
+      nextConnectionDefinitions = undefined
+      conn.registered = new Set(provided)
+      conn.scopeDefinitions = provided
+      definitionsByScope.set(key, provided)
+      conn.status = { state: 'connected', toolCount: provided.length, connectedAt: Date.now() + number }
+    }
+    return instance
+  }
+  class FakeMcpClientHost {
+    private readonly control: IsolatedControl
+    constructor(ctx: unknown) {
+      const control = ctx as IsolatedControl | undefined
+      if (control?.__isolatedHost !== 'mcpClientHost' || control.__scopeKey === undefined) {
+        throw new Error('service "mcpClientHost" has been registered at <root>')
+      }
+      this.control = control
+      hostContexts.push(ctx)
+    }
+    validate(input: unknown, path: readonly string[]) {
+      validateCalls.push({ input, path: [...path] })
+      return { ...(input as Record<string, unknown>) }
+    }
+    mount(config: unknown) {
+      return mountConnection(config as Record<string, unknown>, this.control.__scopeKey as object)
+    }
+  }
+  const fakeClient = { McpClientHost: FakeMcpClientHost }
   const scopeModule = {
-    createScope: (_ctx: unknown, key: unknown) => {
+    createScope: (hostCtx: unknown, key: unknown) => {
       const keyObject = key as object
-      return {
-        ctx: {
-          systemPrompt: {
-            assemble: async (context?: { scope?: unknown }) => {
-              assembleCalls.push(context ?? {})
-              const value = instructionsValue
-              if (value instanceof Error) throw value
-              if (value === undefined || value === '') return { sections: [] }
-              return {
-                sections: [
-                  { name: 'other:section', text: 'decoy' },
-                  { name: 'mcp:codegraph', text: '\n  ' + value + '  \n' },
-                ],
-              }
-            },
-          },
-          plugin: (_client: unknown, config: Record<string, unknown>) => {
-            const connection = ++connectionCount
-            mounts.push({ config, key: keyObject })
-            const base = privateDefinitions(connection, execute)
-            const provided = nextConnectionDefinitions?.(connection, base) ?? base
-            nextConnectionDefinitions = undefined
-            definitionsByScope.set(keyObject, provided)
-            const fiber = Object.assign(Promise.resolve(), {
-              dispose: () => {
-                fiberDisposed.push(connection)
-                return Promise.resolve()
-              },
-            })
-            return fiber
+      createScopeCalls.push({ ctx: hostCtx, key: keyObject })
+      const scopeCtx: Record<string, unknown> = {
+        systemPrompt: {
+          assemble: async (context?: { scope?: unknown }) => {
+            assembleCalls.push(context ?? {})
+            const value = instructionsValue
+            if (value instanceof Error) throw value
+            if (value === undefined || value === '') return { sections: [] }
+            return {
+              sections: [
+                { name: 'other:section', text: 'decoy' },
+                { name: 'mcp:codegraph', text: '\n  ' + value + '  \n' },
+              ],
+            }
           },
         },
+        isolate: function isolate(this: Record<string, unknown>, name: string) {
+          isolates.push({ key: keyObject, name })
+          void this
+          return { __isolatedHost: name, __scopeKey: keyObject }
+        },
+      }
+      return {
+        ctx: scopeCtx,
         dispose: () => {
+          scopeDisposed.push(keyObject)
+          return Promise.resolve()
+        },
+        rawDispose: () => {
           scopeDisposed.push(keyObject)
           return Promise.resolve()
         },
@@ -206,15 +334,17 @@ function makeHarness(options: HarnessOptions = {}) {
       return fakeClient
     }),
     loadScope: options.loadScope ?? (async () => scopeModule),
-    getTools: () => toolsService,
+    getTools: () => (toolsAvailable ? toolsService : undefined),
     serverName: 'codegraph',
     command: 'codegraph',
-    // 大多数用例没有旧 root 工具冲突，默认不等待。
     conflictWaitMs: options.conflictWaitMs ?? 0,
     ...(options.retryDelaysMs === 'default'
       ? {}
       : { retryDelaysMs: options.retryDelaysMs ?? [] }),
     ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+    ...(options.toolCallTimeoutMs === undefined ? {} : { toolCallTimeoutMs: options.toolCallTimeoutMs }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.afterAcquire === undefined ? {} : { afterAcquire: options.afterAcquire }),
     ...(options.useDefaultNeutral === true
       ? {}
       : { neutralCwd: options.neutralCwd ?? sharedNeutral }),
@@ -226,6 +356,10 @@ function makeHarness(options: HarnessOptions = {}) {
       projectPaths.push(projectPath)
       options.onProjectPath?.(projectPath)
     },
+    onStateChange: () => {
+      stateChangeCount += 1
+      options.onStateChange?.()
+    },
     ...(options.beforeCall === undefined ? {} : { beforeCall: options.beforeCall }),
   }
   const bridge = createBridge(deps)
@@ -233,8 +367,13 @@ function makeHarness(options: HarnessOptions = {}) {
   return {
     bridge,
     mounts,
+    connections,
     fiberDisposed,
     scopeDisposed,
+    isolates,
+    createScopeCalls,
+    hostContexts,
+    validateCalls,
     upstreamExecuteCalls,
     registerCalls,
     rootTools,
@@ -247,15 +386,45 @@ function makeHarness(options: HarnessOptions = {}) {
     rootOrderCalls,
     assembleCalls,
     emit,
+    emitStatus,
     setInstructions: (next: string | Error | undefined) => { instructionsValue = next },
     failNextClientLoads: (count: number) => { clientLoadFailures += count },
-    setDefinitions: (key: object, definitions: ToolDefinitionLike[]) => { definitionsByScope.set(key, definitions) },
+    failNextActivations: (count: number, result: McpCloseResult = { closeConfirmed: true }) => {
+      for (let i = 0; i < count; i += 1) activationFailures.push(result)
+    },
+    setDisposeResult: (connectionNumber: number, result: McpCloseResult | undefined) => {
+      const conn = connections[connectionNumber - 1]
+      if (conn === undefined) throw new Error('unknown connection #' + connectionNumber)
+      conn.disposeResult = result
+    },
+    holdDispose: (connectionNumber: number) => {
+      const conn = connections[connectionNumber - 1]
+      if (conn === undefined) throw new Error('unknown connection #' + connectionNumber)
+      const started = deferred()
+      const gate = deferred()
+      disposeGates.set(connectionNumber, { started, gate })
+      return { started: started.promise, release: () => gate.resolve() }
+    },
+    setDefinitions: (
+      key: object,
+      definitions: ToolDefinitionLike[],
+      registered: boolean | ToolDefinitionLike[] = true,
+    ) => {
+      definitionsByScope.set(key, definitions)
+      const conn = connections.find((candidate) => candidate.key === key)
+      if (conn === undefined) throw new Error('unknown scope key')
+      conn.scopeDefinitions = definitions
+      conn.registered = registered === false ? new Set() : registered === true ? new Set(definitions) : new Set(registered)
+    },
     setNextConnectionDefinitions: (
       factory: (connection: number, base: ToolDefinitionLike[]) => ToolDefinitionLike[],
     ) => { nextConnectionDefinitions = factory },
+    stateChangeCount: () => stateChangeCount,
+    setToolsAvailable: (available: boolean) => { toolsAvailable = available },
+    activeMounts: () => activeMounts,
+    maxActiveMounts: () => maxActiveMounts,
   }
 }
-
 describe('桥接层纯函数', () => {
   it('把 projectPath 改成必填，并去掉「省略即默认项目」的残留说明', () => {
     const prepared = prepareBridgeDefinition({
@@ -319,6 +488,8 @@ describe('桥接层纯函数', () => {
     const text = decorated.content[2]?.text as string
     expect(text.startsWith('footer\n\n> If the returned file paths are not the ones you need')).toBe(true)
     expect(text).toContain('`projectPath`')
+    expect(text).toContain('not a directory filter')
+    expect(text).toContain('auto-init applies only when enabled')
     expect(text).toContain('`query`')
     expect(text).toContain('src/foo/bar.ts')
     expect(original.content[2]?.text).toBe('footer')
@@ -344,13 +515,31 @@ describe('单例桥接层', () => {
     await flush()
 
     expect(h.mounts).toHaveLength(1)
+    expect(h.createScopeCalls).toHaveLength(1)
+    expect(h.createScopeCalls[0]?.key).toBe(h.mounts[0]?.key)
+    expect(h.isolates).toEqual([{ key: h.mounts[0]?.key, name: 'mcpClientHost' }])
+    expect(h.hostContexts).toHaveLength(1)
+    expect(h.hostContexts[0]).not.toBe(h.createScopeCalls[0]?.ctx)
+    expect(h.validateCalls).toHaveLength(1)
+    expect(h.validateCalls[0]?.path).toEqual(['codegraph', 'mcp'])
     expect(h.mounts[0]?.config.cwd).toBe(sharedNeutral)
     expect(h.mounts[0]?.config.args).toEqual(['serve', '--mcp'])
     expect(h.mounts[0]?.config.env).toMatchObject({
       CODEGRAPH_NO_DAEMON: '1',
       CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS: '0',
     })
+    expect(h.mounts[0]?.config).toMatchObject({
+      transport: 'stdio',
+      serverName: 'codegraph',
+      command: 'codegraph',
+      toolCallTimeoutMs: DEFAULT_TOOL_CALL_TIMEOUT_MS,
+      startupTimeoutMs: 30_000,
+      failOnStartupError: true,
+    })
     expect(h.bridge.status().state).toBe('ready')
+    expect(h.bridge.status().upstreamState).toBe('connected')
+    expect(h.bridge.status().maintenanceBlocked).toBeUndefined()
+    expect(h.bridge.status().recoveryError).toBeUndefined()
     expect(h.bridge.status().registeredTools).toBe(1)
     expect([...h.rootTools.keys()]).toEqual(['mcp__codegraph__codegraph_explore'])
     expect(h.registerCalls).toHaveLength(1)
@@ -555,23 +744,32 @@ describe('单例桥接层', () => {
     }
   })
 
-  it('维护重开失败进入 failed 后，再次 start() 可恢复 ready 并保留 root 代理', async () => {
+  it('写成功但重开失败返回 work 值并进入 failed，再次 start() 可恢复 ready 并保留 root 代理', async () => {
     const h = makeHarness()
     await h.bridge.start()
     const tool = h.rootTool()
     h.failNextClientLoads(1)
-    await expect(h.bridge.runMaintenance(async () => 'work-ok')).rejects.toThrow(/client load failed/)
-    expect(h.bridge.status().state).toBe('failed')
+    await expect(h.bridge.runMaintenance(async () => 'work-ok')).resolves.toBe('work-ok')
+    const failed = h.bridge.status()
+    expect(failed.state).toBe('failed')
+    expect(failed.error).toMatch(/client load failed/)
+    expect(failed.recoveryError).toMatch(/client load failed/)
+    expect(failed.maintenanceBlocked).toBeUndefined()
+    expect(failed.tools).toEqual([])
+    expect(failed.upstreamState).toBeUndefined()
     expect(h.rootTool()).toBe(tool)
     expect(h.rootTools.size).toBe(1)
 
     await h.bridge.start()
-    expect(h.bridge.status().state).toBe('ready')
+    const ready = h.bridge.status()
+    expect(ready.state).toBe('ready')
+    expect(ready.error).toBeUndefined()
+    expect(ready.recoveryError).toBeUndefined()
+    expect(ready.upstreamState).toBe('connected')
     expect(h.rootTool()).toBe(tool)
     await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {}))).resolves.toMatch(/^result:/)
     await h.bridge.stop()
   })
-
   it('上游重启保持 root 工具不变，重启后才用新连接', async () => {
     const h = makeHarness()
     await h.bridge.start()
@@ -582,8 +780,10 @@ describe('单例桥接层', () => {
     await flush()
 
     expect(h.mounts).toHaveLength(2)
+    expect(h.mounts[0]?.key).toEqual({ root: 'codegraph-bridge' })
+    expect(h.mounts[0]?.key).not.toBe(h.mounts[1]?.key)
     expect(h.fiberDisposed).toEqual([1])
-    expect(h.scopeDisposed).toHaveLength(1)
+    expect(h.scopeDisposed).toEqual([h.mounts[0]?.key])
     expect(h.registerCalls).toHaveLength(registrationsBefore)
     expect(h.rootTool()).toBe(rootBefore)
     expect(h.rootTools.size).toBe(1)
@@ -643,6 +843,33 @@ describe('单例桥接层', () => {
     expect(h.registerCalls).toHaveLength(1)
     expect(h.rootTool()).toBe(tool)
     expect(order).toEqual(['first-start', 'first-end', 'work-start', 'work-end', 'second-start'])
+    await h.bridge.stop()
+  })
+
+  it('维护窗口未结束前调用仍运行 beforeCall 并在 gate 排队，重开成功后放行', async () => {
+    const workStarted = deferred()
+    const releaseWork = deferred()
+    const beforePaths: string[] = []
+    const h = makeHarness({
+      beforeCall: async ({ projectPath }) => { beforePaths.push(projectPath) },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const maintenance = h.bridge.runMaintenance(async () => {
+      workStarted.resolve()
+      await releaseWork.promise
+      return 'work'
+    })
+    await workStarted.promise
+    const queued = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/queued' }, {}))
+    await flush()
+    expect(beforePaths).toEqual(['/queued'])
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+    expect(h.bridge.status().state).toBe('restarting')
+    releaseWork.resolve()
+    await expect(maintenance).resolves.toBe('work')
+    await expect(queued).resolves.toBe('result:2:/queued')
+    expect(h.upstreamExecuteCalls).toHaveLength(1)
     await h.bridge.stop()
   })
 
@@ -780,6 +1007,37 @@ describe('单例桥接层', () => {
     expect(h.scopeDisposed).toHaveLength(1)
     expect(h.bridge.status().state).toBe('failed')
     await h.bridge.stop()
+  })
+
+  it('挂载成功后 tools 服务消失：销毁旧上游，重试不产生重叠上游', async () => {
+    let h!: ReturnType<typeof makeHarness>
+    const sleeps: number[] = []
+    h = makeHarness({
+      retryDelaysMs: [1],
+      onMount: (connection) => {
+        if (connection === 1) h.setToolsAvailable(false)
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        h.setToolsAvailable(true)
+      },
+    })
+    await h.bridge.start()
+    await flush()
+    expect(sleeps).toEqual([1])
+    expect(h.mounts).toHaveLength(2)
+    expect(h.fiberDisposed).toEqual([1])
+    expect(h.scopeDisposed).toEqual([h.mounts[0]?.key])
+    expect(h.activeMounts()).toBe(1)
+    expect(h.maxActiveMounts()).toBe(1)
+    expect(h.bridge.status().state).toBe('ready')
+    expect(h.bridge.status().upstreamState).toBe('connected')
+    expect(h.rootTools.size).toBe(1)
+    expect(h.mounts[0]?.key).not.toBe(h.mounts[1]?.key)
+    await expect(Promise.resolve(h.rootTool()?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:2:/x')
+    await h.bridge.stop()
+    expect(h.activeMounts()).toBe(0)
   })
 
   it('root scope 存在同名旧工具时先等它卸载，再注册同名代理', async () => {
@@ -1136,7 +1394,7 @@ describe('bridge 启动与维护重开的有界重试', () => {
     await h.bridge.stop()
   })
 
-  it('维护重开耗尽重试后 failed：抛 reopen 错误，root 工具保持注册但无半开连接', async () => {
+  it('维护重开耗尽重试后：写结果保留、state failed + error/recoveryError，root 工具保持注册但无半开连接', async () => {
     const sleeps: number[] = []
     const h = makeHarness({
       retryDelaysMs: [1, 2, 3],
@@ -1145,13 +1403,15 @@ describe('bridge 启动与维护重开的有界重试', () => {
     await h.bridge.start()
     const rootTool = h.rootTool()
     h.failNextClientLoads(4)
-    await expect(h.bridge.runMaintenance(async () => 'work-ok')).rejects.toThrow(/已尝试 4 次/)
+    await expect(h.bridge.runMaintenance(async () => 'work-ok')).resolves.toBe('work-ok')
 
     expect(sleeps).toEqual([1, 2, 3])
     const status = h.bridge.status()
     expect(status.state).toBe('failed')
     expect(status.error).toContain('已尝试 4 次')
     expect(status.error).toContain('client load failed')
+    expect(status.recoveryError).toBe(status.error)
+    expect(status.maintenanceBlocked).toBeUndefined()
     expect(status.tools).toEqual([])
     expect(h.rootTool()).toBe(rootTool)
     expect(h.rootTools.size).toBe(1)
@@ -1160,7 +1420,7 @@ describe('bridge 启动与维护重开的有界重试', () => {
     expect(h.rootTools.size).toBe(0)
   })
 
-  it('维护 work 失败且重开也失败时优先抛 work 错误，同时把 reopen 错误留在 lastError', async () => {
+  it('维护 work 失败且重开也失败时优先抛 work 错误，同时把 reopen 错误留在 error/recoveryError', async () => {
     const sleeps: number[] = []
     const h = makeHarness({
       retryDelaysMs: [1, 2],
@@ -1175,9 +1435,25 @@ describe('bridge 启动与维护重开的有界重试', () => {
     expect(h.bridge.status().state).toBe('failed')
     expect(h.bridge.status().error).toContain('已尝试 3 次')
     expect(h.bridge.status().error).toContain('client load failed')
+    expect(h.bridge.status().recoveryError).toBe(h.bridge.status().error)
+    expect(h.bridge.status().maintenanceBlocked).toBeUndefined()
     await h.bridge.stop()
   })
 
+  it('维护 work 失败但重开成功：抛 work 错误、state 回到 ready 且清除 error/recoveryError', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    await expect(h.bridge.runMaintenance(async () => { throw new Error('work exploded') }))
+      .rejects.toThrow(/work exploded/)
+    const status = h.bridge.status()
+    expect(status.state).toBe('ready')
+    expect(status.error).toBeUndefined()
+    expect(status.recoveryError).toBeUndefined()
+    expect(status.upstreamState).toBe('connected')
+    const tool = h.rootTool()
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {}))).resolves.toMatch(/^result:/)
+    await h.bridge.stop()
+  })
   it('stop 取消维护重开的重试等待，随后清理 root 工具与 instructions section', async () => {
     const sleepStarted = deferred()
     let sleepCalls = 0
@@ -1206,5 +1482,689 @@ describe('bridge 启动与维护重开的有界重试', () => {
     expect(h.rootTools.size).toBe(0)
     expect(h.rootPromptSections.size).toBe(0)
     expect(h.bridge.status().registeredTools).toBe(0)
+  })
+})
+describe('官方 McpClientHost 状态映射、重连耗尽与关闭确认', () => {
+  it('toolCallTimeoutMs：显式正值透传，超过上限 clamp，0/负/NaN 回退 600000', async () => {
+    const cases: Array<[number | undefined, number]> = [
+      [120_000, 120_000],
+      [5_000_000_000, MAX_TOOL_CALL_TIMEOUT_MS],
+      [0, DEFAULT_TOOL_CALL_TIMEOUT_MS],
+      [-5, DEFAULT_TOOL_CALL_TIMEOUT_MS],
+      [Number.NaN, DEFAULT_TOOL_CALL_TIMEOUT_MS],
+      [undefined, DEFAULT_TOOL_CALL_TIMEOUT_MS],
+    ]
+    for (const [configured, expected] of cases) {
+      const h = makeHarness(configured === undefined ? {} : { toolCallTimeoutMs: configured })
+      await h.bridge.start()
+      expect(h.mounts[0]?.config.toolCallTimeoutMs, String(configured)).toBe(expected)
+      await h.bridge.stop()
+    }
+  })
+
+  it('额外 env 合并且保留 catch-up gate 0 / 禁用 daemon', async () => {
+    const h = makeHarness({ env: { CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS: '0', EXTRA: '1' } })
+    await h.bridge.start()
+    expect(h.mounts[0]?.config.env).toMatchObject({
+      CODEGRAPH_NO_DAEMON: '1',
+      CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS: '0',
+      EXTRA: '1',
+    })
+    await h.bridge.stop()
+  })
+
+  it('官方 reconnecting/connecting → restarting；connected → ready（刷新新定义）；期间代理不调用旧定义', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+    const key = h.mounts[0]!.key
+    const before = h.stateChangeCount()
+
+    h.emitStatus(1, {
+      state: 'reconnecting',
+      attempt: 1,
+      maxAttempts: 10,
+      nextRetryAtMs: Date.now() + 500,
+      lastError: 'connection closed',
+    })
+    let status = h.bridge.status()
+    expect(status.state).toBe('restarting')
+    expect(status.upstreamState).toBe('reconnecting')
+    expect(status.error).toContain('connection closed')
+    expect(status.maintenanceBlocked).toBeUndefined()
+    expect(h.stateChangeCount()).toBeGreaterThan(before)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .rejects.toThrow(/not ready|暂不可用/)
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+
+    h.emitStatus(1, { state: 'connecting', attempt: 1 })
+    status = h.bridge.status()
+    expect(status.state).toBe('restarting')
+    expect(status.upstreamState).toBe('connecting')
+
+    const replacement = privateDefinitions(2, async () => 'reconnected-definition')
+    h.setDefinitions(key, replacement)
+    h.emitStatus(1, { state: 'connected', toolCount: replacement.length, connectedAt: 12_345 })
+    status = h.bridge.status()
+    expect(status.state).toBe('ready')
+    expect(status.upstreamState).toBe('connected')
+    expect(status.error).toBeUndefined()
+    expect(status.startedAt).toBe(12_345)
+    expect(h.rootTool()).toBe(rootTool)
+    expect(h.registerCalls).toHaveLength(1)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('reconnected-definition')
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+    await h.bridge.stop()
+  })
+
+  it('gave-up：failed + maintenanceBlocked + 清空 tools，调用快速失败，start() 确认关闭旧句柄后恢复', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+    const oldCount = h.upstreamExecuteCalls.length
+    h.emitStatus(1, { state: 'failed', reason: 'gave-up', lastError: 'server died' })
+    const failed = h.bridge.status()
+    expect(failed.state).toBe('failed')
+    expect(failed.upstreamState).toBe('failed')
+    expect(failed.maintenanceBlocked).toBe(true)
+    expect(failed.tools).toEqual([])
+    expect(failed.error).toContain('重连耗尽')
+    expect(failed.error).toContain('server died')
+    expect(failed.recoveryError).toContain('重连耗尽')
+    expect(failed.registeredTools).toBe(1)
+    expect(h.rootTool()).toBe(rootTool)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .rejects.toThrow(/重连耗尽|restart\/start|暂不可用/)
+    expect(h.upstreamExecuteCalls).toHaveLength(oldCount)
+
+    await h.bridge.start()
+    const ready = h.bridge.status()
+    expect(ready.state).toBe('ready')
+    expect(ready.upstreamState).toBe('connected')
+    expect(ready.maintenanceBlocked).toBeUndefined()
+    expect(ready.error).toBeUndefined()
+    expect(ready.recoveryError).toBeUndefined()
+    expect(h.fiberDisposed).toEqual([1])
+    expect(h.scopeDisposed).toHaveLength(1)
+    expect(h.mounts).toHaveLength(2)
+    expect(h.mounts[0]?.key).not.toBe(h.mounts[1]?.key)
+    expect(h.scopeDisposed).toEqual([h.mounts[0]?.key])
+    expect(h.rootTool()).toBe(rootTool)
+    expect(h.registerCalls).toHaveLength(1)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:2:/x')
+    expect(h.upstreamExecuteCalls.at(-1)).toMatchObject({ connection: 2 })
+    await h.bridge.stop()
+  })
+
+  it('永久 failed（gave-up）在 beforeCall 前快速失败，不触发自动写入；start 恢复后正常执行', async () => {
+    const beforePaths: string[] = []
+    const h = makeHarness({
+      beforeCall: async ({ projectPath }) => { beforePaths.push(projectPath) },
+    })
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+    h.emitStatus(1, { state: 'failed', reason: 'gave-up', lastError: 'server died' })
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/blocked' }, {})))
+      .rejects.toThrow(/重连耗尽|暂不可用/)
+    expect(beforePaths).toEqual([])
+    expect(h.projectPaths).toEqual([])
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+    expect(h.rootTool()).toBe(rootTool)
+
+    await h.bridge.start()
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/after' }, {})))
+      .resolves.toBe('result:2:/after')
+    expect(beforePaths).toEqual(['/after'])
+    expect(h.projectPaths).toEqual(['/after'])
+    await h.bridge.stop()
+  })
+
+  it('restart() 可从 gave-up 恢复：确认关闭旧句柄后重开，root 代理不变', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+    h.emitStatus(1, { state: 'failed', reason: 'gave-up', lastError: 'server died' })
+    await h.bridge.restart()
+    expect(h.bridge.status().state).toBe('ready')
+    expect(h.bridge.status().upstreamState).toBe('connected')
+    expect(h.mounts).toHaveLength(2)
+    expect(h.fiberDisposed).toEqual([1])
+    expect(h.rootTool()).toBe(rootTool)
+    expect(h.registerCalls).toHaveLength(1)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:2:/x')
+    await h.bridge.stop()
+  })
+
+  it('显式 restart 重开失败必须 reject（ready 与 gave-up 分支），不能沿用 runMaintenance 的宽容语义', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+
+    h.failNextClientLoads(1)
+    await expect(h.bridge.restart()).rejects.toThrow(/client load failed/)
+    let status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.error).toMatch(/client load failed/)
+    expect(status.recoveryError).toBe(status.error)
+    expect(status.maintenanceBlocked).toBeUndefined()
+    expect(status.tools).toEqual([])
+    expect(h.rootTool()).toBe(rootTool)
+    expect(h.registerCalls).toHaveLength(1)
+
+    await h.bridge.start()
+    expect(h.bridge.status().state).toBe('ready')
+    h.emitStatus(2, { state: 'failed', reason: 'gave-up', lastError: 'gone again' })
+    h.failNextClientLoads(1)
+    await expect(h.bridge.restart()).rejects.toThrow(/client load failed/)
+    status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.error).toMatch(/client load failed/)
+    expect(status.recoveryError).toBe(status.error)
+    expect(status.maintenanceBlocked).toBeUndefined()
+    expect(h.rootTool()).toBe(rootTool)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .rejects.toThrow(/暂不可用|重连耗尽/)
+
+    await h.bridge.start()
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:3:/x')
+    await h.bridge.stop()
+  })
+
+  it('reconnect-disabled 映射为 failed 并可 start 恢复', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    h.emitStatus(1, { state: 'failed', reason: 'reconnect-disabled', lastError: 'connection lost' })
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.bridge.status().maintenanceBlocked).toBe(true)
+    expect(h.bridge.status().error).toContain('reconnect-disabled')
+    expect(h.bridge.status().error).toContain('connection lost')
+    await h.bridge.start()
+    expect(h.bridge.status().state).toBe('ready')
+    expect(h.mounts).toHaveLength(2)
+    await h.bridge.stop()
+  })
+
+  it('官方 unclosed-generation：进入粘性阻断，不替换/不重写，scope 保留', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    h.setDisposeResult(1, { closeConfirmed: false, cleanupError: 'cleanup stuck' })
+    h.emitStatus(1, { state: 'failed', reason: 'unclosed-generation', lastError: 'cleanup stalled' })
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.maintenanceBlocked).toBe(true)
+    expect(status.error).toContain('unclosed-generation')
+    expect(status.error).toContain('重载插件')
+    await expect(h.bridge.start()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(1)
+    await expect(h.bridge.runMaintenance(async () => 'never')).rejects.toThrow(/已阻断|关闭未确认/)
+    await h.bridge.stop()
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.bridge.status().maintenanceBlocked).toBe(true)
+    expect(h.scopeDisposed).toHaveLength(0)
+    expect(h.rootTools.size).toBe(0)
+    expect(h.rootPromptSections.size).toBe(0)
+  })
+})
+
+describe('未确认关闭、清理失败与竞态', () => {
+  it('stop 时 !closeConfirmed：state failed + maintenanceBlocked，保留 scope/neutral，阻止后续 start 与写入', async () => {
+    const h = makeHarness({ useDefaultNeutral: true, instructions: 'instructions before stop' })
+    await h.bridge.start()
+    const neutral = h.bridge.status().neutralCwd
+    h.setDisposeResult(1, { closeConfirmed: false, cleanupError: 'transport hung' })
+    await h.bridge.stop()
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.maintenanceBlocked).toBe(true)
+    expect(status.error).toContain('关闭未确认')
+    expect(status.error).toContain('transport closure unconfirmed')
+    expect(status.error).toContain('transport hung')
+    expect(status.recoveryError).toContain('transport hung')
+    expect(status.registeredTools).toBe(0)
+    expect(status.startedAt).toBeUndefined()
+    expect(h.rootTools.size).toBe(0)
+    expect(h.rootPromptSections.size).toBe(0)
+    expect(h.scopeDisposed).toHaveLength(0)
+    expect(existsSync(neutral!)).toBe(true)
+    await expect(h.bridge.start()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(1)
+    await expect(h.bridge.runMaintenance(async () => 'never')).rejects.toThrow(/已阻断|关闭未确认/)
+    await h.bridge.stop()
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.scopeDisposed).toHaveLength(0)
+  })
+
+  it('stop 时 closeConfirmed=true 但 cleanupError：同样粘性阻断且不释放 scope', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    h.setDisposeResult(1, { closeConfirmed: true, cleanupError: 'scope cleanup timeout' })
+    await h.bridge.stop()
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.bridge.status().maintenanceBlocked).toBe(true)
+    expect(h.bridge.status().error).toContain('cleanup failed: scope cleanup timeout')
+    expect(h.scopeDisposed).toHaveLength(0)
+    await expect(h.bridge.restart()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(1)
+  })
+
+  it('运行中 dispose 返回 undefined：按关闭未确认处理，stop 后 failed + maintenanceBlocked 并保留 scope', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    h.setDisposeResult(1, undefined)
+    await h.bridge.stop()
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.maintenanceBlocked).toBe(true)
+    expect(status.error).toContain('关闭未确认')
+    expect(status.error).toContain('dispose returned no close result after activation')
+    expect(status.recoveryError).toContain('dispose returned no close result after activation')
+    expect(h.scopeDisposed).toHaveLength(0)
+    expect(h.rootTools.size).toBe(0)
+    await expect(h.bridge.start()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(1)
+  })
+
+  it('维护开始时旧连接关闭未确认：拒绝且不执行 work，阻断后续写入/替换', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+    h.setDisposeResult(1, { closeConfirmed: false })
+    let workCalls = 0
+    await expect(h.bridge.runMaintenance(async () => { workCalls += 1; return 'nope' }))
+      .rejects.toThrow(/关闭未确认/)
+    expect(workCalls).toBe(0)
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.maintenanceBlocked).toBe(true)
+    expect(status.recoveryError).toBeDefined()
+    expect(h.rootTool()).toBe(rootTool)
+    expect(h.scopeDisposed).toHaveLength(0)
+    await expect(h.bridge.start()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(1)
+    await h.bridge.stop()
+    expect(h.bridge.status().state).toBe('failed')
+  })
+
+  it('启动重试失败路径上的未确认关闭：立即粘性阻断、不再重试', async () => {
+    const sleeps: number[] = []
+    const h = makeHarness({
+      retryDelaysMs: [5, 10],
+      sleep: async (ms) => { sleeps.push(ms) },
+    })
+    h.failNextActivations(1, { closeConfirmed: false, cleanupError: 'dispose failed' })
+    await expect(h.bridge.start()).rejects.toThrow(/关闭未确认/)
+    expect(sleeps).toEqual([])
+    expect(h.mounts).toHaveLength(1)
+    expect(h.fiberDisposed).toEqual([1])
+    expect(h.scopeDisposed).toHaveLength(0)
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.maintenanceBlocked).toBe(true)
+    expect(status.error).toContain('dispose failed')
+    expect(status.error).toContain('已尝试 1 次')
+    expect(status.recoveryError).toContain('dispose failed')
+    expect(h.rootTools.size).toBe(0)
+    await expect(h.bridge.start()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(1)
+    await h.bridge.stop()
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.scopeDisposed).toHaveLength(0)
+  })
+
+  it('维护重开的重试失败路径上的未确认关闭：保留 work 结果，state failed + recoveryError，保持粘性', async () => {
+    const sleeps: number[] = []
+    const h = makeHarness({
+      retryDelaysMs: [1, 2, 3],
+      sleep: async (ms) => { sleeps.push(ms) },
+    })
+    await h.bridge.start()
+    const rootTool = h.rootTool()
+    h.failNextActivations(1, { closeConfirmed: false, cleanupError: 'reopen dispose failed' })
+    await expect(h.bridge.runMaintenance(async () => 'work-done')).resolves.toBe('work-done')
+    expect(sleeps).toEqual([])
+    expect(h.mounts).toHaveLength(2)
+    expect(h.scopeDisposed).toHaveLength(1)
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.maintenanceBlocked).toBe(true)
+    expect(status.error).toContain('已尝试 1 次')
+    expect(status.error).toContain('reopen dispose failed')
+    expect(status.recoveryError).toBe(status.error)
+    expect(h.rootTool()).toBe(rootTool)
+    await expect(Promise.resolve(rootTool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .rejects.toThrow(/已阻断|关闭未确认/)
+    await expect(h.bridge.start()).rejects.toThrow(/已阻断|关闭未确认/)
+    expect(h.mounts).toHaveLength(2)
+    await h.bridge.stop()
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.scopeDisposed).toHaveLength(1)
+  })
+
+  it('维护重开干净失败后 start() 可恢复并清除 recoveryError', async () => {
+    const h = makeHarness({ retryDelaysMs: [1], sleep: async () => {} })
+    await h.bridge.start()
+    h.failNextClientLoads(2)
+    await expect(h.bridge.runMaintenance(async () => 'work-ok')).resolves.toBe('work-ok')
+    expect(h.bridge.status().state).toBe('failed')
+    expect(h.bridge.status().recoveryError).toContain('client load failed')
+    await h.bridge.start()
+    expect(h.bridge.status().state).toBe('ready')
+    expect(h.bridge.status().recoveryError).toBeUndefined()
+    expect(h.bridge.status().error).toBeUndefined()
+    expect(h.mounts).toHaveLength(2)
+    await h.bridge.stop()
+  })
+})
+
+describe('调用取消、afterAcquire 与 gate 清理', () => {
+  it('beforeCall/afterAcquire 收到同一 signal 与调用参数，afterAcquire 在 acquireCall 之后执行', async () => {
+    const order: string[] = []
+    const seen: Array<{ phase: string; signal?: AbortSignal; name: string; projectPath: string; args: Record<string, unknown> }> = []
+    const holdWork = deferred()
+    const h = makeHarness({
+      onProjectPath: () => { order.push('onProjectPath') },
+      beforeCall: async (call) => {
+        order.push('beforeCall')
+        seen.push({ phase: 'beforeCall', ...call })
+      },
+      afterAcquire: async (call) => {
+        order.push('afterAcquire')
+        seen.push({ phase: 'afterAcquire', ...call })
+      },
+      execute: async () => {
+        order.push('upstream')
+        return 'ok'
+      },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const controller = new AbortController()
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, { signal: controller.signal })))
+      .resolves.toBe('ok')
+    expect(order).toEqual(['onProjectPath', 'beforeCall', 'afterAcquire', 'upstream'])
+    expect(seen).toHaveLength(2)
+    for (const entry of seen) {
+      expect(entry.signal).toBe(controller.signal)
+      expect(entry.name).toBe('mcp__codegraph__codegraph_explore')
+      expect(entry.projectPath).toBe('/x')
+      expect(entry.args).toEqual({ query: 'q', projectPath: '/x' })
+    }
+
+    order.length = 0
+    seen.length = 0
+    const maintenance = h.bridge.runMaintenance(async () => {
+      order.push('work-start')
+      holdWork.resolve()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      order.push('work-end')
+    })
+    await holdWork.promise
+    const queued = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/y' }, { signal: controller.signal }))
+    await flush()
+    expect(order).toEqual(['work-start', 'onProjectPath', 'beforeCall'])
+    await maintenance
+    await expect(queued).resolves.toBe('ok')
+    expect(order).toEqual(['work-start', 'onProjectPath', 'beforeCall', 'work-end', 'afterAcquire', 'upstream'])
+    expect(seen.find((entry) => entry.phase === 'afterAcquire')?.signal).toBe(controller.signal)
+    await h.bridge.stop()
+  })
+
+  it('afterAcquire 抛错：不触达上游、释放 gate，后续调用可正常执行', async () => {
+    let afterCalls = 0
+    const h = makeHarness({
+      afterAcquire: () => {
+        afterCalls += 1
+        if (afterCalls === 1) throw new Error('target changed while queued')
+      },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .rejects.toThrow('target changed while queued')
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:1:/x')
+    expect(afterCalls).toBe(2)
+    expect(h.upstreamExecuteCalls).toHaveLength(1)
+    await h.bridge.stop()
+  })
+
+  it('取消 gate waiter：AbortError 立即拒绝并从等待队列移除，后续不触发幽灵上游调用', async () => {
+    const workStarted = deferred()
+    const releaseWork = deferred()
+    const afterAcquireCalls: string[] = []
+    const h = makeHarness({
+      afterAcquire: ({ projectPath }) => { afterAcquireCalls.push(projectPath) },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const maintenance = h.bridge.runMaintenance(async () => {
+      workStarted.resolve()
+      await releaseWork.promise
+    })
+    await workStarted.promise
+    const controller = new AbortController()
+    const queued = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, { signal: controller.signal }))
+    const outcome = queued.then(() => 'resolved', (error: unknown) => error)
+    await flush()
+    expect(afterAcquireCalls).toEqual([])
+    controller.abort()
+    const error = await outcome
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).name).toBe('AbortError')
+    releaseWork.resolve()
+    await maintenance
+    expect(afterAcquireCalls).toEqual([])
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+    expect(h.bridge.status().state).toBe('ready')
+    // 维护已重开，当前是第 2 条连接
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:2:/x')
+    expect(afterAcquireCalls).toEqual(['/x'])
+    expect(h.upstreamExecuteCalls).toHaveLength(1)
+    await h.bridge.stop()
+  })
+
+  it('已中止的 exec.signal 在 beforeCall 前拦截，不登记、不调用上游也不占用 gate', async () => {
+    const beforePaths: string[] = []
+    const h = makeHarness({
+      beforeCall: async ({ projectPath }) => { beforePaths.push(projectPath) },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const controller = new AbortController()
+    controller.abort()
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, { signal: controller.signal })))
+      .rejects.toMatchObject({ name: 'AbortError' })
+    expect(beforePaths).toEqual([])
+    expect(h.projectPaths).toEqual([])
+    expect(h.upstreamExecuteCalls).toHaveLength(0)
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:1:/x')
+    await h.bridge.stop()
+  })
+
+  it('runMaintenance 预取消的 signal：AbortError 且不执行 work、不改变状态', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const controller = new AbortController()
+    controller.abort()
+    let workCalled = false
+    await expect(h.bridge.runMaintenance(async () => { workCalled = true; return 'x' }, controller.signal))
+      .rejects.toMatchObject({ name: 'AbortError' })
+    expect(workCalled).toBe(false)
+    expect(h.bridge.status().state).toBe('ready')
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:1:/x')
+    await h.bridge.stop()
+  })
+
+  it('取消等待 gate idle 的维护：AbortError、不执行 work、恢复被暂停的 gate', async () => {
+    const firstStarted = deferred()
+    const releaseFirst = deferred()
+    const h = makeHarness({
+      execute: async (args) => {
+        if (args.projectPath === '/x') {
+          firstStarted.resolve()
+          await releaseFirst.promise
+          return 'first'
+        }
+        return 'second'
+      },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const first = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {}))
+    await firstStarted.promise
+    const controller = new AbortController()
+    let workCalled = false
+    const maintenance = h.bridge.runMaintenance(async () => { workCalled = true; return 'never' }, controller.signal)
+    const maintenanceOutcome = maintenance.then(() => 'resolved', (error: unknown) => error)
+    await flush()
+    const second = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/y' }, {}))
+    await flush()
+    controller.abort()
+    const error = await maintenanceOutcome
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).name).toBe('AbortError')
+    expect(workCalled).toBe(false)
+    releaseFirst.resolve()
+    await expect(first).resolves.toBe('first')
+    await expect(second).resolves.toBe('second')
+    expect(h.bridge.status().state).toBe('ready')
+    expect(h.upstreamExecuteCalls).toHaveLength(2)
+    await h.bridge.stop()
+  })
+
+  it('stop 在维护等待 gate idle 时入队：维护取消且不执行 work，stop 完成清理', async () => {
+    const firstStarted = deferred()
+    const releaseFirst = deferred()
+    const h = makeHarness({
+      execute: async (_args, _exec, connection) => {
+        if (connection === 1) {
+          firstStarted.resolve()
+          await releaseFirst.promise
+          return 'first'
+        }
+        return 'second'
+      },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const first = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {}))
+    await firstStarted.promise
+    let workCalled = false
+    const maintenance = h.bridge.runMaintenance(async () => { workCalled = true; return 'never' })
+    const maintenanceOutcome = maintenance.then(() => 'resolved', (error: unknown) => error)
+    await flush()
+    const stopPromise = h.bridge.stop()
+    releaseFirst.resolve()
+    await expect(first).resolves.toBe('first')
+    const error = await maintenanceOutcome
+    expect(String(error)).toMatch(/cancel/i)
+    await stopPromise
+    expect(workCalled).toBe(false)
+    expect(h.bridge.status().state).toBe('stopped')
+    expect(h.rootTool()).toBeUndefined()
+    expect(h.mounts).toHaveLength(1)
+    await h.bridge.stop()
+  })
+
+  it('await 旧连接 destroy 期间维护 signal 取消：不执行 work，重开上游并抛 AbortError，排队调用继续', async () => {
+    const beforePaths: string[] = []
+    const h = makeHarness({
+      beforeCall: async ({ projectPath }) => { beforePaths.push(projectPath) },
+    })
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const hold = h.holdDispose(1)
+    const controller = new AbortController()
+    let workCalled = 0
+    const maintenance = h.bridge.runMaintenance(async () => { workCalled += 1; return 'never' }, controller.signal)
+    const maintenanceOutcome = maintenance.then(() => 'resolved', (error: unknown) => error)
+    await hold.started
+    const queued = Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/queued' }, {}))
+    await flush()
+    expect(beforePaths).toEqual(['/queued'])
+    expect(h.bridge.status().state).toBe('restarting')
+    controller.abort()
+    hold.release()
+    const error = await maintenanceOutcome
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).name).toBe('AbortError')
+    expect(workCalled).toBe(0)
+    const status = h.bridge.status()
+    expect(status.state).toBe('ready')
+    expect(status.upstreamState).toBe('connected')
+    expect(status.error).toBeUndefined()
+    expect(status.recoveryError).toBeUndefined()
+    expect(h.mounts).toHaveLength(2)
+    expect(h.mounts[0]?.key).not.toBe(h.mounts[1]?.key)
+    expect(h.scopeDisposed).toEqual([h.mounts[0]?.key])
+    expect(h.rootTool()).toBe(tool)
+    await expect(queued).resolves.toBe('result:2:/queued')
+    expect(h.upstreamExecuteCalls).toHaveLength(1)
+    await h.bridge.stop()
+  })
+
+  it('await 旧连接 destroy 期间取消且重开失败：不执行 work，state failed + error/recoveryError', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const tool = h.rootTool()
+    const hold = h.holdDispose(1)
+    const controller = new AbortController()
+    let workCalled = 0
+    const maintenance = h.bridge.runMaintenance(async () => { workCalled += 1; return 'never' }, controller.signal)
+    const outcome = maintenance.then(() => 'resolved', (error: unknown) => error)
+    await hold.started
+    h.failNextClientLoads(1)
+    controller.abort()
+    hold.release()
+    const error = await outcome
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).name).toBe('AbortError')
+    expect(workCalled).toBe(0)
+    const status = h.bridge.status()
+    expect(status.state).toBe('failed')
+    expect(status.error).toMatch(/client load failed/)
+    expect(status.recoveryError).toBe(status.error)
+    expect(status.maintenanceBlocked).toBeUndefined()
+    expect(status.tools).toEqual([])
+    expect(h.mounts).toHaveLength(1)
+    expect(h.scopeDisposed).toEqual([h.mounts[0]?.key])
+    expect(h.rootTool()).toBe(tool)
+
+    await h.bridge.start()
+    expect(h.bridge.status().state).toBe('ready')
+    await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: '/x' }, {})))
+      .resolves.toBe('result:2:/x')
+    await h.bridge.stop()
+  })
+
+  it('await 旧连接 destroy 期间 stop 入队（epoch 变化）：维护不执行 work，stop 完成清理', async () => {
+    const h = makeHarness()
+    await h.bridge.start()
+    const hold = h.holdDispose(1)
+    let workCalled = 0
+    const maintenance = h.bridge.runMaintenance(async () => { workCalled += 1; return 'never' })
+    const outcome = maintenance.then(() => 'resolved', (error: unknown) => error)
+    await hold.started
+    const stopPromise = h.bridge.stop()
+    hold.release()
+    const error = await outcome
+    expect(String(error)).toMatch(/cancel/i)
+    expect(workCalled).toBe(0)
+    await stopPromise
+    expect(h.bridge.status().state).toBe('stopped')
+    expect(h.rootTools.size).toBe(0)
+    expect(h.rootPromptSections.size).toBe(0)
+    expect(h.scopeDisposed).toEqual([h.mounts[0]?.key])
+    expect(h.mounts).toHaveLength(1)
+    await h.bridge.stop()
   })
 })

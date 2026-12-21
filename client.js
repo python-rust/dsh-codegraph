@@ -56,26 +56,49 @@ window.__ModuleLoader__.load({
       const changes = status?.pendingChanges ?? status?.index?.pendingChanges
       return ['added', 'modified', 'removed'].reduce((total, key) => {
         const count = changes?.[key]
-        return Number.isSafeInteger(count) && count > 0 ? total + count : total
+        return typeof count === 'number' && Number.isFinite(count) && count > 0 ? total + count : total
       }, 0)
     }
 
-    /** 与后端 HEAD 维护一样，过期的索引需要重建，sync 不能修复它。 */
+    function indexStateOf(status) {
+      const meta = status.index && typeof status.index === 'object' ? status.index : {}
+      const state = meta.state ?? status.state
+      return typeof state === 'string' && state !== '' ? state : undefined
+    }
+
+    function repairCountsOf(status) {
+      const meta = status.index && typeof status.index === 'object' ? status.index : {}
+      return [meta.pendingRefs ?? status.pendingRefs, meta.filesNeedingReindex ?? status.filesNeedingReindex]
+        .filter((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+    }
+
+    /**
+     * 与宿主 src/index-policy.ts 的 assessIndexStatus 同口径（判定顺序也一致）：
+     *   - worktreeMismatch → boundary（边界问题，不触发重建）；
+     *   - busy：rebuildInProgress===true 或 index.state==='indexing'（截断索引也不当可写）；
+     *   - rebuild：staleReasons 非空（仅 CLI reindexRecommended / 提取器版本落后）；
+     *   - partial / failed → incomplete（保守：不自动重建、不自动 sync）；
+     *   - pendingRefs / filesNeedingReindex / pendingChanges → sync；
+     *   - 三个 pendingChanges 键显式为 0 → current；否则 unknown。
+     */
     function syncDecision(status) {
-      if (status?.initialized === false) return 'unindexed'
-      if (status?.initialized !== true) return 'unknown'
-      if (status.rebuildInProgress || (status.index?.state === 'indexing' && status.rebuildInProgress !== false)) return 'busy'
-      if (staleReasons(status).length || (status.index?.state && status.index.state !== 'complete')) return 'rebuild'
+      if (!status || typeof status !== 'object') return 'unknown'
+      if (status.initialized === false) return 'unindexed'
+      if (status.initialized !== true) return 'unknown'
+      if (worktreeMismatchFromStatus(status)) return 'boundary'
+      const state = indexStateOf(status)
+      if (status.rebuildInProgress === true || state === 'indexing') return 'busy'
+      if (staleReasons(status).length > 0) return 'rebuild'
+      if (state === 'partial' || state === 'failed') return 'incomplete'
       // 上游 sync 也能补齐中断的引用解析，以及语法恢复后仍缺少符号的文件。
-      const repairs = [status.index?.pendingRefs, status.index?.filesNeedingReindex]
-      if (pendingFiles(status) > 0 || repairs.some((n) => Number.isSafeInteger(n) && n > 0)) return 'sync'
+      if (pendingFiles(status) > 0 || repairCountsOf(status).length > 0) return 'sync'
       const pending = status.pendingChanges ?? status.index?.pendingChanges
       return ['added', 'modified', 'removed'].every((key) => pending?.[key] === 0) ? 'current' : 'unknown'
     }
 
     /** 每个项目写入前才读状态，避免整批预检后排队时变旧。失败只影响当前项目。 */
     const syncProjects = async (projects, { readStatus, sync, progress, signal }) => {
-      const result = { synced: 0, current: 0, skipped: [], failed: [] }
+      const result = { synced: 0, current: 0, skipped: [], failed: [], warnings: [] }
       const checked = new Set()
       for (const project of projects) {
         if (signal.aborted) break
@@ -88,7 +111,10 @@ window.__ModuleLoader__.load({
           const decision = syncDecision(status)
           if (decision === 'sync') {
             progress(project, 'syncing', checked.size)
-            await sync(project.path)
+            const response = await sync(project.path)
+            const warning = response && typeof response === 'object'
+              && typeof response.bridgeWarning === 'string' ? response.bridgeWarning.trim() : ''
+            if (warning !== '') result.warnings.push({ project, warning })
             result.synced++
           } else if (decision === 'current') {
             result.current++
@@ -104,12 +130,10 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * CG11：索引「可信吗」的判定。CLI 的 status --json 里躺着四个可用性字段
-     * （本机 1.6.0 实测）：index.reindexRecommended、index.builtWithVersion（对
-     * version）、builtWithExtractionVersion（对 currentExtractionVersion）、
-     * worktreeMismatch。CLI 明说「建议重建」时，卡片只报「● 已索引」而 MCP 继续给
-     * 旧提取器产出的图——这是最容易被当成「codegraph 结果不准」的那类状态。字段
-     * 位置随 CLI 版本可能有顶层 / 嵌套差异，两处都读。
+     * CG11：索引「可信吗」的判定。与宿主 index-policy 的 staleReasonsFromStatus 同口径：
+     * 只有 CLI reindexRecommended 与提取器版本落后需要全量重建。CLI 软件版本字符串不同
+     * 不再算过期（升级 CLI 不重建用户索引）；worktreeMismatch 是边界问题，交给
+     * worktreeBoundaryIssue 单独展示。字段位置随 CLI 版本可能有顶层 / 嵌套差异，两处都读。
      */
     /* ------------------------------------------------------------------ *
      * 文案：交给调用方（本文件不 import 目录）
@@ -135,6 +159,85 @@ window.__ModuleLoader__.load({
       return value === true || (value !== null && typeof value === 'object' && !Array.isArray(value))
     }
 
+    /** 取 worktreeMismatch 原始值（布尔或对象），无信号返回 null。 */
+    function worktreeMismatchValueOf(status) {
+      if (!status || typeof status !== 'object') return null
+      const meta = status.index && typeof status.index === 'object' ? status.index : {}
+      if (isWorktreeMismatchSignal(status.worktreeMismatch)) return status.worktreeMismatch
+      return isWorktreeMismatchSignal(meta.worktreeMismatch) ? meta.worktreeMismatch : null
+    }
+
+    /** CLI 报告索引与当前 worktree 不匹配（顶层或 index.* 均可）。 */
+    function worktreeMismatchFromStatus(status) {
+      return worktreeMismatchValueOf(status) !== null
+    }
+
+    /**
+     * worktreeMismatch 的边界问题文案（无此信号时返回 ''）。它不是重建建议：
+     * 宿主会按边界错误拒绝写入，界面只说明问题与正确动作。
+     */
+    function worktreeBoundaryIssue(status, t = identityT) {
+      if (!status || typeof status !== 'object') return ''
+      const raw = worktreeMismatchValueOf(status)
+      if (raw === null) return ''
+      const worktree = raw !== true && typeof raw.worktreeRoot === 'string' && raw.worktreeRoot !== '' ? raw.worktreeRoot : ''
+      const index = raw !== true && typeof raw.indexRoot === 'string' && raw.indexRoot !== '' ? raw.indexRoot : ''
+      return worktree !== '' && index !== ''
+        ? t('status.worktreeBoundaryPaths', { worktree, index })
+        : t('status.worktreeBoundary')
+    }
+
+    /**
+     * initialized:false 且带 worktreeMismatch 的真实响应（CLI 的 status 校验失败后本地降级）：
+     * 当前工作树没有自己的索引，不能按「借用了另一个工作树的索引」叙述，也不能说「索引已移除」；
+     * 只指向正确工作树的 Git 根，让用户在那里创建独立索引。
+     */
+    function worktreeUnindexedIssue(status, t = identityT) {
+      if (syncDecision(status) !== 'unindexed' || !worktreeMismatchFromStatus(status)) return ''
+      const raw = worktreeMismatchValueOf(status)
+      const worktree = raw !== true && raw !== null && typeof raw.worktreeRoot === 'string' && raw.worktreeRoot !== ''
+        ? raw.worktreeRoot
+        : ''
+      const index = raw !== true && raw !== null && typeof raw.indexRoot === 'string' && raw.indexRoot !== ''
+        ? raw.indexRoot
+        : ''
+      return worktree !== '' && index !== ''
+        ? t('status.worktreeInitPaths', { worktree, index })
+        : t('status.worktreeInit')
+    }
+
+    /** indexing / busy 或 partial / failed 的状态说明；不推荐任何自动重建动作。 */
+    function indexStateNotice(status, t = identityT) {
+      if (!status || typeof status !== 'object') return ''
+      const state = indexStateOf(status)
+      if (status.rebuildInProgress === true || state === 'indexing') return t('status.busyNotice')
+      if (state === 'partial' || state === 'failed') return t('status.incompleteNotice', { state })
+      return ''
+    }
+
+    /**
+     * 状态区**唯一**的提示：先由 syncDecision 决定展示哪一条，避免同时出现互相矛盾的建议。
+     * 例如 busy 即使带有 reindexRecommended 也只报正在索引；partial + reindexRecommended 按宿主
+     * 的 rebuild 展示重建提示，而不是「不会自动重建」的 incomplete 提示。
+     */
+    function indexStatusNotice(status, t = identityT) {
+      const decision = syncDecision(status)
+      if (decision === 'unindexed') return worktreeUnindexedIssue(status, t)
+      if (decision === 'boundary') return worktreeBoundaryIssue(status, t)
+      if (decision === 'busy') return t('status.busyNotice')
+      if (decision === 'rebuild') {
+        const reasons = staleReasons(status, t)
+        return reasons.length > 0
+          ? t('status.staleWarning', { reasons: reasons.join(t('list.separator')) })
+          : ''
+      }
+      if (decision === 'incomplete') {
+        const state = indexStateOf(status)
+        return state === undefined ? '' : t('status.incompleteNotice', { state })
+      }
+      return ''
+    }
+
     function staleReasons(status, t = identityT) {
       if (!status || typeof status !== 'object') return []
       const meta = status.index && typeof status.index === 'object' ? status.index : {}
@@ -142,17 +245,10 @@ window.__ModuleLoader__.load({
       if (status.reindexRecommended === true || meta.reindexRecommended === true) {
         reasons.push(t('status.reasonReindex'))
       }
-      const builtWith = meta.builtWithVersion ?? status.builtWithVersion
-      if (typeof builtWith === 'string' && builtWith !== '' && typeof status.version === 'string' && builtWith !== status.version) {
-        reasons.push(t('status.reasonBuiltWith', { built: builtWith, current: status.version }))
-      }
       const builtExtraction = meta.builtWithExtractionVersion ?? status.builtWithExtractionVersion
       const currentExtraction = meta.currentExtractionVersion ?? status.currentExtractionVersion
       if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number' && builtExtraction < currentExtraction) {
         reasons.push(t('status.reasonExtraction', { built: builtExtraction, current: currentExtraction }))
-      }
-      if (isWorktreeMismatchSignal(status.worktreeMismatch) || isWorktreeMismatchSignal(meta.worktreeMismatch)) {
-        reasons.push(t('status.reasonWorktree'))
       }
       return reasons
     }
@@ -1073,8 +1169,8 @@ window.__ModuleLoader__.load({
       'panel.refreshAria': '刷新索引状态',
       'panel.refreshingTitle': '正在读取索引状态…',
       'panel.refreshTitle': '重新读取 `codegraph status --json`，刷新本组的索引状态（不会重建索引）',
-      'panel.confirmInitTitle': '再点一次即在 {path} 里创建 .codegraph/ 并建立首次索引',
-      'panel.initTitle': 'codegraph index / sync 都要求项目先初始化过（干净目录会报 “CodeGraph not initialized”）。这个按钮在该目录跑一次 `codegraph init`。',
+      'panel.confirmInitTitle': '再点一次即创建 .codegraph/ 并建立首次索引（Git 仓库 / worktree 落在 Git 根，非 Git 目录落在当前目录；请求路径：{path}）',
+      'panel.initTitle': 'codegraph index / sync 都要求项目先初始化过（干净目录会报 “CodeGraph not initialized”）。这个按钮运行一次 `codegraph init`：Git 仓库 / worktree 落在其 Git 根，非 Git 目录落在当前目录。',
       'panel.syncTitle': 'codegraph sync：增量同步索引（只更新改动的部分；全量重建用右边的「重建索引」）',
       'panel.unlockTitle': 'codegraph unlock：清掉挡住索引的陈旧锁文件（索引被强杀后常见）。没锁时什么也不做',
       'panel.confirmUninitTitle': '再点一次即删除 {path} 的 .codegraph/（索引数据全部丢失，源文件不动）',
@@ -1127,7 +1223,7 @@ window.__ModuleLoader__.load({
       'check.mcpIntegration': '启用 MCP 桥接',
       'hint.queryButtons': '搜索 = 符号列表（可点进详情）· 探索 = 相关符号源码 + 调用链 · 上下文 = 为任务组装上下文 · 三者都用左侧关键词',
       'list.statusEmpty': '还没读取到索引状态。',
-      'list.noIndexHint': '该目录还没有索引：点下方「初始化索引」即可在本目录跑一次 `codegraph init`（只创建 .codegraph/，源文件不动；可用 `codegraph uninit` 撤销）。',
+      'list.noIndexHint': '该目录还没有索引：点下方「初始化索引」即可运行一次 `codegraph init`（只创建 .codegraph/，源文件不动；可用 `codegraph uninit` 撤销）。手动初始化在 Git 仓库 / worktree 的 Git 根创建索引，非 Git 目录落在当前目录；自动初始化只作用于 Git 仓库 / worktree（在 Git 根），非 Git 目录或关闭 autoIndex 时需手动初始化。',
       'list.noSymbols': '没有匹配的符号。换个关键词，或去掉「类型」过滤。',
       'list.noCallers': '没有调用者',
       'list.noCallees': '没有下游调用',
@@ -1140,9 +1236,13 @@ window.__ModuleLoader__.load({
       'list.separator': '；',
       'list.truncatedShown': '已显示前 {shown} 条，共 {total} 条',
       'status.reasonReindex': 'CLI 建议重建索引（reindexRecommended）',
-      'status.reasonBuiltWith': '索引由 CLI {built} 构建，当前 CLI 是 {current}',
       'status.reasonExtraction': '索引的提取器版本 {built} 已落后于当前的 {current}',
-      'status.reasonWorktree': '索引与当前 worktree 不匹配',
+      'status.worktreeBoundary': '⚠ 索引边界问题：当前 Git 工作树使用了另一个工作树的索引（worktreeMismatch）。不会触发重建，也不能靠 sync 修复；请在该工作树内单独初始化索引（codegraph init），或切回索引所属的工作树。',
+      'status.worktreeBoundaryPaths': '⚠ 索引边界问题：当前工作树 {worktree} 使用了工作树 {index} 的索引（worktreeMismatch）。不会触发重建，也不能靠 sync 修复；请在该工作树内单独初始化索引（codegraph init），或切回索引所属的工作树。',
+      'status.worktreeInit': '⚠ 当前工作树还没有自己的索引（worktreeMismatch）：不会借用或删除其他工作树的索引。请在当前工作树的 Git 根运行 codegraph init 创建独立索引。',
+      'status.worktreeInitPaths': '⚠ 当前工作树 {worktree} 还没有自己的索引（worktreeMismatch）：不会借用或删除工作树 {index} 的索引。请在 {worktree} 的 Git 根运行 codegraph init 创建独立索引。',
+      'status.busyNotice': '⏳ 索引状态为 indexing（可能正在建立，或上次运行被中断）：自动维护会暂时跳过，不会并发写盘。',
+      'status.incompleteNotice': '⚠ 上次索引运行未完整完成（状态：{state}）：自动维护不会自动同步或重建它，请确认原因后再手动处理。',
       'meta.adoptionNoRecords': '采纳率：本次宿主运行期间该项目还没有工具调用记录',
       'meta.adoptionNoDiscoveryCalls': '采纳率：还没有探索类调用（另 {other} 次其它工具，如 bash / edit）',
       'meta.adoptionNoDiscovery': '采纳率：还没有发现类调用（codegraph {codegraph} 次 / 读取 {file} 次；另 {other} 次其它工具）',
@@ -1166,7 +1266,7 @@ window.__ModuleLoader__.load({
       'status.cliTimeoutHint': '\n这次失败是「超时」而不是「命令不存在」：多半是宿主启动时机器繁忙（大量子进程并发 spawn，Windows 上常见；宿主会在超时后于 10s / 30s 各自动重试一次）。等机器空闲后点「重新探测」即可；若空闲时仍超时，再检查 command 路径与命令本身。',
       'status.probeReason': '实测原因：{error}',
       'status.probeAt': '\n上次探测：{time}',
-      'status.staleWarning': '⚠ 索引可能过期：{reasons}。MCP 工具此刻给的是旧提取器产出的图——点「重建索引」修复（实测此时 Sync 会报 Already up to date 且不解决问题）。',
+      'status.staleWarning': '⚠ 索引需要重建：{reasons}。这类信号只有全量重建能清除，Sync 修不了；可点「重建索引」（autoIndex 开启时宿主也会在维护窗口处理）。',
       'status.projectSeen': '{path}（{ago}见过，来自{via}）',
       'status.projectNotIndexed': '{path}：未索引，设为当前项目后可在卡片里初始化索引（{via}）',
       'meta.status': '状态',
@@ -1223,6 +1323,7 @@ window.__ModuleLoader__.load({
       'msg.reprobeFailed': '重新探测完成：CLI 仍不可用，原因见下方。',
       'msg.reportCopied': '诊断包已复制到剪贴板。',
       'msg.copyUnavailable': '自动复制不可用（{error}）：诊断包已展开在下方，手动全选复制即可。',
+      'msg.bridgeWarning': '操作已完成，但 MCP 桥接未能恢复：{warning}。写操作已生效，不会自动重试；请修复上游后重新保存设置或重载插件恢复桥接。',
       'error.noClipboard': '当前环境没有 navigator.clipboard（非安全上下文？）',
       // —— PS1「项目汇总」：左栏项目名单 + 右栏六页签 ——
       'summary.title': 'CodeGraph',
@@ -1238,10 +1339,12 @@ window.__ModuleLoader__.load({
       'summary.batchCancelled': '已停止。',
       'summary.batchDone': '已同步 {synced} · 已是最新 {current}',
       'summary.batchIssues': '跳过 {skipped} · 失败 {failed}',
-      'summary.batchReason.unindexed': '索引已移除',
+      'summary.batchReason.unindexed': '尚未建立索引',
       'summary.batchReason.unknown': '无法确认索引状态',
       'summary.batchReason.busy': '正在建索引',
       'summary.batchReason.rebuild': '需重建索引',
+      'summary.batchReason.incomplete': '索引未完整完成',
+      'summary.batchReason.boundary': '索引边界不一致',
       'summary.noMatches': '没有匹配的项目',
       'summary.empty': '还没有登记任何项目。在任意项目里用过 codegraph 之后，它会自动出现在这里。',
       'summary.loading': '正在读取项目列表…',
@@ -1381,15 +1484,18 @@ window.__ModuleLoader__.load({
       'summary.maintenance.uninit': '删除索引',
       'summary.maintenance.init': '初始化索引',
       'summary.maintenance.initConfirm': '确认初始化',
-      'summary.maintenance.initHint': '这个项目还没有索引。初始化会往项目里写 .codegraph/，首次建索引可能要几分钟。',
+      'summary.maintenance.initHint': '这个项目还没有索引。初始化会往项目里写 .codegraph/（Git 仓库 / worktree 落在其 Git 根，非 Git 目录落在当前目录），首次建索引可能要几分钟。自动初始化只作用于 Git 仓库 / worktree（在 Git 根）；非 Git 目录或关闭 autoIndex 时需手动初始化。',
       'summary.maintenance.rowDaily': '日常',
       'summary.maintenance.rowTrouble': '排障',
       'summary.maintenance.rowDanger': '危险',
       'summary.maintenance.syncHint': '增量更新，秒级',
       'summary.maintenance.reindexHint': '全量重建，可能数分钟（可取消）',
+      'summary.maintenance.busyHint': '正在建索引（indexing）：相关操作已暂时禁用，自动维护也会跳过，不会并发写盘',
+      'summary.maintenance.incompleteHint': '上次索引未完整完成：自动维护已跳过，不会自动同步或重建',
+      'summary.maintenance.boundaryHint': '索引与当前工作树边界不一致：相关操作已禁用',
       'summary.maintenance.unlockHint': '清掉被强杀的索引留下的锁；没有锁时无副作用',
       'summary.maintenance.uninitHint': '删除 .codegraph/；之后要重新初始化才能用',
-      'summary.maintenance.initTitle': '在这个项目里建 .codegraph/ 并做首次索引',
+      'summary.maintenance.initTitle': '在 Git 根（非 Git 目录则为当前目录）建 .codegraph/ 并做首次索引',
       'summary.maintenance.cancel': '取消执行',
       'summary.maintenance.cancelSent': '已发送取消请求',
       'summary.maintenance.running': '执行中…',
@@ -1441,6 +1547,8 @@ window.__ModuleLoader__.load({
       'summary.cliOk': 'codegraph CLI 可用',
       'summary.cliBad': 'codegraph CLI 不可用',
       'summary.cliProbeAt': '上次探测：{time}',
+      'summary.autoIndexOn': '自动索引维护：开启（仅 Git 仓库 / worktree 会在 Git 根自动初始化与重建；非 Git 目录需手动初始化）',
+      'summary.autoIndexOff': '自动索引维护：关闭（autoIndex=false；不会自动初始化或重建，仍可手动操作）',
       'summary.reprobe': '重新探测',
       'summary.probing': '探测中…',
       'summary.probeDone': '已重新探测',
@@ -1484,8 +1592,8 @@ window.__ModuleLoader__.load({
       'panel.refreshAria': 'Refresh index status',
       'panel.refreshingTitle': 'Reading index status…',
       'panel.refreshTitle': 'Re-read `codegraph status --json` to refresh this section’s index status (it does not rebuild the index)',
-      'panel.confirmInitTitle': 'Click again to create .codegraph/ in {path} and build the first index',
-      'panel.initTitle': 'codegraph index / sync both require an initialized project (a clean directory reports “CodeGraph not initialized”). This button runs `codegraph init` once in that directory.',
+      'panel.confirmInitTitle': 'Click again to create .codegraph/ and build the first index (at the Git root for Git repositories/worktrees, or in the current directory for non-Git directories; requested path: {path})',
+      'panel.initTitle': 'codegraph index / sync both require an initialized project (a clean directory reports “CodeGraph not initialized”). This button runs `codegraph init` once: at the Git root for Git repositories/worktrees, or in the current directory for non-Git directories.',
       'panel.syncTitle': 'codegraph sync: incrementally sync the index (only the changed parts; use “Reindex” on the right for a full rebuild)',
       'panel.unlockTitle': 'codegraph unlock: clear the stale lock file blocking indexing (common after an index run was killed). Does nothing when there is no lock',
       'panel.confirmUninitTitle': 'Click again to delete .codegraph/ in {path} (all index data is lost; source files are untouched)',
@@ -1538,7 +1646,7 @@ window.__ModuleLoader__.load({
       'check.mcpIntegration': 'Enable MCP bridge',
       'hint.queryButtons': 'Search = symbol list (click through to details) · Explore = relevant symbol sources + call chains · Context = assemble context for a task · all three use the keyword on the left',
       'list.statusEmpty': 'Index status has not been read yet.',
-      'list.noIndexHint': 'This directory has no index yet: click “Initialize index” below to run `codegraph init` once here (it only creates .codegraph/ and leaves source files alone; `codegraph uninit` removes it).',
+      'list.noIndexHint': 'This directory has no index yet: click “Initialize index” below to run `codegraph init` once (it only creates .codegraph/ and leaves source files alone; `codegraph uninit` removes it). Manual initialization creates the index at the Git root of a Git repository/worktree, or in the current directory for a non-Git directory. Automatic initialization applies only to Git repositories/worktrees (at the Git root); non-Git directories or autoIndex=false need manual initialization.',
       'list.noSymbols': 'No matching symbols. Try another keyword, or drop the “Kind” filter.',
       'list.noCallers': 'No callers',
       'list.noCallees': 'No outgoing calls',
@@ -1551,9 +1659,13 @@ window.__ModuleLoader__.load({
       'list.separator': '; ',
       'list.truncatedShown': 'Showing the first {shown} of {total}',
       'status.reasonReindex': 'CLI recommends rebuilding the index (reindexRecommended)',
-      'status.reasonBuiltWith': 'The index was built by CLI {built}, while the current CLI is {current}',
       'status.reasonExtraction': 'The index extractor version {built} is behind the current {current}',
-      'status.reasonWorktree': 'The index does not match the current worktree',
+      'status.worktreeBoundary': '⚠ Index boundary issue: this Git worktree is using the index of another worktree (worktreeMismatch). It will not trigger a rebuild and sync cannot fix it; initialize a separate index in this worktree (codegraph init), or switch back to the worktree that owns the index.',
+      'status.worktreeBoundaryPaths': '⚠ Index boundary issue: worktree {worktree} is using the index from worktree {index} (worktreeMismatch). It will not trigger a rebuild and sync cannot fix it; initialize a separate index in this worktree (codegraph init), or switch back to the worktree that owns the index.',
+      'status.worktreeInit': '⚠ This worktree has no index of its own yet (worktreeMismatch): indexes from other worktrees will not be borrowed or deleted. Create a separate index at the Git root of this worktree with codegraph init.',
+      'status.worktreeInitPaths': '⚠ Worktree {worktree} has no index of its own yet (worktreeMismatch): the index at {index} will not be borrowed or deleted. Create a separate index at the Git root of {worktree} with codegraph init.',
+      'status.busyNotice': '⏳ Index state is indexing (a rebuild may be running, or the last run was interrupted): automatic maintenance skips it for now and will not write concurrently.',
+      'status.incompleteNotice': '⚠ The last index run did not finish cleanly (state: {state}): automatic maintenance will not sync or rebuild it; check the cause, then handle it manually.',
       'meta.adoptionNoRecords': 'Adoption: no tool calls recorded for this project during this host run',
       'meta.adoptionNoDiscoveryCalls': 'Adoption: no exploration calls yet ({other} other tool calls, e.g. bash / edit)',
       'meta.adoptionNoDiscovery': 'Adoption: no discovery calls yet (codegraph {codegraph} / reads {file}; {other} other tool calls)',
@@ -1577,7 +1689,7 @@ window.__ModuleLoader__.load({
       'status.cliTimeoutHint': '\nThis failure is a timeout, not a missing command: most likely the machine was busy while the host was booting (dozens of concurrent child-process spawns, common on Windows; the host now retries automatically at 10s and 30s). Click “Reprobe” once the machine is idle; if it still times out on an idle machine, check the command path and the command itself.',
       'status.probeReason': 'Probe result: {error}',
       'status.probeAt': '\nLast probe: {time}',
-      'status.staleWarning': '⚠ The index may be stale: {reasons}. MCP tools are currently serving a graph produced by an older extractor — click “Reindex” to fix it (in this state Sync reports Already up to date and does not solve it).',
+      'status.staleWarning': '⚠ The index needs a rebuild: {reasons}. Only a full rebuild clears these signals, and Sync cannot fix them; click “Reindex” (with autoIndex enabled the host also handles this in a maintenance window).',
       'status.projectSeen': '{path} ({ago} seen, via {via})',
       'status.projectNotIndexed': '{path}: not indexed — set it as the current project, then initialize the index on this card ({via})',
       'meta.status': 'Status',
@@ -1634,6 +1746,7 @@ window.__ModuleLoader__.load({
       'msg.reprobeFailed': 'Reprobe finished: the CLI is still unavailable — see the reason below.',
       'msg.reportCopied': 'Diagnostic bundle copied to the clipboard.',
       'msg.copyUnavailable': 'Auto-copy is unavailable ({error}): the diagnostic bundle is expanded below — select it all and copy manually.',
+      'msg.bridgeWarning': 'The operation completed, but the MCP bridge did not recover: {warning}. The write took effect and will not be retried automatically; fix the upstream, then save settings again or reload the plugin to restore the bridge.',
       'error.noClipboard': 'This environment has no navigator.clipboard (insecure context?)',
       // —— PS1 "Project summary": project rail + six tabs ——
       'summary.title': 'CodeGraph',
@@ -1649,10 +1762,12 @@ window.__ModuleLoader__.load({
       'summary.batchCancelled': 'Stopped.',
       'summary.batchDone': 'Synced {synced} · Up to date {current}',
       'summary.batchIssues': 'Skipped {skipped} · Failed {failed}',
-      'summary.batchReason.unindexed': 'Index removed',
+      'summary.batchReason.unindexed': 'No index yet',
       'summary.batchReason.unknown': 'Could not verify index status',
       'summary.batchReason.busy': 'Indexing',
       'summary.batchReason.rebuild': 'Rebuild required',
+      'summary.batchReason.incomplete': 'Index run incomplete',
+      'summary.batchReason.boundary': 'Index boundary mismatch',
       'summary.noMatches': 'No matching projects',
       'summary.empty': 'No projects registered yet. Any project that has used codegraph shows up here automatically.',
       'summary.loading': 'Reading the project list…',
@@ -1790,15 +1905,18 @@ window.__ModuleLoader__.load({
       'summary.maintenance.uninit': 'Delete index',
       'summary.maintenance.init': 'Initialize index',
       'summary.maintenance.initConfirm': 'Confirm initialize',
-      'summary.maintenance.initHint': 'This project has no index yet. Initializing writes .codegraph/ into the project; the first index can take minutes.',
+      'summary.maintenance.initHint': 'This project has no index yet. Initializing writes .codegraph/ into the project (at the Git root for Git repositories/worktrees, or in the current directory for non-Git directories); the first index can take minutes. Automatic initialization applies only to Git repositories/worktrees (at the Git root); non-Git directories or autoIndex=false need manual initialization.',
       'summary.maintenance.rowDaily': 'Routine',
       'summary.maintenance.rowTrouble': 'Troubleshoot',
       'summary.maintenance.rowDanger': 'Danger',
       'summary.maintenance.syncHint': 'incremental, seconds',
       'summary.maintenance.reindexHint': 'full rebuild, can take minutes (cancellable)',
+      'summary.maintenance.busyHint': 'Indexing in progress: actions are temporarily disabled and automatic maintenance skips it without concurrent writes',
+      'summary.maintenance.incompleteHint': 'Last index run was incomplete: automatic maintenance skips it and will not sync or rebuild',
+      'summary.maintenance.boundaryHint': 'Index and current worktree boundary mismatch: actions are disabled',
       'summary.maintenance.unlockHint': 'clears a lock left by a killed index run; no-op when there is none',
       'summary.maintenance.uninitHint': 'deletes .codegraph/; initialise again to use it',
-      'summary.maintenance.initTitle': 'Create .codegraph/ in this project and run the first index',
+      'summary.maintenance.initTitle': 'Create .codegraph/ at the Git root (or current directory for non-Git) and run the first index',
       'summary.maintenance.cancel': 'Cancel run',
       'summary.maintenance.cancelSent': 'Cancellation requested',
       'summary.maintenance.running': 'Running…',
@@ -1848,6 +1966,8 @@ window.__ModuleLoader__.load({
       'summary.cliOk': 'codegraph CLI is available',
       'summary.cliBad': 'codegraph CLI is unavailable',
       'summary.cliProbeAt': 'Last probe: {time}',
+      'summary.autoIndexOn': 'Automatic index maintenance: on (only Git repositories/worktrees auto-initialize and rebuild at the Git root; non-Git directories need manual initialization)',
+      'summary.autoIndexOff': 'Automatic index maintenance: off (autoIndex=false; no automatic init or rebuild, manual actions still work)',
       'summary.reprobe': 'Reprobe',
       'summary.probing': 'Probing…',
       'summary.probeDone': 'Probe finished',
@@ -1875,6 +1995,15 @@ window.__ModuleLoader__.load({
     }
 
     let t = i18nFallback
+
+    /**
+     * 写操作成功但桥接未恢复时的警告：路由把 bridge.status().recoveryError 平铺成
+     * bridgeWarning；成功文案照旧显示，这里只额外给一行警告（不伪装失败、不丢警告）。
+     */
+    const bridgeWarningText = (data) => (data && typeof data.bridgeWarning === 'string'
+      && data.bridgeWarning.trim() !== ''
+      ? t('msg.bridgeWarning', { warning: data.bridgeWarning.trim() })
+      : '')
 
     /**
      * 注册目录并绑定翻译函数。**动态 inject**：老宿主上回调永不触发、`t` 保持中文兜底；
@@ -2318,6 +2447,7 @@ window.__ModuleLoader__.load({
       '.cgs_pre{max-height:260px;overflow:auto;margin:0;padding:10px 12px;font-size:11px;line-height:16px;font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);white-space:pre-wrap;word-break:break-all}',
       '.cgs_msgOk{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-success-primary)}',
       '.cgs_msgErr{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary)}',
+      '.cgs_msgWarn{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-state-error-primary))}',
       // 行内隐藏按钮：默认透明，悬停或键盘聚焦时出现（不抢走「点这一行切换项目」的主操作）。
       '.cgs_itemMain{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:8px 10px;background:0 0;border:0;color:inherit;font-family:inherit;text-align:left;cursor:pointer}',
       '.cgs_itemHide{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:var(--dsw-radius-xs);cursor:pointer;opacity:0}',
@@ -2767,6 +2897,8 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = React.useState(null)
       const [error, setError] = React.useState('')
       const [ok, setOk] = React.useState('')
+      // 写操作成功但 MCP 桥接未恢复时的警告（成功文案与警告分行显示，不伪装失败）。
+      const [warning, setWarning] = React.useState('')
       const [loading, setLoading] = React.useState(false)
       /**
        * 忙碌指示器上那句「在做什么」（`''` = 不显示）。
@@ -2889,6 +3021,7 @@ window.__ModuleLoader__.load({
         beginBusy(t('msg.readingStatus'), 'status')
         setError('')
         setOk('')
+        setWarning('')
         try {
           const data = await api('/api/dsh-codegraph/status' + qs({ path: target }))
           setStatus(data.status || data)
@@ -2990,6 +3123,7 @@ window.__ModuleLoader__.load({
         beginBusy(t('msg.searching'), 'search')
         setError('')
         setOk('')
+        setWarning('')
         setSelected(null)
         setDetail(null)
         try {
@@ -3013,6 +3147,7 @@ window.__ModuleLoader__.load({
         beginBusy(t('msg.loadingSymbol'), 'symbol')
         setError('')
         setOk('')
+        setWarning('')
         // CG16：先清掉上一个符号的详情——标题马上要换成新符号，面板还挂着旧的
         // callers/callees/impact，加载失败时就是张冠李戴（search() 清了，这里漏了）
         setDetail(null)
@@ -3049,6 +3184,7 @@ window.__ModuleLoader__.load({
         beginBusy({ sync: t('msg.syncing'), index: t('msg.reindexing'), unlock: t('msg.unlocking') }[action] || t('msg.working'), action)
         setError('')
         setOk('')
+        setWarning('')
         // unlock 是秒级操作，不给取消按钮（给了一个点完就消失的「取消」只会让人困惑）
         setCancelable(action === 'sync' || action === 'index')
         // 文案按动作分派；`unlock` 的 CLI 输出在「本来就没锁」时是
@@ -3060,8 +3196,10 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: effectivePath }),
           })
-          setOk(t('msg.actionResult', { label: successLabel, output: (data.output || '').slice(0, 200) }))
           await loadStatus()
+          // 刷新状态会先清空反馈；成功与桥接警告放在刷新之后，避免刚写入就被清掉。
+          setOk(t('msg.actionResult', { label: successLabel, output: (data.output || '').slice(0, 200) }))
+          setWarning(bridgeWarningText(data))
         } catch (err) {
           setError(err.message)
         } finally {
@@ -3080,6 +3218,7 @@ window.__ModuleLoader__.load({
           setConfirmUninit(true)
           setError('')
           setOk('')
+          setWarning('')
           clearIndexResults()
           return
         }
@@ -3087,6 +3226,7 @@ window.__ModuleLoader__.load({
         beginBusy(t('msg.uninitializing'), 'uninit')
         setError('')
         setOk('')
+        setWarning('')
         setCancelable(true)
         try {
           const data = await api('/api/dsh-codegraph/uninit', {
@@ -3094,10 +3234,11 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: effectivePath }),
           })
-          setOk(t('msg.uninitDone', { path: data.path || effectivePath, output: (data.output || '').slice(0, 160) }))
           setStatus(null)
           clearIndexResults()
           await Promise.all([loadStatus(), loadInfo()])
+          setOk(t('msg.uninitDone', { path: data.path || effectivePath, output: (data.output || '').slice(0, 160) }))
+          setWarning(bridgeWarningText(data))
         } catch (err) {
           setError(err.message)
         } finally {
@@ -3117,6 +3258,7 @@ window.__ModuleLoader__.load({
         beginBusy({ files: t('msg.readingFiles'), explore: t('msg.exploring'), context: t('msg.buildingContext') }[route] || t('msg.querying'), route)
         setError('')
         setOk('')
+        setWarning('')
         const knobs = route === 'explore'
           ? { maxFiles: positiveIntText(queryMaxFiles) }
           : route === 'context'
@@ -3149,6 +3291,7 @@ window.__ModuleLoader__.load({
       /** 取消进行中的 sync / index / init（CG05：以前关标签页都止不住 10 分钟的 index）。 */
       const cancelRun = async () => {
         setError('')
+        setWarning('')
         try {
           await api('/api/dsh-codegraph/cancel', {
             method: 'POST',
@@ -3175,12 +3318,14 @@ window.__ModuleLoader__.load({
           setConfirmInit(true)
           setError('')
           setOk('')
+          setWarning('')
           return
         }
         setConfirmInit(false)
         beginBusy(t('msg.initializingIndex'), 'init')
         setError('')
         setOk('')
+        setWarning('')
         setCancelable(true)
         try {
           const data = await api('/api/dsh-codegraph/init', {
@@ -3188,9 +3333,10 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: effectivePath }),
           })
-          setOk(t('msg.initDone', { output: (data.output || '').slice(0, 200) }))
           clearIndexResults()
           await Promise.all([loadStatus(), loadInfo()])
+          setOk(t('msg.initDone', { output: (data.output || '').slice(0, 200) }))
+          setWarning(bridgeWarningText(data))
         } catch (err) {
           setError(err.message)
         } finally {
@@ -3208,6 +3354,7 @@ window.__ModuleLoader__.load({
         setSettingCurrent(true)
         setError('')
         setOk('')
+        setWarning('')
         try {
           const data = await api('/api/dsh-codegraph/default-path', {
             method: 'POST',
@@ -3235,6 +3382,7 @@ window.__ModuleLoader__.load({
       const toggleSetting = async (key, value) => {
         setError('')
         setOk('')
+        setWarning('')
         try {
           await api('/api/dsh-codegraph/settings', {
             method: 'POST',
@@ -3263,6 +3411,7 @@ window.__ModuleLoader__.load({
         setReprobing(true)
         setError('')
         setOk('')
+        setWarning('')
         try {
           const data = await api('/api/dsh-codegraph/reprobe', { method: 'POST' })
           await loadInfo()
@@ -3287,6 +3436,7 @@ window.__ModuleLoader__.load({
         setDiagnosing(true)
         setError('')
         setOk('')
+        setWarning('')
         try {
           const data = await api('/api/dsh-codegraph/diagnose' + qs({ path: effectivePath }))
           setReport(typeof data.report === 'string' ? data.report : '')
@@ -3300,6 +3450,7 @@ window.__ModuleLoader__.load({
       /** 复制诊断包到剪贴板：优先 Clipboard API，不可用（非安全上下文）时退回选中文本。 */
       const copyReport = async () => {
         setError('')
+        setWarning('')
         try {
           const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
           if (clipboard && typeof clipboard.writeText === 'function') {
@@ -3377,6 +3528,7 @@ window.__ModuleLoader__.load({
       const statusRawText = status
         ? JSON.stringify(status, null, 2)
         : ''
+      const statusNotice = statusIsStructured ? indexStatusNotice(status, t) : ''
 
       /** callers / callees / impact 取列表（形状随 CLI 版本可能稍有差异，取不到就当空）。 */
       const relItems = (value, key) => {
@@ -3545,15 +3697,10 @@ window.__ModuleLoader__.load({
                   : statusIsStructured
                     ? [
                         jsx('div', { className: 'cg_grid', children: statusCells(status) }),
-                        // CG11：CLI 明说「建议重建」时不能只报「● 已索引」——MCP 这时给的是旧图。
-                        // 实测补一句「Sync 修不了它」：codegraph 1.6.0 的 `sync` 对「提取器版本
-                        // 落后」这类过期返回 Already up to date 且不清除信号，只有「重建索引」能修。
-                        // 以前文案只说「点重建索引可修复」，用户很可能先点 Sync 然后发现没用。
-                        staleReasons(status, t).length > 0
-                          ? jsx('p', {
-                            className: 'cg_warn',
-                            children: t('status.staleWarning', { reasons: staleReasons(status, t).join(t('list.separator')) }),
-                          })
+                        // 状态区只展示 syncDecision 决定的那一条提示，避免 busy 同时劝重建，
+                        // 或 partial+reindexRecommended 同时出现「不会自动重建」的矛盾。
+                        statusNotice !== ''
+                          ? jsx('p', { className: 'cg_warn', children: statusNotice })
                           : null,
                         status.initialized === false
                           ? jsx('p', { className: 'cg_mcpMeta', children: t('list.noIndexHint') })
@@ -3711,12 +3858,13 @@ window.__ModuleLoader__.load({
                 // 包一层 .cg_feedback 是为了**收紧内部间距**（面板统一 12px，这几条之间用
                 // 6px）：它们读起来才是一个整体（「刚才那次操作的结果」），而不是几条互不
                 // 相干的段落。
-                error || ok || report !== ''
+                error || ok || warning || report !== ''
                   ? jsxs('div', {
                     className: 'cg_feedback',
                     children: [
                       error ? jsx('p', { className: 'cg_error', children: error }) : null,
                       ok ? jsx('p', { className: 'cg_ok', children: ok }) : null,
+                      warning ? jsx('p', { className: 'cg_warn', children: warning }) : null,
                       // 诊断包（P1-b）：**默认折叠** + 复制按钮。它很长（补丁区块 + daemon
                       // 日志尾，上限 260px），自动展开会把下方的「搜索与查询 / 结果区」整块
                       // 推远——用户反馈的「文件与结果太割裂」里，这一块正是中间那道墙。
@@ -4108,10 +4256,16 @@ window.__ModuleLoader__.load({
         })
       }
       const { skipped, failed } = batch
+      const warnings = Array.isArray(batch.warnings) ? batch.warnings : []
       return jsxs('div', {
         className: 'cgs_batch', 'aria-live': 'polite',
         children: [
           (batch.cancelled ? t('summary.batchCancelled') + ' ' : '') + t('summary.batchDone', batch),
+          ...warnings.map(({ project, warning }) => jsx('div', {
+            className: 'cgs_msgWarn',
+            title: project.path,
+            children: (project.name || project.path) + ': ' + t('msg.bridgeWarning', { warning }),
+          }, 'warn-' + project.path)),
           skipped.length || failed.length
             ? jsxs('details', {
               children: [
@@ -4300,6 +4454,7 @@ window.__ModuleLoader__.load({
         ? parseErrorsRaw
         : undefined
       const decision = syncDecision(status)
+      const notice = indexStatusNotice(status, t)
       // 「这个项目在做什么」优先用 AI 写的那句；没有时退回规则句，并提示怎么才
       // 会有——不拿规则句冒充「准确描述」。
       const summary = project?.summary
@@ -4314,7 +4469,7 @@ window.__ModuleLoader__.load({
       if (decision === 'unindexed') {
         health = t('summary.healthUnindexed')
         healthTone = 'idle'
-      } else if (decision === 'busy' || decision === 'rebuild' || decision === 'unknown') {
+      } else if (decision === 'boundary' || decision === 'incomplete' || decision === 'busy' || decision === 'rebuild' || decision === 'unknown') {
         health = t('summary.batchReason.' + decision)
         healthTone = 'warn'
       } else if (typeof parseErrors === 'number' && parseErrors > 0) {
@@ -4438,6 +4593,9 @@ window.__ModuleLoader__.load({
                   jsx('span', { children: health }),
                 ],
               }),
+              notice !== ''
+                ? jsx('p', { className: 'cgs_msgWarn', children: notice })
+                : null,
               jsx('p', { className: 'cgs_muted', children: t('summary.indexedAt', { time: fmtTime(status.lastIndexed) }) }),
             ],
           }), 'health'),
@@ -5282,8 +5440,9 @@ window.__ModuleLoader__.load({
       const pending = status.pendingChanges ?? index.pendingChanges ?? {}
       const unindexed = status.initialized === false
       const decision = syncDecision(status)
-      const disabled = props.locked || typeof status.initialized !== 'boolean' || decision === 'busy'
-      const primaryAction = decision === 'rebuild' ? 'reindex' : 'sync'
+      const notice = indexStatusNotice(status, t)
+      const disabled = props.locked || typeof status.initialized !== 'boolean' || decision === 'busy' || decision === 'boundary'
+      const primaryAction = decision === 'rebuild' ? 'reindex' : (decision === 'sync' ? 'sync' : '')
 
       /** 取消进行中的 sync / index / init（长任务在汇总页也不能只有「关掉页面」一条退路）。 */
       const cancelRun = () => {
@@ -5319,8 +5478,8 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ path }),
         })
-          .then(() => {
-            setResult({ kind: 'ok', text: t('summary.maintenance.done') })
+          .then((data) => {
+            setResult({ kind: 'ok', text: t('summary.maintenance.done'), warning: bridgeWarningText(data) })
           })
           .catch((error) => setResult({
             kind: 'failed',
@@ -5434,6 +5593,9 @@ window.__ModuleLoader__.load({
               // ── 未索引：只留一条路 ──
               // 未索引时 sync / 重建 / 清理锁全是死路（CLI 回 "Run codegraph init first"），
               // 一起摆出来只会让人以为「点哪个都能试试」。这里只给初始化，并说清代价。
+              notice !== ''
+                ? jsx('p', { className: 'cgs_msgWarn', children: notice })
+                : null,
               unindexed
                 ? jsxs(React.Fragment, {
                   children: [
@@ -5467,7 +5629,8 @@ window.__ModuleLoader__.load({
                 : jsxs(React.Fragment, {
                   children: [
                     // ── 日常：同步 / 重建索引 ──
-                    // 主按钮由状态决定（见 primaryAction）：complete → 同步；stale / building → 重建。
+                    // 主按钮由状态决定（见 primaryAction）：sync → 同步；rebuild → 重建；
+                    // busy / incomplete / boundary 不设主按钮（对应提示也只由 syncDecision 给出）。
                     jsxs('div', {
                       className: 'cgs_opsGroup',
                       children: [
@@ -5497,9 +5660,15 @@ window.__ModuleLoader__.load({
                           : null,
                         jsx('span', {
                           className: 'cgs_opsHint',
-                          children: primaryAction === 'sync'
-                            ? t('summary.maintenance.syncHint')
-                            : t('summary.maintenance.reindexHint'),
+                          children: decision === 'busy'
+                            ? t('summary.maintenance.busyHint')
+                            : decision === 'incomplete'
+                              ? t('summary.maintenance.incompleteHint')
+                              : decision === 'boundary'
+                                ? t('summary.maintenance.boundaryHint')
+                                : decision === 'rebuild'
+                                  ? t('summary.maintenance.reindexHint')
+                                  : t('summary.maintenance.syncHint'),
                         }),
                       ],
                     }),
@@ -5570,9 +5739,16 @@ window.__ModuleLoader__.load({
                 }),
               result.kind === 'idle'
                 ? null
-                : jsx('p', {
-                  className: result.kind === 'ok' ? 'cgs_msgOk' : 'cgs_msgErr',
-                  children: result.text,
+                : jsxs('div', {
+                  children: [
+                    jsx('p', {
+                      className: result.kind === 'ok' ? 'cgs_msgOk' : 'cgs_msgErr',
+                      children: result.text,
+                    }),
+                    result.kind === 'ok' && result.warning
+                      ? jsx('p', { className: 'cgs_msgWarn', children: result.warning })
+                      : null,
+                  ],
                 }),
             ],
           }), 'ops'),
@@ -5743,6 +5919,12 @@ window.__ModuleLoader__.load({
                 ? jsx('p', { className: 'cgs_checkHint', children: String(data.cliProbeError) })
                 : null,
               jsx('p', { className: 'cgs_checkHint', children: t('summary.cliProbeAt', { time: fmtEpoch(data.cliProbeAt) }) }),
+              typeof data.autoIndex === 'boolean'
+                ? jsx('p', {
+                  className: 'cgs_checkHint',
+                  children: data.autoIndex ? t('summary.autoIndexOn') : t('summary.autoIndexOff'),
+                })
+                : null,
               jsxs('div', {
                 className: 'cgs_foot',
                 children: [
@@ -5944,9 +6126,9 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ path: selectedPath }),
         })
-          .then(() => {
+          .then((data) => {
             setInitState('idle')
-            setInitMessage({ ok: true, text: t('summary.maintenance.done') })
+            setInitMessage({ ok: true, text: t('summary.maintenance.done'), warning: bridgeWarningText(data) })
           })
           .catch((error) => {
             setInitState('idle')
@@ -6595,9 +6777,16 @@ window.__ModuleLoader__.load({
                     jsx('p', { className: 'cgs_headPath', children: String(selected.path ?? '') }),
                     initMessage === undefined
                       ? null
-                      : jsx('p', {
-                        className: initMessage.ok === true ? 'cgs_msgOk' : 'cgs_msgErr',
-                        children: initMessage.text,
+                      : jsxs('div', {
+                        children: [
+                          jsx('p', {
+                            className: initMessage.ok === true ? 'cgs_msgOk' : 'cgs_msgErr',
+                            children: initMessage.text,
+                          }),
+                          initMessage.ok === true && initMessage.warning
+                            ? jsx('p', { className: 'cgs_msgWarn', children: initMessage.warning })
+                            : null,
+                        ],
                       }),
                   ],
                 }, 'head'),

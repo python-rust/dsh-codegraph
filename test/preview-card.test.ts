@@ -383,6 +383,11 @@ describe('汇总页：从卡片搬过来的两档查询 + 初始化索引', () =
     const html = render(['--summary', '--tab', 'maintenance', '--unindexed'], 'codegraph-summary-maintenance-unindexed.html')
     expect(html, '未索引时必须给初始化入口').toContain('初始化索引')
     expect(html, '未索引时要说清楚这一步会写盘').toContain('初始化会往项目里写 .codegraph/')
+    expect(html, '手动 init 提示要说明 Git 根（非 Git 保留当前目录）')
+      .toContain('Git 仓库 / worktree 落在其 Git 根，非 Git 目录落在当前目录')
+    expect(html, '不能再写成本目录初始化').not.toContain('在本目录')
+    expect(html, '自动 init 边界必须写清只作用于 Git 仓库 / worktree')
+      .toContain('自动初始化只作用于 Git 仓库 / worktree')
     expect(html, '未索引的项目没有索引可删').not.toContain('删除索引')
   })
 })
@@ -455,6 +460,8 @@ describe('「项目汇总」全局设置与概览：bridge-only', () => {
     expect(html, '缺少指引开关').toContain('注入使用指引')
     expect(html, '缺少 MCP 桥接开关').toContain('启用 MCP 桥接')
     expect(html, '缺少桥接状态').toContain('MCP 桥接：ready · 已注册 1 个代理工具 · 上游暴露 1 个工具')
+    expect(html, '自动索引维护状态与 Git/worktree 边界要展示').toContain('自动索引维护：开启')
+    expect(html).toContain('仅 Git 仓库 / worktree')
     for (const legacy of [
       '跟随当前项目',
       'per-agent',

@@ -184,4 +184,20 @@ describe('bridge-only 产物契约（client.js）', () => {
       expect(source, `client.js 缺少：${token}`).toContain(token)
     }
   })
+
+  it('含阶段 4 索引策略、边界提示与部分成功反馈（bridgeWarning / autoIndex）', () => {
+    for (const token of [
+      'bridgeWarningText',
+      'bridgeWarning',
+      'worktreeBoundaryIssue',
+      'indexStateNotice',
+      'msg.bridgeWarning',
+      'summary.autoIndexOn',
+      'cgs_msgWarn',
+    ]) {
+      expect(source, `client.js 缺少：${token}`).toContain(token)
+    }
+    expect(source, 'CLI 版本差不再算重建理由').not.toContain('status.reasonBuiltWith')
+    expect(source, 'worktreeMismatch 不再混进 staleReasons 文案').not.toContain('status.reasonWorktree')
+  })
 })

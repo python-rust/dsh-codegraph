@@ -3,9 +3,9 @@
  * 诊断字段）的测试。全部用假 CLI / 假 bridge，不启动真实 DSH 宿主或真实 codegraph 进程。
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   canonicalPath,
@@ -80,6 +80,7 @@ afterAll(() => {
 const FRESH_STATUS = {
   initialized: true,
   version: '1.6.7',
+  pendingChanges: { added: 0, modified: 0, removed: 0 },
   index: {
     builtWithVersion: '1.6.7',
     builtWithExtractionVersion: 25,
@@ -90,12 +91,42 @@ const FRESH_STATUS = {
 const STALE_STATUS = {
   initialized: true,
   version: '1.6.7',
+  pendingChanges: { added: 0, modified: 0, removed: 0 },
   index: {
     builtWithVersion: '1.6.7',
     builtWithExtractionVersion: 24,
     currentExtractionVersion: 25,
     reindexRecommended: true,
   },
+}
+
+const SQLITE_HEADER = 'SQLite format 3\0'
+
+/** 合法索引库 fixture：>=100 字节（SQLite 文件头大小），空库/短文件不算索引。 */
+function dbBytes(label = ''): Buffer {
+  const bytes = Buffer.alloc(100, 0)
+  bytes.write(SQLITE_HEADER, 0, 'utf8')
+  if (label !== '') bytes.write(label, 16, 'utf8')
+  return bytes
+}
+
+function dbText(label = ''): string {
+  return dbBytes(label).toString('utf8')
+}
+
+function writeValidIndex(root: string, label = ''): void {
+  mkdirSync(join(root, '.codegraph'), { recursive: true })
+  writeFileSync(join(root, '.codegraph', 'codegraph.db'), dbBytes(label))
+}
+
+/** 假 CLI 的 status 形状：真实 CLI 会带 projectPath；显式提供的字段（含空串）优先。 */
+function withStatusDefaults(status: unknown, root: string): unknown {
+  if (status === null || typeof status !== 'object' || Array.isArray(status)) return status
+  const record = status as Record<string, unknown>
+  if (record.initialized === true && record.projectPath === undefined) {
+    return { ...record, projectPath: root }
+  }
+  return status
 }
 
 function deferred<T = void>() {
@@ -108,8 +139,7 @@ function makeGitRepo(indexed = false): string {
   const dir = mkdtempSync(join(sandbox, 'git-repo-'))
   mkdirSync(join(dir, '.git'))
   if (indexed) {
-    mkdirSync(join(dir, '.codegraph'))
-    writeFileSync(join(dir, '.codegraph', 'codegraph.db'), '')
+    writeValidIndex(dir)
   }
   return dir
 }
@@ -117,14 +147,12 @@ function makeGitRepo(indexed = false): string {
 function makeLinkedWorktree(indexed = false): { main: string; worktree: string } {
   const main = mkdtempSync(join(sandbox, 'git-main-'))
   mkdirSync(join(main, '.git'))
-  mkdirSync(join(main, '.codegraph'))
-  writeFileSync(join(main, '.codegraph', 'codegraph.db'), 'main-index')
+  writeValidIndex(main, 'main-index')
   const worktree = join(main, '.agents', 'worktrees', 'wt')
   mkdirSync(worktree, { recursive: true })
   writeFileSync(join(worktree, '.git'), 'gitdir: ../../.git/worktrees/wt\n')
   if (indexed) {
-    mkdirSync(join(worktree, '.codegraph'))
-    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), '')
+    writeValidIndex(worktree)
   }
   return { main, worktree }
 }
@@ -133,15 +161,13 @@ function makeNestedGitRepo(options: { parentIndexed?: boolean; nestedIndexed?: b
   const main = mkdtempSync(join(sandbox, 'git-main-'))
   mkdirSync(join(main, '.git'))
   if (options.parentIndexed !== false) {
-    mkdirSync(join(main, '.codegraph'))
-    writeFileSync(join(main, '.codegraph', 'codegraph.db'), 'main-index')
+    writeValidIndex(main, 'main-index')
   }
   const nested = join(main, 'vendor', 'nested')
   mkdirSync(join(nested, '.git'), { recursive: true })
   mkdirSync(join(nested, 'src'), { recursive: true })
   if (options.nestedIndexed === true) {
-    mkdirSync(join(nested, '.codegraph'))
-    writeFileSync(join(nested, '.codegraph', 'codegraph.db'), 'nested-index')
+    writeValidIndex(nested, 'nested-index')
   }
   return { main, nested }
 }
@@ -150,6 +176,8 @@ interface FakeOptions {
   autoIndex?: boolean
   now?: () => number
   cooldownMs?: number
+  statusCacheTtlMs?: number
+  statusCacheMaxEntries?: number
   status?: unknown
   headGraceMs?: number
   sleep?: (ms: number) => Promise<void>
@@ -159,17 +187,29 @@ interface FakeOptions {
 
 function createFakeMaintenance(options: FakeOptions = {}) {
   let currentStatus: unknown = options.status ?? FRESH_STATUS
-  const calls = { status: [] as string[], init: [] as string[], index: [] as string[], sync: [] as string[], maintenance: 0 }
+  const calls = {
+    status: [] as string[],
+    statusSignals: [] as Array<AbortSignal | undefined>,
+    init: [] as string[],
+    initSignals: [] as Array<AbortSignal | undefined>,
+    index: [] as string[],
+    indexSignals: [] as Array<AbortSignal | undefined>,
+    sync: [] as string[],
+    syncSignals: [] as Array<AbortSignal | undefined>,
+    maintenance: 0,
+    maintenanceRoots: [] as string[],
+    maintenanceSignals: [] as Array<AbortSignal | undefined>,
+  }
   const controls: {
     initError?: unknown
     indexError?: unknown
     statusError?: unknown
     syncError?: unknown
-    status?: (root: string) => unknown
-    init?: (root: string) => Promise<void> | void
-    index?: (root: string) => Promise<void> | void
-    sync?: (root: string) => Promise<void> | void
-    maintenance?: <T>(work: () => Promise<T>) => Promise<T>
+    status?: (root: string, signal?: AbortSignal) => unknown
+    init?: (root: string, signal?: AbortSignal) => Promise<void> | void
+    index?: (root: string, signal?: AbortSignal) => Promise<void> | void
+    sync?: (root: string, signal?: AbortSignal) => Promise<void> | void
+    maintenance?: <T>(work: (signal?: AbortSignal) => Promise<T>, root: string, signal?: AbortSignal) => Promise<T>
     canRunHeadMaintenance?: (root: string) => boolean
   } = {}
   controls.canRunHeadMaintenance = options.canRunHeadMaintenance
@@ -177,46 +217,53 @@ function createFakeMaintenance(options: FakeOptions = {}) {
     autoIndex: options.autoIndex ?? true,
     locateIndex: (path) => locateIndex(path),
     resolveIndexedRoot: (path) => resolveIndexedRoot(path),
-    runStatus: async (root) => {
+    runStatus: async (root, signal) => {
       calls.status.push(root)
+      calls.statusSignals.push(signal)
       if (controls.statusError !== undefined) throw controls.statusError
-      if (controls.status !== undefined) return controls.status(root)
-      return currentStatus
+      if (controls.status !== undefined) return withStatusDefaults(await controls.status(root, signal), root)
+      return withStatusDefaults(currentStatus, root)
     },
-    runInit: async (root) => {
+    runInit: async (root, signal) => {
       calls.init.push(root)
+      calls.initSignals.push(signal)
       if (controls.initError !== undefined) throw controls.initError
       if (controls.init !== undefined) {
-        await controls.init(root)
+        await controls.init(root, signal)
         return
       }
-      mkdirSync(join(root, '.codegraph'), { recursive: true })
-      writeFileSync(join(root, '.codegraph', 'codegraph.db'), '')
+      writeValidIndex(root)
     },
-    runIndex: async (root) => {
+    runIndex: async (root, signal) => {
       calls.index.push(root)
+      calls.indexSignals.push(signal)
       if (controls.indexError !== undefined) throw controls.indexError
       if (controls.index !== undefined) {
-        await controls.index(root)
+        await controls.index(root, signal)
         return
       }
       currentStatus = FRESH_STATUS
     },
-    runSync: async (root) => {
+    runSync: async (root, signal) => {
       calls.sync.push(root)
+      calls.syncSignals.push(signal)
       if (controls.syncError !== undefined) throw controls.syncError
       if (controls.sync !== undefined) {
-        await controls.sync(root)
+        await controls.sync(root, signal)
         return
       }
     },
-    maintenance: async (work) => {
+    maintenance: async (work, root, signal) => {
       calls.maintenance += 1
-      if (controls.maintenance !== undefined) return controls.maintenance(work)
-      return work()
+      calls.maintenanceRoots.push(root)
+      calls.maintenanceSignals.push(signal)
+      if (controls.maintenance !== undefined) return controls.maintenance(work, root, signal)
+      return work(signal)
     },
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.cooldownMs === undefined ? {} : { cooldownMs: options.cooldownMs }),
+    ...(options.statusCacheTtlMs === undefined ? {} : { statusCacheTtlMs: options.statusCacheTtlMs }),
+    ...(options.statusCacheMaxEntries === undefined ? {} : { statusCacheMaxEntries: options.statusCacheMaxEntries }),
     ...(options.headGraceMs === undefined ? { headGraceMs: 0 } : { headGraceMs: options.headGraceMs }),
     ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
     canRunHeadMaintenance: (root) => (controls.canRunHeadMaintenance === undefined ? true : controls.canRunHeadMaintenance(root)),
@@ -274,23 +321,28 @@ describe('Git 根解析与 CLI 参数（纯函数）', () => {
     expect(uninitArgs('/tmp/proj')).toEqual(['uninit', '-f', '--', '/tmp/proj'])
   })
 
-  it('staleReasonsFromStatus：worktreeMismatch 兼容对象 {worktreeRoot,indexRoot}、boolean 与 null', () => {
+  it('staleReasonsFromStatus：只认 reindexRecommended 与提取器版本落后；版本字符串差/worktreeMismatch 不算重建', () => {
     expect(staleReasonsFromStatus({ ...FRESH_STATUS, worktreeMismatch: null })).toEqual([])
     expect(staleReasonsFromStatus({ ...FRESH_STATUS, worktreeMismatch: false })).toEqual([])
-    expect(staleReasonsFromStatus({ ...FRESH_STATUS, worktreeMismatch: true })).toContain('索引与当前 worktree 不匹配')
+    expect(staleReasonsFromStatus({ ...FRESH_STATUS, worktreeMismatch: true })).toEqual([])
     expect(staleReasonsFromStatus({
       ...FRESH_STATUS,
       worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' },
-    })).toContain('索引与当前 worktree 不匹配')
+    })).toEqual([])
     expect(staleReasonsFromStatus({
       ...FRESH_STATUS,
-      index: { ...FRESH_STATUS.index, worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' } },
-    })).toContain('索引与当前 worktree 不匹配')
+      version: '1.9.0',
+      index: { ...FRESH_STATUS.index, builtWithVersion: '1.6.0' },
+    })).toEqual([])
     expect(staleReasonsFromStatus({
       ...FRESH_STATUS,
       worktreeMismatch: null,
       index: { ...FRESH_STATUS.index, reindexRecommended: true },
     })).toEqual(['CLI 建议重建索引（reindexRecommended）'])
+    expect(staleReasonsFromStatus({
+      ...FRESH_STATUS,
+      index: { ...FRESH_STATUS.index, builtWithExtractionVersion: 24, currentExtractionVersion: 25 },
+    })).toEqual(['索引的提取器版本 24 已落后于当前的 25'])
     expect(staleReasonsFromStatus(null)).toEqual([])
     expect(staleReasonsFromStatus('oops')).toEqual([])
   })
@@ -360,7 +412,8 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.service.state(repo).lastFailure).toBeUndefined()
 
     await h.service.ensureReady(repo)
-    expect(h.calls.status).toHaveLength(4)
+    // 成功后写入 20s 成功校验缓存：TTL 内的下一次热路径不再跑 status。
+    expect(h.calls.status).toHaveLength(3)
     expect(h.calls.index).toHaveLength(1)
     expect(h.calls.maintenance).toBe(1)
   })
@@ -389,8 +442,7 @@ describe('createIndexMaintenance 自动维护', () => {
     h.controls.init = async (r) => {
       entered.resolve()
       await release.promise
-      mkdirSync(join(r, '.codegraph'), { recursive: true })
-      writeFileSync(join(r, '.codegraph', 'codegraph.db'), '')
+      writeValidIndex(r)
     }
     const first = h.service.ensureReady(repo)
     const second = h.service.ensureReady(repo)
@@ -589,7 +641,8 @@ describe('createIndexMaintenance 自动维护', () => {
     const h2 = createFakeMaintenance({ autoIndex: false })
     h2.controls.statusError = new Error('Command failed: codegraph status --json -- ' + root + '\nstatus-off-boom')
     await expect(h2.service.ensureReady(repo)).resolves.toBe(root)
-    expect(h2.calls.status).toEqual([root])
+    // autoIndex=false 且边界已确认安全时不跑无意义的完整 status，也不写冷却。
+    expect(h2.calls.status).toEqual([])
     expect(h2.calls.maintenance).toBe(0)
     expect(h2.service.state(repo).lastFailure).toBeUndefined()
   })
@@ -616,7 +669,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h2.calls.index).toEqual([])
     expect(h2.calls.init).toEqual([])
     expect(h2.calls.maintenance).toBe(0)
-    expect(h2.calls.status).toEqual([realpathSync(indexed)])
+    expect(h2.calls.status).toEqual([])
   })
 
   it('autoIndex=false：未初始化 linked worktree 直接拒绝，不借主仓索引也不写盘', async () => {
@@ -634,7 +687,7 @@ describe('createIndexMaintenance 自动维护', () => {
     const wtSub = join(worktree, 'src')
     mkdirSync(wtSub)
     await expect(h.service.ensureReady(wtSub)).rejects.toThrow(/linked worktree/)
-    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
   })
 
   it('autoIndex=true：未初始化 linked worktree 在 worktree 根 init，不碰主仓索引', async () => {
@@ -644,7 +697,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.calls.init).toEqual([realpathSync(worktree)])
     expect(h.calls.status).toEqual([realpathSync(worktree)])
     expect(existsSync(join(worktree, '.codegraph', 'codegraph.db'))).toBe(true)
-    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
     expect(h.calls.init).not.toContain(realpathSync(main))
   })
 
@@ -656,7 +709,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.calls.init).toEqual([realpathSync(nested)])
     expect(h.calls.status).toEqual([realpathSync(nested)])
     expect(existsSync(join(nested, '.codegraph', 'codegraph.db'))).toBe(true)
-    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
     expect(h.calls.init).not.toContain(realpathSync(main))
   })
 
@@ -672,7 +725,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.calls.status).toEqual([])
     expect(h.calls.maintenance).toBe(0)
     expect(existsSync(join(nested, '.codegraph'))).toBe(false)
-    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
   })
 
   it('autoIndex=false：未索引的嵌套 Git 仓库没有上层索引时仍放行且不写盘', async () => {
@@ -684,6 +737,109 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.calls.maintenance).toBe(0)
     expect(existsSync(join(nested, '.codegraph'))).toBe(false)
     expect(existsSync(join(main, '.codegraph'))).toBe(false)
+  })
+
+  it('autoIndex=false：同仓子项目索引或父库共存时先 status 确认；借父库/确认失败直接拒绝且不写冷却', async () => {
+    const { main, nested } = makeNestedGitRepo({ parentIndexed: true, nestedIndexed: true })
+    const rootNested = realpathSync(nested)
+    const rootMain = realpathSync(main)
+    const h = createFakeMaintenance({
+      autoIndex: false,
+      status: { ...FRESH_STATUS, projectPath: rootMain },
+    })
+    await expect(h.service.ensureReady(join(nested, 'src'))).rejects.toThrow(/不一致/)
+    expect(h.calls.status).toEqual([rootNested])
+    expect(h.calls.init).toEqual([])
+    expect(h.calls.index).toEqual([])
+    expect(h.calls.maintenance).toBe(0)
+    expect(h.service.state(nested).cooldownUntil).toBeUndefined()
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
+
+    // 同一 Git 仓库内的合法子项目索引（root != git root）也必须权威确认当前根。
+    const repo = makeGitRepo(true)
+    const sub = join(repo, 'packages', 'app')
+    mkdirSync(join(sub, 'src'), { recursive: true })
+    writeValidIndex(sub, 'sub-index')
+    const rootRepo = realpathSync(repo)
+    const rootSub = realpathSync(sub)
+    const hSub = createFakeMaintenance({
+      autoIndex: false,
+      status: { ...FRESH_STATUS, projectPath: rootRepo },
+    })
+    await expect(hSub.service.ensureReady(join(sub, 'src'))).rejects.toThrow(/不一致/)
+    expect(hSub.calls.status).toEqual([rootSub])
+    expect(hSub.calls.maintenance).toBe(0)
+    expect(hSub.service.state(sub).cooldownUntil).toBeUndefined()
+
+    // status 自身失败同样必须拒绝，不能回落到父库；autoIndex=false 不写冷却。
+    const hFail = createFakeMaintenance({ autoIndex: false })
+    hFail.controls.statusError = new Error('Command failed: status --json -- ' + rootNested + '\nstatus-borrow-fail')
+    await expect(hFail.service.ensureReady(nested)).rejects.toThrow(/无法确认当前项目的独立索引/)
+    expect(hFail.calls.status).toEqual([rootNested])
+    expect(hFail.service.state(nested).cooldownUntil).toBeUndefined()
+    expect(hFail.service.state(nested).lastFailure).toBeUndefined()
+  })
+
+  it('≥100B 无 schema 假库与父库共存：有借用风险的位置不复用缓存，原地改写后仍重新 status 并拒绝借父库', async () => {
+    const { main, nested } = makeNestedGitRepo({ parentIndexed: true })
+    const rootMain = realpathSync(main)
+    const rootNested = realpathSync(nested)
+    mkdirSync(join(nested, '.codegraph'), { recursive: true })
+    writeFileSync(join(nested, '.codegraph', 'codegraph.db'), Buffer.alloc(120, 0))
+    const h = createFakeMaintenance({
+      autoIndex: false,
+      status: { ...FRESH_STATUS, projectPath: rootMain },
+    })
+    await expect(h.service.ensureReady(nested)).rejects.toThrow(/不一致/)
+    expect(h.calls.status).toEqual([rootNested])
+    expect(h.service.state(nested).cooldownUntil).toBeUndefined()
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
+
+    const h2 = createFakeMaintenance()
+    await expect(h2.service.ensureReady(nested)).resolves.toBe(rootNested)
+    await expect(h2.service.ensureReady(nested)).resolves.toBe(rootNested)
+    expect(h2.calls.status).toEqual([rootNested, rootNested])
+    expect(h2.calls.index).toEqual([])
+    // 原地改写同一路径的假库（文件身份通常不变），随后 CLI status 显示借到了父库。
+    writeFileSync(join(nested, '.codegraph', 'codegraph.db'), Buffer.alloc(120, 1))
+    h2.controls.status = () => ({ ...FRESH_STATUS, projectPath: rootMain })
+    await expect(h2.service.ensureReady(nested)).rejects.toThrow(/不一致/)
+    expect(h2.calls.status).toHaveLength(3)
+    expect(h2.calls.index).toEqual([])
+    expect(h2.calls.sync).toEqual([])
+    expect(h2.service.state(nested).cooldownUntil).toBeUndefined()
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
+  })
+
+  it('自动 init 取得维护窗口后目标不再是 Git 工作树根：拒绝初始化且不写冷却', async () => {
+    const repo = makeGitRepo()
+    const h = createFakeMaintenance()
+    h.controls.maintenance = async (work, _root, signal) => {
+      rmSync(join(repo, '.git'), { recursive: true, force: true })
+      return work(signal)
+    }
+    await expect(h.service.ensureReady(repo)).rejects.toThrow(/不再是 Git 工作树根/)
+    expect(h.calls.init).toEqual([])
+    expect(h.calls.maintenance).toBe(1)
+    expect(existsSync(join(repo, '.codegraph'))).toBe(false)
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+    expect(h.service.state(repo).lastFailure).toBeUndefined()
+  })
+
+  it('自动重建 status 复核后索引根被换掉：拒绝写入且不写冷却', async () => {
+    const { nested } = makeNestedGitRepo({ parentIndexed: true, nestedIndexed: true })
+    const rootNested = realpathSync(nested)
+    const h = createFakeMaintenance({ status: STALE_STATUS })
+    h.controls.status = () => {
+      writeFileSync(join(nested, '.codegraph', 'codegraph.db'), Buffer.alloc(10, 0))
+      return STALE_STATUS
+    }
+    await expect(h.service.ensureReady(nested)).rejects.toThrow(/写入前确认的索引根已变化/)
+    expect(h.calls.status).toEqual([rootNested, rootNested])
+    expect(h.calls.index).toEqual([])
+    expect(h.calls.maintenance).toBe(1)
+    expect(h.service.state(nested).cooldownUntil).toBeUndefined()
+    expect(h.service.state(nested).lastFailure).toBeUndefined()
   })
 
   it('autoIndex=false 且手动清冷却后仍不自动写盘（autoIndex 开关优先）', async () => {
@@ -704,10 +860,10 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.calls.status).toEqual([realpathSync(repo)])
 
     const plain = mkdtempSync(join(sandbox, 'manual-indexed-'))
-    mkdirSync(join(plain, '.codegraph'))
-    writeFileSync(join(plain, '.codegraph', 'codegraph.db'), 'x')
+    writeValidIndex(plain)
     const h2 = createFakeMaintenance()
     await expect(h2.service.ensureReady(plain)).resolves.toBe(realpathSync(plain))
+    expect(h2.calls.status).toEqual([realpathSync(plain)])
     expect(h2.calls.maintenance).toBe(0)
   })
 
@@ -739,7 +895,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(existsSync(join(repo, '.codegraph', 'codegraph.db'))).toBe(true)
   })
 
-  it('HEAD 变化：grace 后在维护窗口内重读 status；无 stale 且无 pending 时只读跳过', async () => {
+  it('HEAD 变化：grace 后窗外只读预检；无明确写需求时不进入维护窗口', async () => {
     const repo = makeGitRepo(true)
     const root = realpathSync(repo)
     let insideWindow = false
@@ -758,56 +914,137 @@ describe('createIndexMaintenance 自动维护', () => {
       return FRESH_STATUS
     }
     await h.service.handleHeadChange(repo)
-    expect(h.calls.maintenance).toBe(1)
+    expect(h.calls.maintenance).toBe(0)
     expect(h.calls.status).toEqual([root])
-    expect(statusInside).toEqual([true])
+    expect(statusInside).toEqual([false])
     expect(h.calls.index).toEqual([])
     expect(h.calls.sync).toEqual([])
     expect(h.service.state(repo).lastFailure).toBeUndefined()
     expect(h.service.state(repo).cooldownUntil).toBeUndefined()
   })
 
-  it('HEAD 变化遇到 stale 信号：维护窗口内全量 index（不是 sync），随后新鲜则跳过', async () => {
+  it('HEAD 变化遇到 stale 信号：窗外预检后入窗复读 status，再执行全量 index（不是 sync）', async () => {
     const repo = makeGitRepo(true)
     const root = realpathSync(repo)
+    let insideWindow = false
     const h = createFakeMaintenance({ status: STALE_STATUS })
+    h.controls.maintenance = async (work) => {
+      insideWindow = true
+      try {
+        return await work()
+      } finally {
+        insideWindow = false
+      }
+    }
+    const statusInside: boolean[] = []
+    h.controls.status = () => {
+      statusInside.push(insideWindow)
+      return STALE_STATUS
+    }
     await h.service.handleHeadChange(repo)
     expect(h.calls.maintenance).toBe(1)
-    expect(h.calls.status).toEqual([root])
+    expect(h.calls.status).toEqual([root, root])
+    expect(statusInside).toEqual([false, true])
     expect(h.calls.index).toEqual([root])
     expect(h.calls.sync).toEqual([])
     expect(h.service.state(repo).lastFailure).toBeUndefined()
     expect(h.service.state(repo).cooldownUntil).toBeUndefined()
 
-    await h.service.handleHeadChange(repo)
-    expect(h.calls.maintenance).toBe(2)
-    expect(h.calls.status).toEqual([root, root])
-    expect(h.calls.index).toEqual([root])
-    expect(h.calls.sync).toEqual([])
-  })
-
-  it('HEAD 变化遇到 pendingChanges：增量 sync；stale 与 pending 同时存在时优先全量 index', async () => {
-    const repo = makeGitRepo(true)
-    const root = realpathSync(repo)
-    const pendingStatus = {
-      ...FRESH_STATUS,
-      pendingChanges: { added: 2, modified: 1, removed: 0 },
-    }
-    const h = createFakeMaintenance({ status: pendingStatus })
+    // 重建完成后 status 变新鲜：下一次 HEAD 只做窗外预检，不再开窗或重建。
+    h.controls.status = undefined
+    h.setStatus(FRESH_STATUS)
     await h.service.handleHeadChange(repo)
     expect(h.calls.maintenance).toBe(1)
-    expect(h.calls.status).toEqual([root])
-    expect(h.calls.index).toEqual([])
-    expect(h.calls.sync).toEqual([root])
+    expect(h.calls.status).toHaveLength(3)
+    expect(h.calls.index).toHaveLength(1)
+  })
+
+  it('HEAD 变化遇到 pendingChanges/pendingRefs/filesNeedingReindex：增量 sync；stale 优先全量 index', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    for (const pendingStatus of [
+      { ...FRESH_STATUS, pendingChanges: { added: 2, modified: 1, removed: 0 } },
+      {
+        ...FRESH_STATUS,
+        index: { ...FRESH_STATUS.index, pendingRefs: 2, filesNeedingReindex: 1 },
+      },
+    ]) {
+      const h = createFakeMaintenance({ status: pendingStatus })
+      await h.service.handleHeadChange(repo)
+      expect(h.calls.maintenance).toBe(1)
+      expect(h.calls.status).toEqual([root, root])
+      expect(h.calls.index).toEqual([])
+      expect(h.calls.sync).toEqual([root])
+    }
 
     const both = { ...STALE_STATUS, pendingChanges: { added: 3, modified: 0, removed: 0 } }
     const h2 = createFakeMaintenance({ status: both })
     await h2.service.handleHeadChange(repo)
+    expect(h2.calls.maintenance).toBe(1)
     expect(h2.calls.index).toEqual([root])
     expect(h2.calls.sync).toEqual([])
   })
 
-  it('HEAD 变化：grace 可注入（默认 1000ms），sleep 结束前不进入维护窗口', async () => {
+  it('HEAD 变化遇到 busy/partial/failed：保守不开窗、不自动写盘', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const cases = [
+      { ...STALE_STATUS, rebuildInProgress: true },
+      {
+        ...STALE_STATUS,
+        rebuildInProgress: false,
+        index: { ...STALE_STATUS.index, state: 'indexing' },
+      },
+      { ...FRESH_STATUS, index: { ...FRESH_STATUS.index, state: 'partial' } },
+      {
+        ...FRESH_STATUS,
+        pendingChanges: { added: 1, modified: 0, removed: 0 },
+        index: { ...FRESH_STATUS.index, state: 'failed' },
+      },
+    ]
+    for (const status of cases) {
+      const h = createFakeMaintenance({ status })
+      await h.service.handleHeadChange(repo)
+      expect(h.calls.maintenance).toBe(0)
+      expect(h.calls.status).toEqual([root])
+      expect(h.calls.index).toEqual([])
+      expect(h.calls.sync).toEqual([])
+      expect(h.service.state(repo).lastFailure).toBeUndefined()
+      expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+    }
+  })
+
+  it('HEAD 变化遇到 worktreeMismatch/借根/未初始化 status：只拒绝不重建，也不写冷却', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const mismatchStatus = {
+      ...STALE_STATUS,
+      worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' },
+    }
+    const h = createFakeMaintenance({ status: mismatchStatus })
+    await expect(h.service.handleHeadChange(repo)).rejects.toThrow(/worktreeMismatch/)
+    expect(h.calls.maintenance).toBe(0)
+    expect(h.calls.index).toEqual([])
+    expect(h.calls.sync).toEqual([])
+    expect(h.service.state(repo).lastFailure).toMatchObject({ action: 'status' })
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+
+    const borrowed = { ...STALE_STATUS, projectPath: dirname(root) }
+    const h2 = createFakeMaintenance({ status: borrowed })
+    await expect(h2.service.handleHeadChange(repo)).rejects.toThrow(/不一致/)
+    expect(h2.calls.maintenance).toBe(0)
+    expect(h2.calls.index).toEqual([])
+    expect(h2.service.state(repo).cooldownUntil).toBeUndefined()
+
+    const uninitialized = { ...STALE_STATUS, initialized: false }
+    const h3 = createFakeMaintenance({ status: uninitialized })
+    await expect(h3.service.handleHeadChange(repo)).rejects.toThrow(/尚未初始化/)
+    expect(h3.calls.maintenance).toBe(0)
+    expect(h3.calls.index).toEqual([])
+    expect(h3.service.state(repo).cooldownUntil).toBeUndefined()
+  })
+
+  it('HEAD 变化：grace 可注入（默认 1000ms），sleep 结束前不预检也不进入维护窗口', async () => {
     const repo = makeGitRepo(true)
     const root = realpathSync(repo)
     const slept: number[] = []
@@ -827,8 +1064,8 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.service.state(repo).inFlight).toBe('head')
     release()
     await promise
-    expect(h.calls.maintenance).toBe(1)
     expect(h.calls.status).toEqual([root])
+    expect(h.calls.maintenance).toBe(0)
     expect(h.service.state(repo).inFlight).toBeUndefined()
 
     // 注入 0 时不 sleep
@@ -836,7 +1073,25 @@ describe('createIndexMaintenance 自动维护', () => {
     const h0 = createFakeMaintenance({ headGraceMs: 0, sleep: async (ms) => { slept0.push(ms) } })
     await h0.service.handleHeadChange(repo)
     expect(slept0).toEqual([])
-    expect(h0.calls.maintenance).toBe(1)
+    expect(h0.calls.maintenance).toBe(0)
+  })
+
+  it('HEAD 窗口内 status 期间库身份变化：拒绝写入且不写冷却', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const h = createFakeMaintenance({ status: STALE_STATUS })
+    let statusCalls = 0
+    h.controls.status = () => {
+      statusCalls += 1
+      if (statusCalls === 2) writeFileSync(join(repo, '.codegraph', 'codegraph.db'), Buffer.alloc(10, 0))
+      return STALE_STATUS
+    }
+    await expect(h.service.handleHeadChange(repo)).rejects.toThrow(/索引库身份已变化/)
+    expect(h.calls.status).toEqual([root, root])
+    expect(h.calls.maintenance).toBe(1)
+    expect(h.calls.index).toEqual([])
+    expect(h.calls.sync).toEqual([])
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
   })
 
   it('HEAD 变化：autoIndex=false 时绝不调用 status/index/sync，也不进维护窗口', async () => {
@@ -871,7 +1126,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.calls.maintenance).toBe(2)
     expect(h.service.state(repo).lastFailure?.action).toBe('index')
 
-    // sync 失败与 status 失败也各自记录最近错误、不写冷却
+    // sync 失败与窗外 status 失败也各自记录最近错误、不写冷却
     const pendingStatus = { ...FRESH_STATUS, pendingChanges: { added: 1, modified: 0, removed: 0 } }
     const hSync = createFakeMaintenance({ status: pendingStatus })
     hSync.controls.syncError = new Error('sync boom\nhead-sync-boom')
@@ -888,7 +1143,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(statusError?.message).toContain('head-status-boom')
     expect(hStatus.service.state(repo).lastFailure).toMatchObject({ action: 'status' })
     expect(hStatus.service.state(repo).cooldownUntil).toBeUndefined()
-    expect(hStatus.calls.maintenance).toBe(1)
+    expect(hStatus.calls.maintenance).toBe(0)
   })
 
   it('HEAD 变化尊重阶段 2 已有的失败冷却（不绕过手动清冷却）', async () => {
@@ -910,6 +1165,7 @@ describe('createIndexMaintenance 自动维护', () => {
     h.service.clearCooldown(repo)
     await h.service.handleHeadChange(repo)
     expect(h.calls.maintenance).toBe(1)
+    expect(h.calls.status).toEqual([root, root, root])
     expect(h.calls.index).toEqual([root])
   })
 
@@ -917,6 +1173,7 @@ describe('createIndexMaintenance 自动维护', () => {
     const repo = makeGitRepo(true)
     const root = realpathSync(repo)
     const h = createFakeMaintenance({ status: STALE_STATUS })
+    h.controls.status = () => STALE_STATUS
     const entered = deferred()
     const release = deferred()
     let indexCalls = 0
@@ -932,13 +1189,13 @@ describe('createIndexMaintenance 自动维护', () => {
     await entered.promise
     // 在途期间连续两次变化只合并成一个 dirty 标记
     const third = h.service.handleHeadChange(repo)
-    expect(h.calls.status).toEqual([root])
+    expect(h.calls.status).toEqual([root, root])
     expect(h.calls.maintenance).toBe(1)
     expect(h.service.state(repo).inFlight).toBe('head')
     release.resolve()
     await Promise.all([first, second, third])
     expect(h.calls.maintenance).toBe(2)
-    expect(h.calls.status).toEqual([root, root])
+    expect(h.calls.status).toEqual([root, root, root, root])
     expect(h.calls.index).toEqual([root, root])
     expect(h.service.state(repo).inFlight).toBeUndefined()
   })
@@ -961,7 +1218,7 @@ describe('createIndexMaintenance 自动维护', () => {
     await first
     await new Promise((resolveSleep) => setTimeout(resolveSleep, 10))
     expect(h.calls.maintenance).toBe(1)
-    expect(h.calls.status).toEqual([root])
+    expect(h.calls.status).toEqual([root, root])
     expect(h.calls.index).toEqual([root])
     expect(h.service.state(repo).inFlight).toBeUndefined()
   })
@@ -988,7 +1245,7 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(h.service.state(repo).lastFailure).toBeUndefined()
     expect(h.service.state(repo).cooldownUntil).toBeUndefined()
 
-    // 窗口已排队但 work 尚未执行：pending（canRun=false）到达后不写盘
+    // 窗已通过预检并排队但 work 尚未执行：pending（canRun=false）到达后不写盘
     const h2 = createFakeMaintenance({ status: STALE_STATUS })
     let queuedWork: (() => Promise<void>) | undefined
     h2.controls.maintenance = (work) => new Promise<void>((resolveRun, rejectRun) => {
@@ -1003,17 +1260,19 @@ describe('createIndexMaintenance 自动维护', () => {
     const queuedRun = h2.service.handleHeadChange(repo)
     await new Promise((resolveSleep) => setTimeout(resolveSleep, 0))
     expect(queuedWork).toBeDefined()
+    expect(h2.calls.status).toEqual([root])
     h2.controls.canRunHeadMaintenance = () => false
     await queuedWork!()
     await queuedRun
     expect(h2.calls.maintenance).toBe(1)
-    expect(h2.calls.status).toEqual([])
+    expect(h2.calls.status).toEqual([root])
     expect(h2.calls.index).toEqual([])
     expect(h2.calls.sync).toEqual([])
     expect(h2.service.state(repo).lastFailure).toBeUndefined()
 
     // 窗口排队期间 root 被删除：拿到窗口后同样跳过
     const repo3 = makeGitRepo(true)
+    const root3 = realpathSync(repo3)
     const h3 = createFakeMaintenance({ status: STALE_STATUS })
     let queuedWork3: (() => Promise<void>) | undefined
     h3.controls.maintenance = (work) => new Promise<void>((resolveRun, rejectRun) => {
@@ -1032,13 +1291,478 @@ describe('createIndexMaintenance 自动维护', () => {
     await queuedWork3!()
     await queuedRun3
     expect(h3.calls.maintenance).toBe(1)
-    expect(h3.calls.status).toEqual([])
+    expect(h3.calls.status).toEqual([root3])
     expect(h3.calls.index).toEqual([])
     expect(h3.calls.sync).toEqual([])
     expect(h3.service.state(repo3).lastFailure).toBeUndefined()
     // 原 repo 仍在，未被前置测试破坏
     expect(existsSync(join(repo, '.codegraph', 'codegraph.db'))).toBe(true)
     expect(root).toBe(realpathSync(repo))
+  })
+})
+
+describe('成功校验缓存、失效与取消', () => {
+  it('成功校验缓存默认 TTL 20s：TTL 内热路径跳过 status，过期后重新校验', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    let clock = 1_000
+    const h = createFakeMaintenance({ now: () => clock })
+    await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+    await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+    expect(h.calls.status).toEqual([root])
+    clock += 19_999
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toEqual([root])
+    clock += 2
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toEqual([root, root])
+    expect(h.calls.maintenance).toBe(0)
+  })
+
+  it('缓存键含索引身份：WAL/追加写入不失效，替换数据库文件即失效', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    let clock = 2_000
+    const h = createFakeMaintenance({ now: () => clock })
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(1)
+
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db-wal'), 'wal-bytes')
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), Buffer.concat([dbBytes(), Buffer.from('append')]))
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(1)
+
+    const replacement = join(repo, '.codegraph', 'codegraph.next')
+    writeFileSync(replacement, dbBytes('replacement'))
+    renameSync(replacement, join(repo, '.codegraph', 'codegraph.db'))
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toEqual([root, root])
+  })
+
+  it('invalidate/forget/HEAD 都会使缓存失效；子目录与无参 invalidate 同样生效', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const sub = join(repo, 'src')
+    mkdirSync(sub)
+    const h = createFakeMaintenance()
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(1)
+
+    h.service.invalidate(repo)
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(2)
+
+    h.service.invalidate(sub)
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(3)
+
+    h.service.forget(repo)
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(4)
+
+    h.service.invalidate()
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(5)
+
+    // HEAD 变化立即失效，即使窗外预检无写需求也会让下一次 ensureReady 重新读 status。
+    await h.service.handleHeadChange(repo)
+    expect(h.calls.status).toHaveLength(6)
+    expect(h.calls.maintenance).toBe(0)
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toHaveLength(7)
+  })
+
+  it('缓存按 LRU 限额淘汰最久未用条目', async () => {
+    const repos = [makeGitRepo(true), makeGitRepo(true), makeGitRepo(true)]
+    const roots = repos.map((repo) => realpathSync(repo))
+    const h = createFakeMaintenance({ statusCacheMaxEntries: 2 })
+    for (const repo of repos) await h.service.ensureReady(repo)
+    expect(h.calls.status).toEqual(roots)
+    await h.service.ensureReady(repos[2])
+    await h.service.ensureReady(repos[1])
+    expect(h.calls.status).toEqual(roots)
+    await h.service.ensureReady(repos[0])
+    expect(h.calls.status).toEqual([...roots, roots[0]])
+  })
+
+  it('在途校验期间被 invalidate 时，旧 status 结果不写回缓存', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const h = createFakeMaintenance()
+    const entered = deferred()
+    const release = deferred()
+    h.controls.status = async (_root, signal) => {
+      entered.resolve()
+      await release.promise
+      expect(signal?.aborted).toBe(false)
+      return FRESH_STATUS
+    }
+    const pending = h.service.ensureReady(repo)
+    await entered.promise
+    h.service.invalidate(repo)
+    release.resolve()
+    await expect(pending).resolves.toBe(root)
+    h.controls.status = undefined
+    h.setStatus(FRESH_STATUS)
+    await h.service.ensureReady(repo)
+    expect(h.calls.status).toEqual([root, root])
+  })
+
+  it('局部 invalidate(A) 只失效 A 的缓存，不影响 B 的快路径', async () => {
+    const a = makeGitRepo(true)
+    const b = makeGitRepo(true)
+    const rootA = realpathSync(a)
+    const rootB = realpathSync(b)
+    const h = createFakeMaintenance()
+    await h.service.ensureReady(a)
+    await h.service.ensureReady(b)
+    expect(h.calls.status).toEqual([rootA, rootB])
+    h.service.invalidate(a)
+    await h.service.ensureReady(a)
+    await h.service.ensureReady(b)
+    expect(h.calls.status).toEqual([rootA, rootB, rootA])
+    h.service.invalidate(b)
+    await h.service.ensureReady(b)
+    await h.service.ensureReady(a)
+    expect(h.calls.status).toEqual([rootA, rootB, rootA, rootB])
+  })
+
+  it('在途校验期间局部 invalidate(A) 只让 A 的结果不写回，B 的缓存仍命中', async () => {
+    const a = makeGitRepo(true)
+    const b = makeGitRepo(true)
+    const rootA = realpathSync(a)
+    const rootB = realpathSync(b)
+    const h = createFakeMaintenance()
+    await h.service.ensureReady(a)
+    await h.service.ensureReady(b)
+    expect(h.calls.status).toEqual([rootA, rootB])
+    h.service.invalidate(a)
+    const entered = deferred()
+    const release = deferred()
+    h.controls.status = async (root) => {
+      if (root === rootA) {
+        entered.resolve()
+        await release.promise
+      }
+      return FRESH_STATUS
+    }
+    const pending = h.service.ensureReady(a)
+    await entered.promise
+    h.service.invalidate(a)
+    await h.service.ensureReady(b)
+    expect(h.calls.status).toEqual([rootA, rootB, rootA])
+    release.resolve()
+    await expect(pending).resolves.toBe(rootA)
+    h.controls.status = undefined
+    await h.service.ensureReady(a)
+    expect(h.calls.status).toEqual([rootA, rootB, rootA, rootA])
+  })
+
+  it('无参 invalidate 全量清空并用 epoch 阻止旧在途结果回写', async () => {
+    const a = makeGitRepo(true)
+    const b = makeGitRepo(true)
+    const rootA = realpathSync(a)
+    const rootB = realpathSync(b)
+    const h = createFakeMaintenance()
+    await h.service.ensureReady(a)
+    await h.service.ensureReady(b)
+    expect(h.calls.status).toEqual([rootA, rootB])
+    h.service.invalidate(a)
+    const entered = deferred()
+    const release = deferred()
+    h.controls.status = async (root) => {
+      if (root === rootA) {
+        entered.resolve()
+        await release.promise
+      }
+      return FRESH_STATUS
+    }
+    const pending = h.service.ensureReady(a)
+    await entered.promise
+    h.service.invalidate()
+    release.resolve()
+    await expect(pending).resolves.toBe(rootA)
+    h.controls.status = undefined
+    await h.service.ensureReady(a)
+    await h.service.ensureReady(b)
+    expect(h.calls.status).toEqual([rootA, rootB, rootA, rootA, rootB])
+  })
+
+  it('status 完成前后库身份变化时不缓存旧结果（避免把旧 status 归到新库）', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const h = createFakeMaintenance()
+    let replaced = false
+    h.controls.status = () => {
+      if (!replaced) {
+        replaced = true
+        const next = join(repo, '.codegraph', 'codegraph.next')
+        writeFileSync(next, dbBytes('new-db'))
+        renameSync(next, join(repo, '.codegraph', 'codegraph.db'))
+      }
+      return FRESH_STATUS
+    }
+    await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+    expect(h.calls.status).toEqual([root])
+    await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+    expect(h.calls.status).toEqual([root, root])
+    // 第二次 status 前后身份一致，成功结果才进入缓存；第三次热路径命中。
+    await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+    expect(h.calls.status).toEqual([root, root])
+  })
+
+  it('busy/incomplete 不写成功校验缓存，每次热路径仍核对 status', async () => {
+    const repo = makeGitRepo(true)
+    const busy = { ...FRESH_STATUS, rebuildInProgress: true }
+    const hBusy = createFakeMaintenance({ status: busy })
+    await expect(hBusy.service.ensureReady(repo)).resolves.toBe(realpathSync(repo))
+    await expect(hBusy.service.ensureReady(repo)).resolves.toBe(realpathSync(repo))
+    expect(hBusy.calls.status).toHaveLength(2)
+    expect(hBusy.calls.maintenance).toBe(0)
+
+    const partial = { ...FRESH_STATUS, index: { ...FRESH_STATUS.index, state: 'partial' } }
+    const hPartial = createFakeMaintenance({ status: partial })
+    await expect(hPartial.service.ensureReady(repo)).resolves.toBe(realpathSync(repo))
+    await expect(hPartial.service.ensureReady(repo)).resolves.toBe(realpathSync(repo))
+    expect(hPartial.calls.status).toHaveLength(2)
+    expect(hPartial.calls.index).toEqual([])
+  })
+
+  it('非 Git 显式索引项目即使过期也不自动重建（仅 Git 项目/worktree auto init/rebuild）', async () => {
+    const plain = mkdtempSync(join(sandbox, 'manual-stale-index-'))
+    writeValidIndex(plain)
+    const root = realpathSync(plain)
+    const h = createFakeMaintenance({ status: STALE_STATUS })
+    await expect(h.service.ensureReady(plain)).resolves.toBe(root)
+    expect(h.calls.status).toEqual([root])
+    expect(h.calls.index).toEqual([])
+    expect(h.calls.maintenance).toBe(0)
+    expect(h.service.state(plain).lastFailure).toBeUndefined()
+    expect(h.service.state(plain).cooldownUntil).toBeUndefined()
+  })
+
+  it('ensureReady 拒绝 worktreeMismatch/借根/未初始化 status：不重建也不写冷却', async () => {
+    const repo = makeGitRepo(true)
+    const h = createFakeMaintenance({
+      status: { ...STALE_STATUS, worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' } },
+    })
+    await expect(h.service.ensureReady(repo)).rejects.toThrow(/worktreeMismatch/)
+    expect(h.calls.status).toHaveLength(1)
+    expect(h.calls.index).toEqual([])
+    expect(h.calls.maintenance).toBe(0)
+    expect(h.service.state(repo).lastFailure).toBeUndefined()
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+
+    const borrowed = { ...STALE_STATUS, projectPath: '/somewhere/else' }
+    const h2 = createFakeMaintenance({ status: borrowed })
+    await expect(h2.service.ensureReady(repo)).rejects.toThrow(/不一致/)
+    expect(h2.calls.index).toEqual([])
+    expect(h2.calls.maintenance).toBe(0)
+    expect(h2.service.state(repo).cooldownUntil).toBeUndefined()
+
+    const uninitialized = { ...STALE_STATUS, initialized: false }
+    const h3 = createFakeMaintenance({ status: uninitialized })
+    await expect(h3.service.ensureReady(repo)).rejects.toThrow(/尚未初始化/)
+    expect(h3.calls.index).toEqual([])
+    expect(h3.service.state(repo).cooldownUntil).toBeUndefined()
+  })
+
+  it('init 后校验：空库/短库/只有 lessons.db 均不算成功；init 后 status 借根或 worktreeMismatch 被拒绝', async () => {
+    for (const write of [
+      (root: string) => writeFileSync(join(root, '.codegraph', 'codegraph.db'), ''),
+      (root: string) => writeFileSync(join(root, '.codegraph', 'codegraph.db'), Buffer.alloc(40)),
+      (root: string) => {
+        mkdirSync(join(root, '.codegraph'), { recursive: true })
+        writeFileSync(join(root, '.codegraph', 'lessons.db'), dbBytes('lessons'))
+      },
+    ]) {
+      const repo = makeGitRepo()
+      const root = realpathSync(repo)
+      const h = createFakeMaintenance()
+      h.controls.init = (r) => { mkdirSync(join(r, '.codegraph'), { recursive: true }); write(r) }
+      await expect(h.service.ensureReady(repo)).rejects.toThrow(/仍不是已索引状态/)
+      expect(h.calls.index).toEqual([])
+      expect(h.calls.maintenance).toBe(1)
+      expect(h.service.state(repo).cooldownUntil).toBeDefined()
+      expect(h.service.state(root).lastFailure?.action).toBe('init')
+    }
+
+    const repoLoan = makeGitRepo()
+    const rootLoan = realpathSync(repoLoan)
+    const hBorrow = createFakeMaintenance({
+      status: { ...FRESH_STATUS, projectPath: dirname(rootLoan) },
+    })
+    await expect(hBorrow.service.ensureReady(repoLoan)).rejects.toThrow(/不一致/)
+    expect(hBorrow.calls.init).toEqual([rootLoan])
+    expect(hBorrow.calls.index).toEqual([])
+    expect(hBorrow.calls.maintenance).toBe(1)
+
+    const mismatchedRepo = makeGitRepo()
+    const hMismatch = createFakeMaintenance({
+      status: { ...FRESH_STATUS, worktreeMismatch: { worktreeRoot: '/wt', indexRoot: '/main' } },
+    })
+    await expect(hMismatch.service.ensureReady(mismatchedRepo)).rejects.toThrow(/worktreeMismatch/)
+    expect(hMismatch.calls.index).toEqual([])
+    expect(hMismatch.calls.maintenance).toBe(1)
+  })
+
+  it('空 .codegraph/、短库与仅 lessons.db 都不算已索引：Git 项目仍自动 init，非 Git 不写盘', async () => {
+    for (const seed of [
+      (root: string) => { mkdirSync(join(root, '.codegraph'), { recursive: true }) },
+      (root: string) => {
+        mkdirSync(join(root, '.codegraph'), { recursive: true })
+        writeFileSync(join(root, '.codegraph', 'codegraph.db'), '')
+        writeFileSync(join(root, '.codegraph', 'lessons.db'), dbBytes('lessons'))
+      },
+      (root: string) => {
+        mkdirSync(join(root, '.codegraph'), { recursive: true })
+        writeFileSync(join(root, '.codegraph', 'codegraph.db'), Buffer.alloc(99))
+      },
+    ]) {
+      const repo = makeGitRepo()
+      const root = realpathSync(repo)
+      seed(repo)
+      const h = createFakeMaintenance()
+      await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+      expect(h.calls.init).toEqual([root])
+      expect(h.calls.maintenance).toBe(1)
+      expect(readFileSync(join(repo, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText())
+    }
+
+    const plain = mkdtempSync(join(sandbox, 'plain-empty-index-'))
+    mkdirSync(join(plain, '.codegraph'))
+    writeFileSync(join(plain, '.codegraph', 'lessons.db'), dbBytes('lessons'))
+    const hPlain = createFakeMaintenance()
+    await expect(hPlain.service.ensureReady(plain)).rejects.toThrow(/只能自动初始化 Git 仓库或 worktree/)
+    expect(hPlain.calls.init).toEqual([])
+    expect(hPlain.calls.maintenance).toBe(0)
+  })
+
+  it('single-flight 多等待者：一个取消不中断仍有需求者，全部取消才中止底层信号且不写冷却', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const h = createFakeMaintenance()
+    const entered = deferred()
+    const release = deferred()
+    let statusSignal: AbortSignal | undefined
+    h.controls.status = async (_root, signal) => {
+      statusSignal = signal
+      entered.resolve()
+      await release.promise
+      return FRESH_STATUS
+    }
+    const firstAbort = new AbortController()
+    const secondAbort = new AbortController()
+    const first = h.service.ensureReady(repo, firstAbort.signal)
+    const second = h.service.ensureReady(repo, secondAbort.signal)
+    await entered.promise
+    firstAbort.abort()
+    const firstError = await first.then(() => undefined, (e: unknown) => e as Error)
+    expect(firstError?.name).toBe('AbortError')
+    expect((firstError as Error & { cancelled?: boolean }).cancelled).toBe(true)
+    expect(statusSignal?.aborted).toBe(false)
+    expect(h.calls.status).toEqual([root])
+    release.resolve()
+    await expect(second).resolves.toBe(root)
+    expect(h.service.state(repo).lastFailure).toBeUndefined()
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+    expect(h.calls.statusSignals[0]?.aborted).toBe(false)
+  })
+
+  it('single-flight 全部等待者取消：中止底层信号、不写失败/冷却/缓存，随后可重试', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const h = createFakeMaintenance()
+    const started = deferred()
+    let captured: AbortSignal | undefined
+    let aborted = false
+    h.controls.status = (_root, signal) => {
+      captured = signal
+      started.resolve()
+      return new Promise<unknown>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          aborted = true
+          reject(signal.reason)
+        }, { once: true })
+      })
+    }
+    const controller = new AbortController()
+    const pending = h.service.ensureReady(repo, controller.signal)
+    await started.promise
+    controller.abort()
+    const error = await pending.then(() => undefined, (e: unknown) => e as Error)
+    expect(error?.name).toBe('AbortError')
+    expect(error && (error as Error & { cancelled?: boolean }).cancelled).toBe(true)
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 0))
+    expect(aborted).toBe(true)
+    expect(captured?.aborted).toBe(true)
+    expect(h.service.state(repo).lastFailure).toBeUndefined()
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+    expect(h.service.state(repo).inFlight).toBeUndefined()
+
+    h.controls.status = undefined
+    await expect(h.service.ensureReady(repo)).resolves.toBe(root)
+    expect(h.calls.status).toEqual([root, root])
+    expect(h.service.state(repo).lastFailure).toBeUndefined()
+  })
+
+  it('已取消的 signal 立即拒绝，不执行 status/init 也不再写冷却', async () => {
+    const repo = makeGitRepo()
+    const h = createFakeMaintenance()
+    const controller = new AbortController()
+    controller.abort()
+    const error = await h.service.ensureReady(repo, controller.signal).then(() => undefined, (e: unknown) => e as Error)
+    expect(error?.name).toBe('AbortError')
+    expect((error as Error & { cancelled?: boolean }).cancelled).toBe(true)
+    expect(h.calls).toMatchObject({ status: [], init: [], index: [], maintenance: 0 })
+    expect(h.service.state(repo).lastFailure).toBeUndefined()
+    expect(h.service.state(repo).cooldownUntil).toBeUndefined()
+  })
+
+  it('自动重建/自动 init 经 deps.maintenance(root, signal) 并传递 AbortSignal；取消不写冷却', async () => {
+    const repo = makeGitRepo(true)
+    const root = realpathSync(repo)
+    const h = createFakeMaintenance({ status: STALE_STATUS })
+    await h.service.ensureReady(repo)
+    expect(h.calls.maintenance).toBe(1)
+    expect(h.calls.maintenanceRoots).toEqual([root])
+    expect(h.calls.maintenanceSignals[0]).toBeInstanceOf(AbortSignal)
+    expect(h.calls.statusSignals[1]).toBeInstanceOf(AbortSignal)
+    expect(h.calls.indexSignals[0]).toBeInstanceOf(AbortSignal)
+    expect(h.calls.indexSignals[0]?.aborted).toBe(false)
+
+    const uninitRepo = makeGitRepo()
+    const hInit = createFakeMaintenance()
+    await hInit.service.ensureReady(uninitRepo)
+    expect(hInit.calls.maintenanceRoots).toEqual([realpathSync(uninitRepo)])
+    expect(hInit.calls.initSignals[0]).toBeInstanceOf(AbortSignal)
+    expect(hInit.calls.initSignals[0]?.aborted).toBe(false)
+
+    // 重建中取消：不写冷却、不写缓存，下一次仍可重试。
+    const abortRepo = makeGitRepo(true)
+    const abortRoot = realpathSync(abortRepo)
+    const hAbort = createFakeMaintenance({ status: STALE_STATUS })
+    const entered = deferred()
+    let indexSignal: AbortSignal | undefined
+    hAbort.controls.index = (_root, signal) => new Promise<void>((_resolve, reject) => {
+      indexSignal = signal
+      entered.resolve()
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    const controller = new AbortController()
+    const pending = hAbort.service.ensureReady(abortRepo, controller.signal)
+    await entered.promise
+    expect(indexSignal?.aborted).toBe(false)
+    controller.abort()
+    const error = await pending.then(() => undefined, (e: unknown) => e as Error)
+    expect(error?.name).toBe('AbortError')
+    expect(indexSignal?.aborted).toBe(true)
+    expect(hAbort.service.state(abortRoot).lastFailure).toBeUndefined()
+    expect(hAbort.service.state(abortRoot).cooldownUntil).toBeUndefined()
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 0))
+    hAbort.controls.index = undefined
+    await expect(hAbort.service.ensureReady(abortRepo)).resolves.toBe(abortRoot)
+    expect(hAbort.calls.index).toHaveLength(2)
   })
 })
 
@@ -1225,47 +1949,51 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
     const stub = writeNamedStub('nested-status', [
       "const args = process.argv.slice(2)",
       "if (args[0] === '--version') { console.log('1.6.7'); process.exit(0) }",
-      'const parent = ' + JSON.stringify(main),
-      'const child = ' + JSON.stringify(nested),
+      'const parent = fs.realpathSync(' + JSON.stringify(main) + ')',
+      'const child = fs.realpathSync(' + JSON.stringify(nested) + ')',
       "if (args[0] === 'init') {",
       "  fs.mkdirSync(path.join(args.at(-1), '.codegraph'))",
-      "  fs.writeFileSync(path.join(args.at(-1), '.codegraph', 'codegraph.db'), 'child')",
+      "  const db = Buffer.alloc(100); db.write('SQLite format 3'); fs.writeFileSync(path.join(args.at(-1), '.codegraph', 'codegraph.db'), db)",
       '}',
       "const projectPath = fs.existsSync(path.join(child, '.codegraph', 'codegraph.db')) ? child : parent",
       'console.log(JSON.stringify({ initialized: true, projectPath, fileCount: projectPath === child ? 2 : 99 }))',
     ])
-    const routes = mountBridgeApp(stub, { defaultPath: main })
+    const mainReal = realpathSync(main)
+    const nestedReal = realpathSync(nested)
+    const subReal = realpathSync(sub)
+    const routes = mountBridgeApp(stub, { defaultPath: mainReal })
     const deps = bridgeMocks.state.deps!
     const list = async (route = 'summary/list') => {
       const response = await callRoute(routes, '/api/dsh-codegraph/' + route)
-      return (response.body?.projects as Array<{ path: string; indexed: boolean }>).filter((row) => row.path.startsWith(main))
+      return (response.body?.projects as Array<{ path: string; indexed: boolean }>)
+        .filter((row) => row.path === mainReal || row.path === subReal || row.path === nestedReal)
     }
     const status = () => callRoute(routes, '/api/dsh-codegraph/status', {
-      url: '/api/dsh-codegraph/status?path=' + encodeURIComponent(sub),
+      url: '/api/dsh-codegraph/status?path=' + encodeURIComponent(subReal),
     })
     try {
-      deps.onProjectPath!(sub)
-      expect((await status()).body?.status).toMatchObject({ initialized: false, projectPath: sub })
-      expect(await list()).toMatchObject([{ path: main, indexed: true }, { path: sub, indexed: false }])
-      const sync = await callRoute(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: sub } })
+      deps.onProjectPath!(subReal)
+      expect((await status()).body?.status).toMatchObject({ initialized: false, projectPath: subReal })
+      expect(await list()).toMatchObject([{ path: mainReal, indexed: true }, { path: subReal, indexed: false }])
+      const sync = await callRoute(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: subReal } })
       expect(sync.body?.error).toContain('当前仓库没有可同步的索引')
       for (const [route, body] of [['rename', { name: 'child' }], ['visibility', { hidden: true }], ['describe', { text: 'manual note' }]] as const) {
         const response = await callRoute(routes, '/api/dsh-codegraph/summary/' + route, {
-          method: 'POST', body: { path: sub, ...body },
+          method: 'POST', body: { path: subReal, ...body },
         })
         expect(response.status).toBe(200)
       }
-      await deps.beforeCall!({ name: 'mcp__codegraph__codegraph_explore', args: { projectPath: sub }, projectPath: sub })
-      deps.onProjectPath!(nested)
+      await deps.beforeCall!({ name: 'mcp__codegraph__codegraph_explore', args: { projectPath: subReal }, projectPath: subReal })
+      deps.onProjectPath!(nestedReal)
       for (const route of ['summary/list', 'projects']) {
         const rows = await list(route)
         expect(rows).toHaveLength(2)
-        expect(rows.find((row) => row.path === nested)).toMatchObject({
+        expect(rows.find((row) => row.path === nestedReal)).toMatchObject({
           name: 'child', indexed: true, hidden: true, summary: { text: 'manual note', source: 'manual' },
         })
       }
-      expect((await status()).body?.status).toMatchObject({ initialized: true, projectPath: nested, fileCount: 2 })
-      expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+      expect((await status()).body?.status).toMatchObject({ initialized: true, projectPath: nestedReal, fileCount: 2 })
+      expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe(dbText('main-index'))
     } finally {
       routes.cleanup()
     }
@@ -1273,36 +2001,72 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
 
   it('手动 /init /index /sync /uninit 全部经过桥接维护窗口；诊断字段可见', async () => {
     bridgeMocks.state.maintenanceCalls = 0
-    const echo = writeNamedStub('bridge-echo', [
-      'console.log(JSON.stringify(process.argv.slice(2)))',
+    const cli = writeNamedStub('bridge-manual-cli', [
+      'const args = process.argv.slice(2)',
+      'const command = args[0]',
+      'const target = args[args.length - 1]',
+      'const indexDir = path.join(target, ".codegraph")',
+      'const dbPath = path.join(indexDir, "codegraph.db")',
+      'const hasIndex = fs.existsSync(dbPath)',
+      'if (command === "status") {',
+      '  if (hasIndex && fs.statSync(dbPath).size >= 100) console.log(JSON.stringify({ initialized: true, projectPath: target, pendingChanges: { added: 0, modified: 0, removed: 0 }, version: "1.6.7", index: { builtWithVersion: "1.6.7", builtWithExtractionVersion: 25, currentExtractionVersion: 25, reindexRecommended: false } }))',
+      '  else console.log(JSON.stringify({ initialized: false, version: "1.6.7" }))',
+      '  process.exit(0)',
+      '}',
+      'if (command === "init" || command === "index") {',
+      '  fs.mkdirSync(indexDir, { recursive: true })',
+      '  const db = Buffer.alloc(100)',
+      '  db.write("SQLite format 3")',
+      '  fs.writeFileSync(dbPath, db)',
+      '  console.log(command === "init" ? "Initialized index" : "Indexed project")',
+      '  process.exit(0)',
+      '}',
+      'if (command === "sync") {',
+      '  if (!hasIndex) { console.error("not initialized"); process.exit(1) }',
+      '  console.log("Synced index")',
+      '  process.exit(0)',
+      '}',
+      'if (command === "uninit") {',
+      '  fs.rmSync(indexDir, { recursive: true, force: true })',
+      '  console.log("Uninitialized project")',
+      '  process.exit(0)',
+      '}',
+      'console.log("Unsupported command: " + command)',
+      'process.exit(1)',
     ])
-    const routes = mountBridgeApp(echo)
+    const routes = mountBridgeApp(cli)
     const deps = bridgeMocks.state.deps
     expect(deps?.beforeCall).toBeTypeOf('function')
 
     const freshInit = mkdtempSync(join(sandbox, 'manual-init-'))
-    const freshSync = mkdtempSync(join(sandbox, 'manual-sync-'))
+    const freshSync = makeGitRepo(true)
     const freshIndex = makeGitRepo(true)
     const freshUninit = makeGitRepo(true)
 
     let before = bridgeMocks.state.maintenanceCalls
     let capture = await callRoute(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: freshInit } })
     expect(capture.status).toBe(200)
+    expect(String(capture.body?.output)).toContain('Initialized index')
+    expect(existsSync(join(freshInit, '.codegraph', 'codegraph.db'))).toBe(true)
     expect(bridgeMocks.state.maintenanceCalls).toBe(before + 1)
 
     before = bridgeMocks.state.maintenanceCalls
     capture = await callRoute(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: freshSync } })
     expect(capture.status).toBe(200)
+    expect(String(capture.body?.output)).toContain('Synced index')
     expect(bridgeMocks.state.maintenanceCalls).toBe(before + 1)
 
     before = bridgeMocks.state.maintenanceCalls
     capture = await callRoute(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: freshIndex } })
     expect(capture.status).toBe(200)
+    expect(String(capture.body?.output)).toContain('Indexed project')
     expect(bridgeMocks.state.maintenanceCalls).toBe(before + 1)
 
     before = bridgeMocks.state.maintenanceCalls
     capture = await callRoute(routes, '/api/dsh-codegraph/uninit', { method: 'POST', body: { path: freshUninit } })
     expect(capture.status).toBe(200)
+    expect(String(capture.body?.output)).toContain('Uninitialized project')
+    expect(existsSync(join(freshUninit, '.codegraph'))).toBe(false)
     expect(bridgeMocks.state.maintenanceCalls).toBe(before + 1)
 
     const defaultPath = await callRoute(routes, '/api/dsh-codegraph/default-path')
@@ -1340,14 +2104,14 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
       "  if (n === 1) { console.error('init-stub-boom'); process.exit(5) }",
       '  const target = args[args.length - 1]',
       "  fs.mkdirSync(path.join(target, '.codegraph'), { recursive: true })",
-      "  fs.writeFileSync(path.join(target, '.codegraph', 'codegraph.db'), '')",
+      "  ;(() => { const db = Buffer.alloc(100); db.write('SQLite format 3'); fs.writeFileSync(path.join(target, '.codegraph', 'codegraph.db'), db) })()",
       "  console.log('done')",
       '  process.exit(0)',
       '}',
       "if (args[0] === 'status') {",
       '  const target = args[args.length - 1]',
       "  const indexed = fs.existsSync(path.join(target, '.codegraph', 'codegraph.db'))",
-      "  if (indexed) console.log(JSON.stringify({ version: '1.6.7', index: { builtWithVersion: '1.6.7', builtWithExtractionVersion: 25, currentExtractionVersion: 25, reindexRecommended: false } }))",
+      "  if (indexed) console.log(JSON.stringify({ initialized: true, projectPath: target, pendingChanges: { added: 0, modified: 0, removed: 0 }, version: '1.6.7', index: { builtWithVersion: '1.6.7', builtWithExtractionVersion: 25, currentExtractionVersion: 25, reindexRecommended: false } }))",
       "  else console.log(JSON.stringify({ initialized: false, version: '1.6.7' }))",
       '  process.exit(0)',
       '}',
@@ -1382,10 +2146,13 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
     const maintenanceStates = diagnose.body?.indexMaintenance as Array<Record<string, unknown>>
     expect(maintenanceStates[0]?.lastFailure).toMatchObject({ action: 'init', root, path: root })
 
-    // 手动 /index 清冷却并走同一维护窗口
-    const indexed = await callRoute(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: repo } })
-    expect(indexed.status).toBe(200)
-    expect(bridgeMocks.state.maintenanceCalls).toBe(2)
+    // 手动 /index 对未初始化仓库应拒绝（不写盘、不进维护窗口），但会清掉自动 init 冷却
+    const refused = await callRoute(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: repo } })
+    expect(refused.status).toBe(500)
+    expect(String(refused.body?.error)).toContain('当前仓库没有可重建的索引')
+    expect(bridgeMocks.state.maintenanceCalls).toBe(1)
+    const cleared = await callRoute(routes, '/api/dsh-codegraph/default-path')
+    expect((cleared.body?.indexMaintenance as Record<string, unknown>)?.cooldownRemainingMs).toBeUndefined()
 
     // 冷却已清：自动路径再次尝试 init，第二次成功建索引后 status 新鲜
     await expect(deps!.beforeCall!({
@@ -1394,7 +2161,7 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
       projectPath: repo,
     })).resolves.toBeUndefined()
     expect(existsSync(join(repo, '.codegraph', 'codegraph.db'))).toBe(true)
-    expect(bridgeMocks.state.maintenanceCalls).toBe(3)
+    expect(bridgeMocks.state.maintenanceCalls).toBe(2)
     expect(readFileSync(logFile, 'utf8')).toContain('"init","--yes","--local-only","--"')
   })
 
@@ -1415,7 +2182,7 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
       '  if (n >= 3) {',
       '    const target = args[args.length - 1]',
       "    fs.mkdirSync(path.join(target, '.codegraph'), { recursive: true })",
-      "    fs.writeFileSync(path.join(target, '.codegraph', 'codegraph.db'), '')",
+      "    ;(() => { const db = Buffer.alloc(100); db.write('SQLite format 3'); fs.writeFileSync(path.join(target, '.codegraph', 'codegraph.db'), db) })()",
       '  }',
       "  console.log('done')",
       '  process.exit(0)',
@@ -1423,7 +2190,7 @@ describe('index.ts 装配与手动维护窗口（stub CLI + 假 bridge）', () =
       "if (args[0] === 'status') {",
       '  const target = args[args.length - 1]',
       "  const indexed = fs.existsSync(path.join(target, '.codegraph', 'codegraph.db'))",
-      "  if (indexed) console.log(JSON.stringify({ version: '1.6.7', index: { builtWithVersion: '1.6.7', builtWithExtractionVersion: 25, currentExtractionVersion: 25, reindexRecommended: false } }))",
+      "  if (indexed) console.log(JSON.stringify({ initialized: true, projectPath: target, pendingChanges: { added: 0, modified: 0, removed: 0 }, version: '1.6.7', index: { builtWithVersion: '1.6.7', builtWithExtractionVersion: 25, currentExtractionVersion: 25, reindexRecommended: false } }))",
       "  else console.log(JSON.stringify({ initialized: false, version: '1.6.7' }))",
       '  process.exit(0)',
       '}',
@@ -1513,13 +2280,13 @@ describe('桥接装配：worktree/cleanup 生命周期与 HEAD watcher', () => {
     mkdirSync(join(worktree, '.git'))
     writeFileSync(join(worktree, '.git', 'HEAD'), 'ref: refs/heads/main\n')
     mkdirSync(join(worktree, '.codegraph'))
-    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), 'old-index')
+    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), dbBytes('old-index'))
     const logFile = join(sandbox, 'cleanup-wt-stub.log')
     const stub = writeNamedStub('cleanup-wt-stub', [
       `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
       "const args = process.argv.slice(2)",
-      "if (args[0] === 'init') { const root = args[args.length - 1]; fs.mkdirSync(path.join(root, '.codegraph'), { recursive: true }); fs.writeFileSync(path.join(root, '.codegraph', 'codegraph.db'), 'new') }",
-      `if (args[0] === 'status') { console.log(JSON.stringify(${JSON.stringify(FRESH_STATUS)})) } else { console.log('ok') }`,
+      "if (args[0] === 'init') { const root = args[args.length - 1]; fs.mkdirSync(path.join(root, '.codegraph'), { recursive: true }); const db = Buffer.alloc(100); db.write('SQLite format 3'); fs.writeFileSync(path.join(root, '.codegraph', 'codegraph.db'), db) }",
+      "if (args[0] === 'status') { const target = args[args.length - 1]; console.log(JSON.stringify({ ..." + JSON.stringify(FRESH_STATUS) + ", projectPath: target })) } else { console.log('ok') }",
     ])
     const routes = mountBridgeApp(stub, { defaultPath: worktree })
     try {
@@ -1558,7 +2325,7 @@ describe('桥接装配：worktree/cleanup 生命周期与 HEAD watcher', () => {
     bridgeMocks.state.maintenanceCalls = 0
     const worktree = mkdtempSync(join(sandbox, 'cleanup-retain-'))
     mkdirSync(join(worktree, '.codegraph'))
-    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), 'keep')
+    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), dbBytes('keep'))
     const echo = writeNamedStub('cleanup-retain-stub', ['console.log(JSON.stringify(process.argv.slice(2)))'])
     const routes = mountBridgeApp(echo, { defaultPath: worktree })
     try {
@@ -1586,13 +2353,13 @@ describe('桥接装配：worktree/cleanup 生命周期与 HEAD watcher', () => {
     }
     git(repo, ['commit', '--allow-empty', '-m', 'init'])
     mkdirSync(join(repo, '.codegraph'))
-    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), 'db')
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), dbBytes('db'))
     const logFile = join(sandbox, 'head-watch-stub.log')
     const pendingStatus = { ...FRESH_STATUS, pendingChanges: { added: 1, modified: 0, removed: 0 } }
     const stub = writeNamedStub('head-watch-stub', [
       `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
       "const args = process.argv.slice(2)",
-      `if (args[0] === 'status') { console.log(JSON.stringify(${JSON.stringify(pendingStatus)})) } else { console.log('ok') }`,
+      "if (args[0] === 'status') { const target = args[args.length - 1]; console.log(JSON.stringify({ ..." + JSON.stringify(pendingStatus) + ", projectPath: target })) } else { console.log('ok') }",
     ])
     const routes = mountBridgeApp(stub, { defaultPath: repo })
     const readLog = (): string[] => {
@@ -1625,12 +2392,12 @@ describe('桥接装配：worktree/cleanup 生命周期与 HEAD watcher', () => {
     mkdirSync(join(worktree, '.git'))
     writeFileSync(join(worktree, '.git', 'HEAD'), 'ref: refs/heads/main\n')
     mkdirSync(join(worktree, '.codegraph'))
-    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), 'keep-on-switch')
+    writeFileSync(join(worktree, '.codegraph', 'codegraph.db'), dbBytes('keep-on-switch'))
     const logFile = join(sandbox, 'cleanup-switch-stub.log')
     const stub = writeNamedStub('cleanup-switch-stub', [
       `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
       "const args = process.argv.slice(2)",
-      `if (args[0] === 'status') { console.log(JSON.stringify(${JSON.stringify(FRESH_STATUS)})) } else { console.log('ok') }`,
+      "if (args[0] === 'status') { const target = args[args.length - 1]; console.log(JSON.stringify({ ..." + JSON.stringify(FRESH_STATUS) + ", projectPath: target })) } else { console.log('ok') }",
     ])
     const routes = mountBridgeApp(stub, { defaultPath: worktree }, { withSettings: true })
     try {
