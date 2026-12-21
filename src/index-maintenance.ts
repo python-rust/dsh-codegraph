@@ -19,7 +19,7 @@
  *   - 自动重建永远不带 `--force`：那面旗子绕开 CLI 对家目录 / 文件系统根的保护。
  *   - 自动重建只能走维护窗口；手动维护也走同一窗口，否则会撞上游 writer lock。
  */
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 
 /** `locateIndex` 的最小结构形状：避免本模块反向依赖 index.ts（也便于独立单测）。 */
@@ -77,6 +77,27 @@ export function findGitWorktree(target: string): GitWorktreeInfo | undefined {
 /** 只要 Git 工作树根（不区分是否 linked worktree）。 */
 export function findGitWorktreeRoot(target: string): string | undefined {
   return findGitWorktree(target)?.root
+}
+
+/**
+ * 在 Git 根之上继续向上找已有的 CodeGraph 索引（带 `*.db` 的 `.codegraph/`）。
+ * `locateIndex` 会在 Git 根停止，这里专门回答「上游会不会越过边界借用父仓库索引」：
+ * 上游 `findNearestCodeGraphRoot` 不看 `.git`，会一路走到文件系统根。
+ */
+function ancestorIndexAboveGitRoot(gitRoot: string): string | undefined {
+  let current = dirname(gitRoot)
+  for (;;) {
+    let entries: string[] | undefined
+    try {
+      entries = readdirSync(join(current, '.codegraph'))
+    } catch {
+      entries = undefined
+    }
+    if (entries !== undefined && entries.some((name) => name.endsWith('.db'))) return current
+    const parent = dirname(current)
+    if (parent === current) return undefined
+    current = parent
+  }
 }
 
 /**
@@ -603,6 +624,16 @@ export function createIndexMaintenance(deps: IndexMaintenanceDeps): IndexMainten
           `CodeGraph bridge 拒绝借用主仓索引：未索引的 linked worktree ${git.root}（projectPath：${projectPath}）需要独立索引，`
           + `而 autoIndex=false 关闭了自动初始化。请手动运行 codegraph init --yes --local-only -- ${git.root} 后重试，或开启 autoIndex。`,
         )
+      }
+      if (git !== undefined) {
+        const parentIndex = ancestorIndexAboveGitRoot(git.root)
+        if (parentIndex !== undefined) {
+          throw new Error(
+            `CodeGraph bridge 拒绝借用父仓库索引：未索引的嵌套仓库 ${git.root}（projectPath：${projectPath}）`
+            + `不能回落到 ${parentIndex} 的索引，而 autoIndex=false 关闭了自动初始化。`
+            + `请手动运行 codegraph init --yes --local-only -- ${git.root} 后重试，或开启 autoIndex。`,
+          )
+        }
       }
       return undefined
     }

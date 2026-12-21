@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { createBridge, prepareBridgeDefinition, validateBridgeProjectPath } from '../src/bridge.js'
+import { appendExplorePathHint, createBridge, prepareBridgeDefinition, validateBridgeProjectPath } from '../src/bridge.js'
 import type { BridgeDeps } from '../src/bridge.js'
 import { createWorktreeLifecycle } from '../src/worktree-lifecycle.js'
 import type { ToolDefinitionLike } from '../src/bridge.js'
@@ -297,6 +297,44 @@ describe('桥接层纯函数', () => {
     expect(() => validateBridgeProjectPath({ projectPath: 42 })).toThrow(/absolute path/)
     expect(() => validateBridgeProjectPath({ projectPath: '/cross/repo' })).not.toThrow()
   })
+
+  it('appendExplorePathHint：只在最后一个 text 块末尾追加提示，幂等且不修改原结果', () => {
+    const original = {
+      content: [
+        { type: 'text', text: 'answer' },
+        { type: 'image', data: 'x' },
+        { type: 'text', text: 'footer' },
+      ],
+      structuredContent: { ok: true },
+    }
+    const decorated = appendExplorePathHint(original) as {
+      content: Array<Record<string, unknown>>
+      structuredContent?: unknown
+    }
+    expect(decorated).not.toBe(original)
+    expect(decorated.structuredContent).toBe(original.structuredContent)
+    expect(decorated.content).toHaveLength(3)
+    expect(decorated.content[0]).toBe(original.content[0])
+    expect(decorated.content[1]).toBe(original.content[1])
+    const text = decorated.content[2]?.text as string
+    expect(text.startsWith('footer\n\n> If the returned file paths are not the ones you need')).toBe(true)
+    expect(text).toContain('`projectPath`')
+    expect(text).toContain('`query`')
+    expect(text).toContain('src/foo/bar.ts')
+    expect(original.content[2]?.text).toBe('footer')
+
+    const again = appendExplorePathHint(decorated)
+    expect(again).toBe(decorated)
+    expect((decorated.content[2]?.text as string).split('If the returned file paths').length - 1).toBe(1)
+  })
+
+  it('appendExplorePathHint：字符串、错误结果与无 text 块的结果原样返回', () => {
+    expect(appendExplorePathHint('plain')).toBe('plain')
+    const error = { isError: true, content: [{ type: 'text', text: 'bad' }] }
+    expect(appendExplorePathHint(error)).toBe(error)
+    const imageOnly = { content: [{ type: 'image', data: 'x' }] }
+    expect(appendExplorePathHint(imageOnly)).toBe(imageOnly)
+  })
 })
 
 describe('单例桥接层', () => {
@@ -377,6 +415,18 @@ describe('单例桥接层', () => {
     await expect(Promise.resolve(tool?.execute?.({ query: 'q', projectPath: 'relative' }, {})))
       .rejects.toThrow(/absolute path/)
     expect(order).toEqual([])
+    await h.bridge.stop()
+  })
+
+  it('codegraph_explore 的 MCP 结果文本末尾追加路径提示', async () => {
+    const result = { content: [{ type: 'text', text: 'Found 1 symbol.' }] }
+    const h = makeHarness({ execute: async () => result })
+    await h.bridge.start()
+    const decorated = await Promise.resolve(h.rootTool()?.execute?.({ query: 'q', projectPath: '/x' }, {})) as {
+      content: Array<{ text: string }>
+    }
+    expect(decorated.content[0]?.text).toMatch(/^Found 1 symbol\.\n\n> If the returned file paths are not the ones you need/)
+    expect(result.content[0]?.text).toBe('Found 1 symbol.')
     await h.bridge.stop()
   })
 

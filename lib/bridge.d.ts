@@ -103,6 +103,11 @@ export declare function prepareBridgeDefinition(definition: ToolDefinitionLike):
 /** 检查一次模型调用的 projectPath；不 trim、不改写调用参数。 */
 export declare function validateBridgeProjectPath(args: unknown): void;
 /**
+ * 把路径提示追加到 MCP 结果最后一个 text 块末尾。只改 canonical MCP 结果
+ * `{ content: [...] }`；其它形状（单测里的字符串假结果、纯图片结果、错误结果）原样返回。
+ */
+export declare function appendExplorePathHint(result: unknown): unknown;
+/**
  * 创建桥接层。宿主的 tools 服务与 mcp-client/scope 都由调用方注入；这里不缓存在模块级，
  * 让每个插件实例拥有自己的生命周期（符合插件注册 effect 的归属规则）。
  */

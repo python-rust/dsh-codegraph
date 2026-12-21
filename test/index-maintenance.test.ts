@@ -129,6 +129,23 @@ function makeLinkedWorktree(indexed = false): { main: string; worktree: string }
   return { main, worktree }
 }
 
+function makeNestedGitRepo(options: { parentIndexed?: boolean; nestedIndexed?: boolean } = {}): { main: string; nested: string } {
+  const main = mkdtempSync(join(sandbox, 'git-main-'))
+  mkdirSync(join(main, '.git'))
+  if (options.parentIndexed !== false) {
+    mkdirSync(join(main, '.codegraph'))
+    writeFileSync(join(main, '.codegraph', 'codegraph.db'), 'main-index')
+  }
+  const nested = join(main, 'vendor', 'nested')
+  mkdirSync(join(nested, '.git'), { recursive: true })
+  mkdirSync(join(nested, 'src'), { recursive: true })
+  if (options.nestedIndexed === true) {
+    mkdirSync(join(nested, '.codegraph'))
+    writeFileSync(join(nested, '.codegraph', 'codegraph.db'), 'nested-index')
+  }
+  return { main, nested }
+}
+
 interface FakeOptions {
   autoIndex?: boolean
   now?: () => number
@@ -629,6 +646,44 @@ describe('createIndexMaintenance 自动维护', () => {
     expect(existsSync(join(worktree, '.codegraph', 'codegraph.db'))).toBe(true)
     expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
     expect(h.calls.init).not.toContain(realpathSync(main))
+  })
+
+  it('autoIndex=true：未索引的嵌套 Git 仓库在嵌套仓库根 init，不碰父仓库索引', async () => {
+    const { main, nested } = makeNestedGitRepo()
+    const h = createFakeMaintenance()
+    const sub = join(nested, 'src')
+    await expect(h.service.ensureReady(sub)).resolves.toBe(realpathSync(nested))
+    expect(h.calls.init).toEqual([realpathSync(nested)])
+    expect(h.calls.status).toEqual([realpathSync(nested)])
+    expect(existsSync(join(nested, '.codegraph', 'codegraph.db'))).toBe(true)
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+    expect(h.calls.init).not.toContain(realpathSync(main))
+  })
+
+  it('autoIndex=false：未索引的嵌套 Git 仓库直接拒绝，不借用父仓库索引也不写盘', async () => {
+    const { main, nested } = makeNestedGitRepo()
+    const h = createFakeMaintenance({ autoIndex: false })
+    const error = await h.service.ensureReady(join(nested, 'src')).then(() => undefined, (e: unknown) => e as Error)
+    expect(error?.message).toContain('嵌套仓库')
+    expect(error?.message).toContain('autoIndex=false')
+    expect(error?.message).toContain(realpathSync(nested))
+    expect(error?.message).toContain(realpathSync(main))
+    expect(h.calls.init).toEqual([])
+    expect(h.calls.status).toEqual([])
+    expect(h.calls.maintenance).toBe(0)
+    expect(existsSync(join(nested, '.codegraph'))).toBe(false)
+    expect(readFileSync(join(main, '.codegraph', 'codegraph.db'), 'utf8')).toBe('main-index')
+  })
+
+  it('autoIndex=false：未索引的嵌套 Git 仓库没有上层索引时仍放行且不写盘', async () => {
+    const { main, nested } = makeNestedGitRepo({ parentIndexed: false })
+    const h = createFakeMaintenance({ autoIndex: false })
+    await expect(h.service.ensureReady(nested)).resolves.toBeUndefined()
+    expect(h.calls.init).toEqual([])
+    expect(h.calls.status).toEqual([])
+    expect(h.calls.maintenance).toBe(0)
+    expect(existsSync(join(nested, '.codegraph'))).toBe(false)
+    expect(existsSync(join(main, '.codegraph'))).toBe(false)
   })
 
   it('autoIndex=false 且手动清冷却后仍不自动写盘（autoIndex 开关优先）', async () => {
