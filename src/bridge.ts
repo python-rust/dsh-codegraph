@@ -621,7 +621,12 @@ export function createBridge(deps: BridgeDeps): BridgeService {
         command: deps.command,
         args: ['serve', '--mcp'],
         cwd: neutral,
-        env: { CODEGRAPH_NO_DAEMON: '1', ...(deps.env ?? {}) },
+        env: {
+          CODEGRAPH_NO_DAEMON: '1',
+          // 上游默认最多等 3 秒就返回旧索引；0 = 冷启动首次调用等待补同步完成。
+          CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS: '0',
+          ...(deps.env ?? {}),
+        },
         failOnStartupError: true,
       }) as PluginFiberLike
       // mcp-client 的 apply 在连接和初始工具同步完成后才 resolve。

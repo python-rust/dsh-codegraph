@@ -23,7 +23,7 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 
 ### 运行时
 
-- **没有默认项目的单一上游**：`dsh-mcp-client` 挂在私有 scope，子进程以 `CODEGRAPH_NO_DAEMON=1` 运行在系统临时目录（创建时检查目录自身与所有祖先都没有可用的 `.codegraph/` 索引）。桥接层重写工具 schema：`projectPath` 必填，并改写上游「省略即使用默认项目」的说明；代理执行前再次校验——缺失、空串、相对路径一律拒绝，绝不读取会话 cwd 或 `defaultPath` 兜底。跨仓库调用是允许的，路径必须由调用方显式给出。
+- **没有默认项目的单一上游**：`dsh-mcp-client` 挂在私有 scope，子进程以 `CODEGRAPH_NO_DAEMON=1` 运行在系统临时目录（创建时检查目录自身与所有祖先都没有可用的 `.codegraph/` 索引）。子进程同时设置 `CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS=0`，让项目冷启动后的首次 MCP 调用等待上游补同步完成再返回，而不是采用上游默认的 3 秒等待上限。桥接层重写工具 schema：`projectPath` 必填，并改写上游「省略即使用默认项目」的说明；代理执行前再次校验——缺失、空串、相对路径一律拒绝，绝不读取会话 cwd 或 `defaultPath` 兜底。跨仓库调用是允许的，路径必须由调用方显式给出。
 - **宿主 root scope 上的稳定代理工具**：上游工具只在私有 scope；桥接层把 `mcp__codegraph__*` 复制成 root 级代理定义，所以所有会话与子代理看到同一套工具。`start` 时注册、`stop` 时注销；上游重启与维护只替换内部连接，不注销 root 工具，维护窗口内到达的调用在门内排队。桥接层过滤掉不带 `projectPath` 的上游工具。当前上游（1.6.7）只暴露 `codegraph_explore`，`required` 含 `projectPath`。
 - **explore 返回文本的路径提示**：`codegraph_explore` 的 MCP 返回文本末尾追加一句英文提示——返回的文件路径不符合需求时，可把嵌套仓库 / worktree 目录作为 `projectPath`（它会在自己的根独立索引），或在 `query` 里写目标文件路径以 pin 住它。只改 MCP 返回文本，不触碰上游子模块与 CLI。
 - **上游 server instructions 复制**：私有 scope 里 mcp-client 渲染的 `mcp:codegraph` section 会被读取并复制到宿主 root 的同名 section（order 取 `MCP_SERVERS`，`maxChars: 32768` 按字符计，数值对齐 mcp-client 的 32768 字节预算；`interpolate: false`）。`openConnection` 成功后、`tools/change` 时、维护重开上游后都会重读；文本函数实时读缓存；`stop()` 时注销。读取或注册失败只 warn，不阻塞工具挂载；没有 root systemPrompt 或 `MCP_SERVERS` 顺序时只 warn 一次；启动失败清理不会留下空 section。

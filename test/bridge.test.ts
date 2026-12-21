@@ -346,7 +346,10 @@ describe('单例桥接层', () => {
     expect(h.mounts).toHaveLength(1)
     expect(h.mounts[0]?.config.cwd).toBe(sharedNeutral)
     expect(h.mounts[0]?.config.args).toEqual(['serve', '--mcp'])
-    expect(h.mounts[0]?.config.env).toMatchObject({ CODEGRAPH_NO_DAEMON: '1' })
+    expect(h.mounts[0]?.config.env).toMatchObject({
+      CODEGRAPH_NO_DAEMON: '1',
+      CODEGRAPH_CATCHUP_GATE_TIMEOUT_MS: '0',
+    })
     expect(h.bridge.status().state).toBe('ready')
     expect(h.bridge.status().registeredTools).toBe(1)
     expect([...h.rootTools.keys()]).toEqual(['mcp__codegraph__codegraph_explore'])
