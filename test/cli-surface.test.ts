@@ -322,9 +322,9 @@ describe('P3 门禁矩阵：POST 路由的 body 与回环覆盖（CG32–CG34 �
   const malformed = (path: string, method = 'POST') => ({ path, init: { method, rawBody: '{oops' as unknown as undefined } })
 
   it('依赖 body 的 POST 路由：畸形体一律 400，绝不静默用默认项目', async () => {
-    // 这些路由都会从 body 取 path 并可能**落盘**（改托管行 / 删索引 / 写 settings），
+    // 这些路由都会从 body 取 path 并可能**落盘**（删索引 / 写 settings / 改 GUI 当前项目），
     // 所以「读不出来」必须与「没给」区分开（CG01）。
-    const needsBody = ['sync', 'index', 'unlock', 'uninit', 'init', 'follow', 'settings', 'default-path']
+    const needsBody = ['sync', 'index', 'unlock', 'uninit', 'init', 'settings', 'default-path']
     for (const name of needsBody) {
       const { call } = mount(stubCli(`mb-${name}`), '/p')
       const out = await call(`/api/dsh-codegraph/${name}`, { method: 'POST', rawBody: '{oops' })

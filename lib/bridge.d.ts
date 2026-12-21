@@ -1,4 +1,22 @@
-import type { ToolDefinitionLike } from './shared-scope.js';
+/** Cordis 的 `ctx.plugin()` 返回值：thenable（可 await 到「启动完成」）+ 继承自 fiber 的 dispose。 */
+export interface PluginFiberLike {
+    dispose?: () => unknown;
+}
+/** 宿主 tools 服务给出的定义（只用到 name，其余原样转发给 register）。 */
+export interface ToolDefinitionLike {
+    name: string;
+    execute?: (args: unknown, exec: unknown) => unknown;
+    [key: string]: unknown;
+}
+/** `@deepseek-ai/dsh-scope` 的 createScope 返回值里本模块使用的部分。 */
+export interface ScopeHandleLike {
+    ctx: unknown;
+    dispose?: () => unknown;
+    rawDispose?: () => unknown;
+}
+export interface ScopeModuleLike {
+    createScope?: (ctx: unknown, key: unknown) => ScopeHandleLike;
+}
 /** 桥接层需要的宿主 tools 服务（既读私有 scope，也向 root scope 注册代理工具）。 */
 export interface BridgeToolRegistry {
     getAll(scope?: unknown): ToolDefinitionLike[];
@@ -27,10 +45,32 @@ export interface BridgeDeps {
     /** 每次合法调用都通知一次（用于 GUI 项目候选登记）；不参与路由、不改写参数。 */
     onProjectPath?: (projectPath: string) => void;
     /**
-     * 宿主 root scope 里还有同名 codegraph 工具时（通常是从 managed 切过来，旧托管行
-     * 还没卸载完），最多等多久再尝试注册代理工具。默认 3000ms；0 = 不等。
+     * bridge 状态变化（starting / ready / restarting / stopping / failed / stopped）时通知。
+     * 插件用它即时刷新 systemPrompt 的使用指引段；回调抛错不影响 bridge 状态机。
+     */
+    onStateChange?: () => void;
+    /**
+     * 阶段 2：在 projectPath 校验与 onProjectPath 之后、acquireCall 之前 awaited。
+     * 自动索引维护（auto init / 过期重建）从这里触发；抛错则本次调用直接失败，
+     * 不占用 gate、不影响 root 代理工具注册，也不会阻塞正在进行/排队的维护窗口。
+     */
+    beforeCall?: (call: {
+        name: string;
+        args: Record<string, unknown>;
+        projectPath: string;
+    }) => Promise<void>;
+    /**
+     * 宿主 root scope 里还有同名 codegraph 工具时（通常是旧配置 / 其它插件注册的同名工具），
+     * 最多等多久再尝试注册代理工具。默认 3000ms；0 = 不等。
      */
     conflictWaitMs?: number;
+    /**
+     * 启动 / 维护重开上游失败后的重试等待（毫秒），最多 4 次尝试。
+     * 默认 [1000, 2000, 4000]；空数组 = 只尝试一次；超过 3 个只取前 3 个。
+     */
+    retryDelaysMs?: number[];
+    /** 测试用可注入等待；stop 会通过 epoch 取消等待，不依赖注入实现自行打断。 */
+    sleep?: (ms: number) => Promise<void>;
     logger: BridgeLogger;
 }
 export type BridgeState = 'stopped' | 'starting' | 'ready' | 'restarting' | 'stopping' | 'failed';

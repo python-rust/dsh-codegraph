@@ -2,7 +2,7 @@
 /**
  * @hyzyn/dsh-codegraph — 浏览器半体里**与 DOM / React 无关**的纯逻辑。
  *
- * 为什么单独成文件：这几段判定（CG11 索引可信度、CG15 重试退避、CG17 截断计数）
+ * 为什么单独成文件：这几段判定（CG11 索引可信度、bridge 状态、CG17 截断计数）
  * 原先都是 React 组件闭包里的私有实现，只能靠「真渲染到那条分支」才发现写错；
  * 而仓库的测试底座（vitest.config.ts）刻意只收宿主半体，浏览器半体一个测试都没有
  * （codegraph/DEFECTS.md「验收记录」里点名的最大覆盖空洞）。抽到这里之后它们是
@@ -40,6 +40,15 @@ export const REL_LIMIT = 30
  */
 const identityT = (key, params) => (params === undefined ? key : key)
 
+/**
+ * CLI 1.6.7 的 worktreeMismatch 是 `{ worktreeRoot, indexRoot }` 对象或 `null`，
+ * 旧版才是布尔值；两种形状都算过期信号，但字符串/数字/数组不算（沿用「真值不是
+ * 布尔 true 时不误报」的严格口径）。
+ */
+function isWorktreeMismatchSignal(value) {
+  return value === true || (value !== null && typeof value === 'object' && !Array.isArray(value))
+}
+
 export function staleReasons(status, t = identityT) {
   if (!status || typeof status !== 'object') return []
   const meta = status.index && typeof status.index === 'object' ? status.index : {}
@@ -56,21 +65,10 @@ export function staleReasons(status, t = identityT) {
   if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number' && builtExtraction < currentExtraction) {
     reasons.push(t('status.reasonExtraction', { built: builtExtraction, current: currentExtraction }))
   }
-  if (status.worktreeMismatch === true || meta.worktreeMismatch === true) {
+  if (isWorktreeMismatchSignal(status.worktreeMismatch) || isWorktreeMismatchSignal(meta.worktreeMismatch)) {
     reasons.push(t('status.reasonWorktree'))
   }
   return reasons
-}
-
-/**
- * CG15：会话上报失败后**下一次**退避间隔（毫秒）。1s 起、每次翻倍、封顶 30s；
- * 传 0（上一次成功 / 首次失败）得到首档 1s。
- *
- * 抽出来的意义：这段是「退避」这条修复的全部判定，写错方向（比如忘了封顶或首档
- * 不是 1s）不会报错，只会让失败重试变成打爆宿主或永不重试。
- */
-export function nextRetryDelayMs(current) {
-  return current === 0 ? 1_000 : Math.min(current * 2, 30_000)
 }
 
 /**
@@ -120,54 +118,43 @@ export function adoptionText(summary, t = identityT) {
 }
 
 /**
- * 「项目汇总 → 进程情况」与关闭动作的文案/计数口径。
+ * bridge-only 只读状态：卡片与汇总页共用的一行状态 + 问题/下一步。
  *
- * per-workspace 下 `/summary/processes` 返回的 `processes` 是**共享连接数**，
- * `agents` 才是挂在连接上的**会话**；per-agent 下两者仍是一一对应的进程。
- * 之前 UI 在 per-workspace 里把 `processes` 行叫「进程」、把关闭单个会话叫
- * 「关闭这个进程」、批量关闭又混用连接数与会话数。模式判断收在这里，计数与
- * 文案只算一次，单测也能直接断言用的是哪套键，不再靠点界面发现。
+ * 服务端已经把「当前有没有工具、为什么、下一步做什么」收敛到 `mcpTools`
+ * （`{tools, reason, nextStep?}`）与 `bridge`（state / registeredTools / tools / error）里；
+ * 迁移阻断时另有 `blockedReason`。这里只做展示口径的统一：桥接状态行永远读真实字段
+ * 而不是写死工具数，问题优先用 `mcpTools.reason/nextStep`，缺失时再回落到
+ * `blockedReason` / `bridge.error`，避免卡片在没有 mcpTools 的响应上静默。
  */
-export function processSectionCopy(mode, processes, agentCount, t = identityT) {
-  const shared = mode === 'per-workspace'
-  const n = Number.isFinite(Number(processes)) ? Number(processes) : 0
-  const m = Number.isFinite(Number(agentCount)) ? Number(agentCount) : 0
-  if (shared) {
-    return {
-      shared: true,
-      title: t('summary.processesSharedTitle'),
-      count: n > 0
-        ? (m > 0
-          ? t('summary.processesSharedCount', { n: fmtNum(n), m: fmtNum(m) })
-          : t('summary.processesSharedCountBare', { n: fmtNum(n) }))
-        : t('summary.processesSharedNone'),
-      meta: t('summary.processesSharedMeta', { n: fmtNum(n) }),
-      hint: t('summary.processesSharedHint'),
-      closeOne: t('summary.closeOneShared'),
-      closeOneConfirm: t('summary.closeOneSharedConfirm'),
-      closeOneYes: t('summary.confirmRelease'),
-      closeAll: t('summary.closeShared'),
-      closeAllConfirm: m > 0
-        ? t('summary.closeSharedConfirm', { m: fmtNum(m) })
-        : t('summary.closeSharedConfirmBare'),
-      closeOneDone: (closed) => t('summary.closeOneSharedDone', { n: fmtNum(Number(closed)) }),
-      closeAllDone: (closed) => t('summary.closeSharedDone', { n: fmtNum(Number(closed)) }),
-    }
+export function bridgeStatusView(bridge, mcpTools, blockedReason, t = identityT) {
+  const hasBridge = bridge !== null && typeof bridge === 'object'
+  const state = hasBridge && typeof bridge.state === 'string' && bridge.state !== '' ? bridge.state : 'unknown'
+  const upstream = hasBridge && Array.isArray(bridge.tools) ? bridge.tools.length : 0
+  const registered = hasBridge && Number.isFinite(Number(bridge.registeredTools)) ? Number(bridge.registeredTools) : 0
+  const tools = mcpTools !== null && typeof mcpTools === 'object' && Number.isFinite(Number(mcpTools.tools))
+    ? Number(mcpTools.tools)
+    : registered
+  const ready = hasBridge && state === 'ready' && tools > 0
+  const statusLine = hasBridge
+    ? t('bridge.statusLine', { state, tools: fmtNum(tools), upstream: fmtNum(upstream) })
+    : t('bridge.unknown')
+  const mcpReason = mcpTools !== null && typeof mcpTools === 'object' && typeof mcpTools.reason === 'string'
+    ? mcpTools.reason.trim()
+    : ''
+  const mcpNextStep = mcpTools !== null && typeof mcpTools === 'object' && typeof mcpTools.nextStep === 'string'
+    ? mcpTools.nextStep.trim()
+    : ''
+  const blocked = typeof blockedReason === 'string' ? blockedReason.trim() : ''
+  const bridgeError = hasBridge && typeof bridge.error === 'string' ? bridge.error.trim() : ''
+  let problem = ''
+  if (tools === 0 && mcpReason !== '') {
+    problem = mcpReason + (mcpNextStep === '' ? '' : t('list.separator') + mcpNextStep)
+  } else if (tools === 0 && blocked !== '') {
+    problem = t('bridge.blocked', { reason: blocked })
+  } else if (tools === 0 && state === 'failed' && bridgeError !== '') {
+    problem = t('bridge.failedDetail', { error: bridgeError })
   }
-  return {
-    shared: false,
-    title: t('summary.processes'),
-    count: n > 0 ? t('summary.processesCount', { n: fmtNum(n) }) : t('summary.processesNone'),
-    meta: t('summary.processesMeta', { n: fmtNum(n) }),
-    hint: t('summary.processesHint'),
-    closeOne: t('summary.closeOne'),
-    closeOneConfirm: t('summary.closeOneConfirm'),
-    closeOneYes: t('summary.confirm'),
-    closeAll: t('summary.closeProcesses'),
-    closeAllConfirm: t('summary.closeConfirm', { n: fmtNum(n) }),
-    closeOneDone: (closed) => t('summary.closeDone', { n: fmtNum(Number(closed)) }),
-    closeAllDone: (closed) => t('summary.closeDone', { n: fmtNum(Number(closed)) }),
-  }
+  return { state, tools, upstream, ready, statusLine, problem }
 }
 
 /**

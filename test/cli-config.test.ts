@@ -6,7 +6,14 @@
  * （超时跑满 10 分钟、或 index 在长路径上被当成选项）。
  */
 import { describe, expect, it } from 'vitest'
-import { indexArgs, resolveCliConfig, syncArgs } from '../src/index.js'
+import {
+  bridgeLifecycleAllowed,
+  checkoutWatcherAllowed,
+  indexArgs,
+  initArgs,
+  resolveCliConfig,
+  syncArgs,
+} from '../src/index.js'
 
 describe('resolveCliConfig', () => {
   it('默认：codegraph / 60s 查询档 / 600s 索引档 / 不加 --force', () => {
@@ -66,6 +73,11 @@ describe('CLI 参数拼装', () => {
     expect(syncArgs('/tmp/proj')).toEqual(['sync', '--', '/tmp/proj'])
   })
 
+  it('init：统一带 --yes --local-only，不带 -f / --force，路径在 -- 之后', () => {
+    expect(initArgs('/tmp/proj')).toEqual(['init', '--yes', '--local-only', '--', '/tmp/proj'])
+    expect(initArgs('-weird-dir')).toEqual(['init', '--yes', '--local-only', '--', '-weird-dir'])
+  })
+
   it('index：默认不带 --force', () => {
     expect(indexArgs('/tmp/proj', false)).toEqual(['index', '--', '/tmp/proj'])
   })
@@ -78,5 +90,23 @@ describe('CLI 参数拼装', () => {
 
   it('以 - 开头的路径仍然安全（-- 之后的都按路径处理）', () => {
     expect(indexArgs('-weird-dir', true)).toEqual(['index', '--force', '--', '-weird-dir'])
+  })
+})
+
+describe('阶段 3 装配门禁（bridge / autoIndex / 开关）', () => {
+  it('bridgeLifecycleAllowed：只跟 enabled / mcpIntegration 有关（bridge 是唯一模式）', () => {
+    expect(bridgeLifecycleAllowed({})).toBe(true)
+    expect(bridgeLifecycleAllowed({ enabled: true, mcpIntegration: true })).toBe(true)
+    expect(bridgeLifecycleAllowed({ enabled: false })).toBe(false)
+    expect(bridgeLifecycleAllowed({ mcpIntegration: false })).toBe(false)
+    expect(bridgeLifecycleAllowed({ enabled: false, mcpIntegration: false })).toBe(false)
+  })
+
+  it('checkoutWatcherAllowed：额外要求 autoIndex !== false；autoIndex=false 时绝不自动 index/sync', () => {
+    expect(checkoutWatcherAllowed({})).toBe(true)
+    expect(checkoutWatcherAllowed({ autoIndex: true })).toBe(true)
+    expect(checkoutWatcherAllowed({ autoIndex: false })).toBe(false)
+    expect(checkoutWatcherAllowed({ enabled: false })).toBe(false)
+    expect(checkoutWatcherAllowed({ mcpIntegration: false })).toBe(false)
   })
 })

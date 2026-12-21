@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
     /**
      * @hyzyn/dsh-codegraph — 浏览器半体里**与 DOM / React 无关**的纯逻辑。
      *
-     * 为什么单独成文件：这几段判定（CG11 索引可信度、CG15 重试退避、CG17 截断计数）
+     * 为什么单独成文件：这几段判定（CG11 索引可信度、bridge 状态、CG17 截断计数）
      * 原先都是 React 组件闭包里的私有实现，只能靠「真渲染到那条分支」才发现写错；
      * 而仓库的测试底座（vitest.config.ts）刻意只收宿主半体，浏览器半体一个测试都没有
      * （codegraph/DEFECTS.md「验收记录」里点名的最大覆盖空洞）。抽到这里之后它们是
@@ -63,6 +63,15 @@ window.__ModuleLoader__.load({
      */
     const identityT = (key, params) => (params === undefined ? key : key)
 
+    /**
+     * CLI 1.6.7 的 worktreeMismatch 是 `{ worktreeRoot, indexRoot }` 对象或 `null`，
+     * 旧版才是布尔值；两种形状都算过期信号，但字符串/数字/数组不算（沿用「真值不是
+     * 布尔 true 时不误报」的严格口径）。
+     */
+    function isWorktreeMismatchSignal(value) {
+      return value === true || (value !== null && typeof value === 'object' && !Array.isArray(value))
+    }
+
     function staleReasons(status, t = identityT) {
       if (!status || typeof status !== 'object') return []
       const meta = status.index && typeof status.index === 'object' ? status.index : {}
@@ -79,21 +88,10 @@ window.__ModuleLoader__.load({
       if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number' && builtExtraction < currentExtraction) {
         reasons.push(t('status.reasonExtraction', { built: builtExtraction, current: currentExtraction }))
       }
-      if (status.worktreeMismatch === true || meta.worktreeMismatch === true) {
+      if (isWorktreeMismatchSignal(status.worktreeMismatch) || isWorktreeMismatchSignal(meta.worktreeMismatch)) {
         reasons.push(t('status.reasonWorktree'))
       }
       return reasons
-    }
-
-    /**
-     * CG15：会话上报失败后**下一次**退避间隔（毫秒）。1s 起、每次翻倍、封顶 30s；
-     * 传 0（上一次成功 / 首次失败）得到首档 1s。
-     *
-     * 抽出来的意义：这段是「退避」这条修复的全部判定，写错方向（比如忘了封顶或首档
-     * 不是 1s）不会报错，只会让失败重试变成打爆宿主或永不重试。
-     */
-    function nextRetryDelayMs(current) {
-      return current === 0 ? 1_000 : Math.min(current * 2, 30_000)
     }
 
     /**
@@ -143,54 +141,43 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 「项目汇总 → 进程情况」与关闭动作的文案/计数口径。
+     * bridge-only 只读状态：卡片与汇总页共用的一行状态 + 问题/下一步。
      *
-     * per-workspace 下 `/summary/processes` 返回的 `processes` 是**共享连接数**，
-     * `agents` 才是挂在连接上的**会话**；per-agent 下两者仍是一一对应的进程。
-     * 之前 UI 在 per-workspace 里把 `processes` 行叫「进程」、把关闭单个会话叫
-     * 「关闭这个进程」、批量关闭又混用连接数与会话数。模式判断收在这里，计数与
-     * 文案只算一次，单测也能直接断言用的是哪套键，不再靠点界面发现。
+     * 服务端已经把「当前有没有工具、为什么、下一步做什么」收敛到 `mcpTools`
+     * （`{tools, reason, nextStep?}`）与 `bridge`（state / registeredTools / tools / error）里；
+     * 迁移阻断时另有 `blockedReason`。这里只做展示口径的统一：桥接状态行永远读真实字段
+     * 而不是写死工具数，问题优先用 `mcpTools.reason/nextStep`，缺失时再回落到
+     * `blockedReason` / `bridge.error`，避免卡片在没有 mcpTools 的响应上静默。
      */
-    function processSectionCopy(mode, processes, agentCount, t = identityT) {
-      const shared = mode === 'per-workspace'
-      const n = Number.isFinite(Number(processes)) ? Number(processes) : 0
-      const m = Number.isFinite(Number(agentCount)) ? Number(agentCount) : 0
-      if (shared) {
-        return {
-          shared: true,
-          title: t('summary.processesSharedTitle'),
-          count: n > 0
-            ? (m > 0
-              ? t('summary.processesSharedCount', { n: fmtNum(n), m: fmtNum(m) })
-              : t('summary.processesSharedCountBare', { n: fmtNum(n) }))
-            : t('summary.processesSharedNone'),
-          meta: t('summary.processesSharedMeta', { n: fmtNum(n) }),
-          hint: t('summary.processesSharedHint'),
-          closeOne: t('summary.closeOneShared'),
-          closeOneConfirm: t('summary.closeOneSharedConfirm'),
-          closeOneYes: t('summary.confirmRelease'),
-          closeAll: t('summary.closeShared'),
-          closeAllConfirm: m > 0
-            ? t('summary.closeSharedConfirm', { m: fmtNum(m) })
-            : t('summary.closeSharedConfirmBare'),
-          closeOneDone: (closed) => t('summary.closeOneSharedDone', { n: fmtNum(Number(closed)) }),
-          closeAllDone: (closed) => t('summary.closeSharedDone', { n: fmtNum(Number(closed)) }),
-        }
+    function bridgeStatusView(bridge, mcpTools, blockedReason, t = identityT) {
+      const hasBridge = bridge !== null && typeof bridge === 'object'
+      const state = hasBridge && typeof bridge.state === 'string' && bridge.state !== '' ? bridge.state : 'unknown'
+      const upstream = hasBridge && Array.isArray(bridge.tools) ? bridge.tools.length : 0
+      const registered = hasBridge && Number.isFinite(Number(bridge.registeredTools)) ? Number(bridge.registeredTools) : 0
+      const tools = mcpTools !== null && typeof mcpTools === 'object' && Number.isFinite(Number(mcpTools.tools))
+        ? Number(mcpTools.tools)
+        : registered
+      const ready = hasBridge && state === 'ready' && tools > 0
+      const statusLine = hasBridge
+        ? t('bridge.statusLine', { state, tools: fmtNum(tools), upstream: fmtNum(upstream) })
+        : t('bridge.unknown')
+      const mcpReason = mcpTools !== null && typeof mcpTools === 'object' && typeof mcpTools.reason === 'string'
+        ? mcpTools.reason.trim()
+        : ''
+      const mcpNextStep = mcpTools !== null && typeof mcpTools === 'object' && typeof mcpTools.nextStep === 'string'
+        ? mcpTools.nextStep.trim()
+        : ''
+      const blocked = typeof blockedReason === 'string' ? blockedReason.trim() : ''
+      const bridgeError = hasBridge && typeof bridge.error === 'string' ? bridge.error.trim() : ''
+      let problem = ''
+      if (tools === 0 && mcpReason !== '') {
+        problem = mcpReason + (mcpNextStep === '' ? '' : t('list.separator') + mcpNextStep)
+      } else if (tools === 0 && blocked !== '') {
+        problem = t('bridge.blocked', { reason: blocked })
+      } else if (tools === 0 && state === 'failed' && bridgeError !== '') {
+        problem = t('bridge.failedDetail', { error: bridgeError })
       }
-      return {
-        shared: false,
-        title: t('summary.processes'),
-        count: n > 0 ? t('summary.processesCount', { n: fmtNum(n) }) : t('summary.processesNone'),
-        meta: t('summary.processesMeta', { n: fmtNum(n) }),
-        hint: t('summary.processesHint'),
-        closeOne: t('summary.closeOne'),
-        closeOneConfirm: t('summary.closeOneConfirm'),
-        closeOneYes: t('summary.confirm'),
-        closeAll: t('summary.closeProcesses'),
-        closeAllConfirm: t('summary.closeConfirm', { n: fmtNum(n) }),
-        closeOneDone: (closed) => t('summary.closeDone', { n: fmtNum(Number(closed)) }),
-        closeAllDone: (closed) => t('summary.closeDone', { n: fmtNum(Number(closed)) }),
-      }
+      return { state, tools, upstream, ready, statusLine, problem }
     }
 
     /**
@@ -1013,11 +1000,11 @@ window.__ModuleLoader__.load({
       'panel.rowLifecycle': '生命周期',
       'panel.rowDiagnostics': '查看与诊断',
       'panel.rowOtherQueries': '其他查询',
-      'panel.rowFollow': '跟随与提示词',
-      'panel.rowMcp': 'MCP 挂载',
-      'panel.setDefaultTitle': '把当前路径持久化为默认项目（同时关闭「跟随当前项目」，避免被会话切换顶掉），codegraph MCP 服务器的工作目录随之热切换',
+      'panel.rowPrompts': '提示词注入',
+      'panel.rowMcp': 'MCP 桥接',
+      'panel.setCurrentTitle': '把当前路径设为 GUI 当前项目（用于卡片默认查询与项目汇总），不改变 MCP 桥接',
       'panel.seenProjects': '已见项目',
-      'panel.defaultProject': '(默认项目)',
+      'panel.currentProject': '(当前项目)',
       'panel.rawStatusJson': '原始 JSON（status --json）',
       'panel.refreshingAria': '正在读取索引状态',
       'panel.refreshAria': '刷新索引状态',
@@ -1030,7 +1017,7 @@ window.__ModuleLoader__.load({
       'panel.confirmUninitTitle': '再点一次即删除 {path} 的 .codegraph/（索引数据全部丢失，源文件不动）',
       'panel.uninitTitle': 'codegraph uninit：删除该项目的 .codegraph/（索引数据全部丢失，源文件不动）。这是本卡片唯一的删除类动作',
       'panel.reprobeTitle': '重跑一次 `<command> --version`：CLI 是后装的、或 command 改成了绝对路径时，无需重启宿主即可恢复',
-      'panel.diagnoseTitle': '收集一段可直接复制的诊断文本：CLI 探测实测原文、托管行与补丁区块（值已脱敏）、索引状态、codegraph daemon 与日志尾、最近一次 CLI 失败',
+      'panel.diagnoseTitle': '收集一段可直接复制的诊断文本：CLI 探测实测原文、旧配置迁移与补丁区块（值已脱敏）、MCP 桥接状态、索引状态、codegraph daemon 与日志尾、最近一次 CLI 失败',
       'panel.reportSummary': '诊断包（可整段复制贴 issue）',
       'panel.telemetryOn': '匿名用量统计：已开启（init / 重建索引会上报）· 关闭：`codegraph telemetry off` 或 `CODEGRAPH_TELEMETRY=0`',
       'panel.telemetryOff': '匿名用量统计：已关闭',
@@ -1046,30 +1033,14 @@ window.__ModuleLoader__.load({
       'panel.impactTitle': '影响面 (impact) · {nodes} 个节点 / {edges} 条边',
       'panel.affectedSymbols': '受影响符号',
       'panel.rawDetailJson': '原始 JSON（node / callers / callees / impact）',
-      'panel.followTitle': '开启后：会话切到某个已索引项目时，MCP 托管行的 cwd 自动对齐它；会话目录没有索引时回落到默认项目。「设为默认项目」会关掉它（那是一次显式指定）',
-      'panel.announceTitle': '向 agent 注入本插件的能力公告（一段中文提示，告诉模型有这张卡片）',
-      'panel.announceDisabled': 'codegraph CLI 不可用，公告不会注入',
-      'panel.guidanceTitle': '注入 CodeGraph 使用指引（CODEGRAPH_START 区块：何时优先用 codegraph、失败怎么兜底）',
-      'panel.guidanceDisabled': 'codegraph CLI 不可用，使用指引不会注入',
-      'panel.perAgentTitle': '每 agent 一个独立的 codegraph MCP 进程（cwd = 该 agent 会话的索引根）：多项目并行时不再共享一个全局 cwd，也不再需要写盘热切换。代价是每个 agent 一个子进程（约 40MB 内存 / 每个），且只有会话目录真的「有索引」时才挂。',
-      'panel.perAgentReason': '前提不成立',
-      'panel.perAgentTail': '（当前仍是单服务器按会话热切换，功能正常）',
-      'panel.perAgentFallback': '⚠ per-agent 未生效，已退回 managed：{reason}{tail}',
-      'panel.perAgentActiveTitle': '每个 agent 一个独立的 codegraph MCP 进程；会话目录没有可用索引的 agent 不会挂载（避免拿到别的项目上下文）',
-      'panel.perAgentActive': 'per-agent 生效中：已挂载 {count} 个 agent 的独立 MCP 进程。全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
-      'panel.sharedTitle': '按工作区（索引根）共享 MCP：同一工作区的所有会话与子代理共用一个 codegraph MCP 连接；不同工作区各自一个。挂载条件与 per-agent 相同：会话目录要有可用索引，没有索引不挂。',
-      'panel.sharedFallback': '⚠ per-workspace 未生效，已退回 managed：{reason}{tail}',
-      'panel.sharedActiveTitle': '按工作区共享 MCP 生效中：同一工作区的会话与子代理复用同一个 MCP 服务器，不同工作区互相隔离',
-      'panel.sharedActive': 'per-workspace 生效中：已为 {agents} 个会话提供 {connections} 个按工作区共享的 MCP 连接。全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
-      'panel.bridgeTitle': '单例 MCP 桥接：所有会话与子代理共享同一个没有默认项目的 codegraph 上游；每次调用必须显式传绝对 projectPath。不再按会话或工作区挂 MCP，也不会从会话 cwd 推断项目。',
-      'panel.bridgeFallback': '⚠ bridge 未生效，已退回 managed：{reason}{tail}',
-      'panel.bridgeReason': '前提不成立',
-      'panel.bridgeTail': '（当前仍是单服务器按会话热切换，功能正常）',
-      'panel.bridgeActiveTitle': '单例 MCP 桥接生效中：root scope 上一套稳定代理工具，插件内部唯一一条没有默认项目的上游连接',
-      'panel.bridgeActive': 'bridge 生效中：已注册 {tools} 个稳定代理工具，上游状态 {state}。每次调用必须显式传绝对 projectPath；全局托管行已挂起（disabled: true），切回 managed 会自动恢复。',
+      'panel.announceTitle': '向 agent 注入本插件的能力公告（不依赖 CLI 与 MCP 桥接状态）',
+      'panel.guidanceTitle': '注入 CodeGraph 使用指引（CODEGRAPH_START 区块：何时优先用 codegraph、失败怎么兜底；仅在 CLI 可用且 MCP 桥接就绪时实际注入）',
+      'panel.mcpIntegrationTitle': 'MCP 桥接是唯一挂载方式：所有会话与子代理共享一个没有默认项目的上游，每次调用必须显式传绝对 projectPath。关闭后不注册代理工具，旧配置清理仍会继续；重新开启并保存设置即可重试启动。',
+      'panel.bridgeActiveTitle': 'MCP 桥接是唯一模式：root scope 上一套稳定代理工具，由插件内部唯一一条没有默认项目的上游连接提供。启动/重启失败时，修复后重新保存设置或重载插件即可重试。',
+      'panel.bridgeHint': 'MCP 桥接是唯一的 MCP 模式；启动失败或迁移阻断时，按上方原因修好后重新保存设置或重载插件即可重试。',
       'panel.adoptionTitle': '来自宿主的内存计数（session/event 的 tool/call），宿主重启即归零；项目按索引根归并。「文件探索」= grep/glob/read 这类本可交给 codegraph 的工具，bash 等不计入',
       'btn.cancel': '取消',
-      'btn.setDefault': '设为默认项目',
+      'btn.setCurrent': '设为当前项目',
       'btn.confirmInit': '确认初始化？',
       'btn.initIndex': '初始化索引',
       'btn.reindex': '重建索引',
@@ -1085,15 +1056,12 @@ window.__ModuleLoader__.load({
       'btn.files': '文件',
       'field.kind': '类型',
       'field.limit': '上限',
-      'placeholder.projectPath': '项目路径（留空使用默认）',
+      'placeholder.projectPath': '项目路径（留空使用当前项目）',
       'placeholder.searchSymbol': '搜索符号，例如 definePlugin',
       'placeholder.kindAny': '任意（function…）',
-      'check.followSession': '跟随当前项目',
       'check.announce': '向 agent 公告能力',
       'check.guidance': '注入使用指引',
-      'check.perAgent': 'per-agent MCP 隔离',
-      'check.shared': '按工作区共享 MCP',
-      'check.bridge': '单例 MCP 桥接',
+      'check.mcpIntegration': '启用 MCP 桥接',
       'hint.queryButtons': '搜索 = 符号列表（可点进详情）· 探索 = 相关符号源码 + 调用链 · 上下文 = 为任务组装上下文 · 三者都用左侧关键词',
       'list.statusEmpty': '还没读取到索引状态。',
       'list.noIndexHint': '该目录还没有索引：点下方「初始化索引」即可在本目录跑一次 `codegraph init`（只创建 .codegraph/，源文件不动；可用 `codegraph uninit` 撤销）。',
@@ -1124,24 +1092,12 @@ window.__ModuleLoader__.load({
       'meta.seenHours': '{count} 小时前',
       'meta.seenDays': '{count} 天前',
       'badge.notIndexed': ' · 未索引',
-      'status.mcpUnknown': 'MCP：状态未知',
-      'status.mcpOwn': 'MCP：已托管（本插件维护工作目录）· cwd {cwd}{disabled}{deadCwd}{following}{note}',
-      'status.mcpAligned': 'MCP：已对齐 MCP 卡片里的行 · cwd {cwd}{disabled}{deadCwd}{following}{note}',
-      'status.mcpExternal': 'MCP：检测到手工配置行，插件不接管',
-      'status.mcpUntracked': 'MCP：{note}',
-      'status.mcpUnmanaged': '未托管',
-      'status.mcpDisabled': ' · 已停用',
-      'status.mcpCwdUnset': '(未设置)',
-      'status.deadCwd': ' · ⚠ cwd 目录已不存在',
-      'status.followingSession': ' · 跟随会话 {path}',
-      'status.notAProjectWhy': '它的 .codegraph/ 里没有索引库，不是 codegraph 项目（家目录最常见：~/.codegraph 是 CLI 自身的安装目录）',
-      'status.noIndexWhy': '它没有 .codegraph/ 索引',
-      'status.fromSession': '（来自当前会话）',
-      'status.fromDefault': '（来自默认项目）',
-      'status.fixCurrent': '当前路径 {path} 已是有效索引，点「设为默认项目」即可修复。',
-      'status.fixOther': '把默认项目切到已索引目录即可自动挂载（也可以直接在该目录里运行 `codegraph init` 建索引）。',
-      'status.defaultWarning': '⚠ 托管行用的目录 {shown}{source} 不是有效索引：{why}。未加载项目的 codegraph_* 工具需要显式传 projectPath；{fix}',
-      'status.cliMissing': '⚠ 探测不到可执行的 CLI 命令 {command}（`--version` 失败）：systemPrompt 的能力公告与使用指引都不会注入，卡片里的状态 / 搜索 / sync / 重建索引也会报错。',
+      'bridge.unknown': 'MCP 桥接：状态未知',
+      'bridge.statusLine': 'MCP 桥接：{state} · 已注册 {tools} 个代理工具 · 上游暴露 {upstream} 个工具',
+      'bridge.blocked': 'MCP 桥接被迁移阻断：{reason}',
+      'bridge.failedDetail': 'MCP 桥接失败：{error}',
+      'bridge.migratedNote': '旧配置迁移：已清理旧托管区块，并把 dsh-mcp 区块中的 codegraph 行设为 disabled（其余内容保留）',
+      'status.cliMissing': '⚠ 探测不到可执行的 CLI 命令 {command}（`--version` 失败）：使用指引不会注入（能力公告仍按开关注入），卡片里的状态 / 搜索 / sync / 重建索引也会报错。',
       'status.cliFix': '\n修法二选一：① 把插件配置里的 command 写成该 CLI 的绝对路径（改 profile 补丁会触发热重载并重新探测）；② 从新开的终端重启宿主，让新的环境块生效。',
       'status.cliNote': '注意：宿主进程的 PATH 在它启动时就固定了，刷新页面 / 重开卡片都不会改变它——改完上面任一项后，点「重新探测」即可就地确认，不必重启宿主。',
       'status.cliTimeoutHint': '\n这次失败是「超时」而不是「命令不存在」：多半是宿主启动时机器繁忙（大量子进程并发 spawn，Windows 上常见；宿主会在超时后于 10s / 30s 各自动重试一次）。等机器空闲后点「重新探测」即可；若空闲时仍超时，再检查 command 路径与命令本身。',
@@ -1149,7 +1105,7 @@ window.__ModuleLoader__.load({
       'status.probeAt': '\n上次探测：{time}',
       'status.staleWarning': '⚠ 索引可能过期：{reasons}。MCP 工具此刻给的是旧提取器产出的图——点「重建索引」修复（实测此时 Sync 会报 Already up to date 且不解决问题）。',
       'status.projectSeen': '{path}（{ago}见过，来自{via}）',
-      'status.projectNotIndexed': '{path}：未索引，切换无效——先在该目录跑 codegraph init（{via}）',
+      'status.projectNotIndexed': '{path}：未索引，设为当前项目后可在卡片里初始化索引（{via}）',
       'meta.status': '状态',
       'meta.indexed': '● 已索引',
       'meta.uninitialized': '○ 未初始化',
@@ -1193,19 +1149,14 @@ window.__ModuleLoader__.load({
       'msg.noMatchingFiles': '索引里没有匹配的文件',
       'msg.cancelSent': '已发送取消请求：CLI 进程正在被终止（SIGTERM，3s 后强制）。',
       'msg.initDone': '已初始化并建立索引：{output}',
-      'msg.defaultSet': '已把默认项目切到 {path}{session}，并关闭「跟随当前项目」；codegraph MCP 服务器将热切换。',
-      'msg.sessionOnly': '（本次会话内生效）',
-      'msg.switched': '已切换到 {path}，并关闭「跟随当前项目」；codegraph MCP 服务器将热切换。',
+      'msg.currentProjectSet': '已把当前项目切到 {path}{session}',
+      'msg.sessionOnly': '（本次运行内生效，未能写入设置）',
+      'msg.mcpIntegrationOn': '已开启 MCP 桥接',
+      'msg.mcpIntegrationOff': '已关闭 MCP 桥接（root 代理工具已注销）',
       'msg.announceUpdated': '能力公告已更新',
       'msg.guidanceUpdated': '使用指引已更新',
-      'msg.followOn': '已开启跟随当前项目',
-      'msg.followOff': '已关闭跟随，托管行使用默认项目',
-      'msg.mcpScopePerAgent': '已切到 per-agent：新会话将各挂一个独立的 MCP 进程（已开的会话也会补挂）',
-      'msg.mcpScopeShared': '已切到 per-workspace：同一工作区的会话与子代理将共用一个 MCP 连接（已开的会话会按工作区补挂）',
-      'msg.mcpScopeBridge': '已切到 bridge：所有会话与子代理共享一个没有默认项目的上游，调用必须显式传绝对 projectPath',
-      'msg.mcpScopeManaged': '已切回 managed：全局托管行已恢复，按 agent / 按工作区 / 单例桥接的挂载已回收',
       'msg.settingUpdated': '设置已更新',
-      'msg.reprobeOk': '重新探测成功：CLI 可用，systemPrompt 两段已注入。',
+      'msg.reprobeOk': '重新探测成功：CLI 可用。',
       'msg.reprobeFailed': '重新探测完成：CLI 仍不可用，原因见下方。',
       'msg.reportCopied': '诊断包已复制到剪贴板。',
       'msg.copyUnavailable': '自动复制不可用（{error}）：诊断包已展开在下方，手动全选复制即可。',
@@ -1239,33 +1190,6 @@ window.__ModuleLoader__.load({
       'summary.summaryMeta': '更新于 {time} · 由 {model} 生成',
       'summary.summaryPending': '还没有 AI 描述：这个项目下次有改动时会自动生成，也可以点「重新生成描述」。',
       'summary.summaryRunning': '正在生成…',
-      'summary.processes': '进程情况',
-      'summary.processesCount': '这个项目当前有 {n} 个 MCP 子进程在运行',
-      'summary.processesNone': '这个项目当前没有常驻进程',
-      'summary.processesHint': '关闭后，这些会话会立即失去 codegraph 工具；下次会话重新打开时会按当时的规则自动挂回来。',
-      'summary.processesMeta': '{n} 个进程',
-      'summary.processesSharedTitle': '共享 MCP 连接',
-      'summary.processesSharedCount': '这个项目当前有 {n} 个按工作区共享的 MCP 连接在运行，{m} 个会话挂载在共享连接上',
-      'summary.processesSharedCountBare': '这个项目当前有 {n} 个按工作区共享的 MCP 连接在运行',
-      'summary.processesSharedNone': '这个项目当前没有共享 MCP 连接（没有会话挂载）',
-      'summary.processesSharedHint': '释放单个会话只会摘掉它的 codegraph 工具；同工作区还有别的会话在用时，共享连接不会退出。最后一个会话也释放后连接退出，随后 CodeGraph 自己的索引 daemon 会在空闲约 5 分钟后退出。下次那个会话发消息时会自动重挂（当回合可能还看不到工具，下一条才恢复）。',
-      'summary.processesSharedMeta': '{n} 个共享连接',
-      'summary.closeShared': '关闭共享连接',
-      'summary.closeSharedConfirm': '确定关闭这个项目的共享 MCP 连接？当前 {m} 个会话会一并释放。',
-      'summary.closeSharedConfirmBare': '确定关闭这个项目的共享 MCP 连接？',
-      'summary.closeOneShared': '释放',
-      'summary.closeOneSharedConfirm': '确定释放这个会话的挂载？',
-      'summary.confirmRelease': '释放它',
-      'summary.closeOneSharedDone': '已释放 {n} 个会话的挂载',
-      'summary.closeSharedDone': '已释放 {n} 个会话，共享连接已关闭',
-      'summary.closeProcesses': '关闭进程',
-      'summary.closeConfirm': '确定关闭这 {n} 个进程？',
-      'summary.closeYes': '确认关闭',
-      'summary.closeNo': '取消',
-      'summary.closeDone': '已关闭 {n} 个进程',
-      'summary.mountAt': '{time} 挂载',
-      'summary.closeOne': '关闭',
-      'summary.closeOneConfirm': '确定关闭这个进程？',
       'summary.confirm': '确定',
       'summary.cancel': '取消',
       'summary.edit': '编辑',
@@ -1418,34 +1342,19 @@ window.__ModuleLoader__.load({
       'summary.settingsTitle': '全局设置',
       'summary.settingsHint': '下面这些设置对所有项目生效，不跟着左栏选中的项目变。',
       'summary.backToProject': '返回项目',
-      'summary.defaultProject': '默认项目',
-      'summary.defaultProjectHint': 'MCP 托管用的目录。跟随关闭、或当前会话目录没有索引时，回落到这里。',
-      'summary.setDefault': '把当前项目设为默认',
-      'summary.defaultSet': '已设为默认项目',
+      'summary.currentProject': '当前项目（GUI）',
+      'summary.currentProjectHint': '仅用于项目汇总与卡片里的默认查询目标，不参与 MCP 桥接（每次工具调用都必须显式传绝对 projectPath）。',
+      'summary.setCurrent': '把左栏选中的项目设为当前项目',
+      'summary.currentSet': '当前项目已更新',
       'summary.agentSection': 'Agent 集成',
-      'summary.checkFollow': '跟随当前项目',
-      'summary.checkFollowHint': '会话切到已索引项目时，MCP 托管行的目录自动对齐它；会话目录没有索引时回落到默认项目。',
       'summary.checkAnnounce': '向 agent 公告能力',
       'summary.checkAnnounceHint': '注入一段说明，告诉模型本机有 Codegraph 这套代码图谱能力。',
       'summary.checkGuidance': '注入使用指引',
       'summary.checkGuidanceHint': '注入 CodeGraph 使用指引：何时优先用它、失败时怎么兜底。',
-      'summary.checkPerAgent': 'per-agent MCP 隔离',
-      'summary.checkPerAgentHint': '每个 agent 一个独立 MCP 进程，多项目并行时不再共享目录。',
-      'summary.checkShared': '按工作区共享 MCP',
-      'summary.checkSharedHint': '每个工作区一个 MCP 连接，工作区内的会话与子代理共享；不同工作区互不共用。',
-      'summary.checkBridge': '单例 MCP 桥接',
-      'summary.checkBridgeHint': '所有会话与子代理共享一个没有默认项目的上游；每次调用必须显式传绝对 projectPath。',
-      'summary.maxProcs': 'MCP 常驻子进程上限',
-      'summary.maxProcsHint': '常驻几个 MCP 子进程。填 0 = 按需：不常驻，工具每次调用临时启动、用完退出（空闲占 0 进程，单次调用慢约 1 秒）。调小只影响之后的挂载，已在跑的进程不会被强杀。',
-      'summary.maxProcsSharedHint': 'per-workspace 下按工作区连接数计上限；留空（自动）= 不设上限，填 0 = 按需（不常驻），填正数 = 最多 N 个工作区连接。',
-      'summary.maxProcsRecommend': '你的电脑：{cpu} 核 / 可用 {mem} GB → 推荐最多 {rec} 个（默认 {def} 个）。',
-      'summary.maxProcsEffective': '当前生效：{n} 个',
-      'summary.maxProcsOnDemand': '当前：按需模式，不常驻进程',
-      'summary.maxProcsAuto': '自动（不限）',
-      'summary.maxProcsSharedEffective': '当前生效：最多 {n} 个工作区连接',
-      'summary.idleRecycle': '空闲回收时间（分钟）',
-      'summary.idleRecycleHint': '正在工作的会话不会被回收：计时从该会话停止工作（agent 状态变为 idle）开始，不是从最后一次使用工具算起。空闲超过这么久后释放该会话的 codegraph 挂载（per-workspace 下共享连接在最后一个会话释放后才退出）；下次该会话被唤醒（收到消息、后台任务返回等）时按当时的规则自动重挂——当回合模型可能还看不到工具，下一条才恢复。填 0 关闭回收，最低 {min} 分钟。',
-      'summary.idleRecycleValue': '当前：{n} 分钟',
+      'summary.checkMcpIntegration': '启用 MCP 桥接',
+      'summary.checkMcpIntegrationHint': 'MCP 桥接是唯一模式；关闭后不注册代理工具，旧配置清理仍会继续。',
+      'summary.bridgeSection': 'MCP 桥接',
+      'summary.bridgeHint': 'bridge 是唯一 MCP 模式；启动/重启失败时，重新保存这里的开关或重载插件即可重试。',
       'summary.runtimeSection': '运行状况',
       'summary.cliOk': 'codegraph CLI 可用',
       'summary.cliBad': 'codegraph CLI 不可用',
@@ -1483,11 +1392,11 @@ window.__ModuleLoader__.load({
       'panel.rowLifecycle': 'Lifecycle',
       'panel.rowDiagnostics': 'Inspect and diagnose',
       'panel.rowOtherQueries': 'Other queries',
-      'panel.rowFollow': 'Following and prompts',
-      'panel.rowMcp': 'MCP mounts',
-      'panel.setDefaultTitle': 'Persist the current path as the default project (this also turns off “Follow the current project” so a session switch cannot override it); the codegraph MCP server’s working directory hot-switches with it',
+      'panel.rowPrompts': 'Prompt injection',
+      'panel.rowMcp': 'MCP bridge',
+      'panel.setCurrentTitle': 'Set the current path as the GUI current project (used for the card’s default queries and project summary); it does not change the MCP bridge',
       'panel.seenProjects': 'Projects seen',
-      'panel.defaultProject': '(default project)',
+      'panel.currentProject': '(current project)',
       'panel.rawStatusJson': 'Raw JSON (status --json)',
       'panel.refreshingAria': 'Reading index status',
       'panel.refreshAria': 'Refresh index status',
@@ -1500,7 +1409,7 @@ window.__ModuleLoader__.load({
       'panel.confirmUninitTitle': 'Click again to delete .codegraph/ in {path} (all index data is lost; source files are untouched)',
       'panel.uninitTitle': 'codegraph uninit: delete this project’s .codegraph/ (all index data is lost; source files are untouched). This is the only destructive action on this card',
       'panel.reprobeTitle': 'Re-run `<command> --version`: recovers without a host restart when the CLI was installed later or `command` was changed to an absolute path',
-      'panel.diagnoseTitle': 'Collect a copy-pasteable diagnostic text: the raw CLI probe result, the managed row and patch block (values redacted), index status, the codegraph daemon and log tail, and the last CLI failure',
+      'panel.diagnoseTitle': 'Collect a copy-pasteable diagnostic text: the raw CLI probe result, legacy migration and patch blocks (values redacted), MCP bridge state, index status, the codegraph daemon and log tail, and the last CLI failure',
       'panel.reportSummary': 'Diagnostic bundle (copy the whole thing into an issue)',
       'panel.telemetryOn': 'Anonymous usage statistics: on (init / reindex report) · turn off: `codegraph telemetry off` or `CODEGRAPH_TELEMETRY=0`',
       'panel.telemetryOff': 'Anonymous usage statistics: off',
@@ -1516,30 +1425,14 @@ window.__ModuleLoader__.load({
       'panel.impactTitle': 'Impact · {nodes} nodes / {edges} edges',
       'panel.affectedSymbols': 'Affected symbols',
       'panel.rawDetailJson': 'Raw JSON (node / callers / callees / impact)',
-      'panel.followTitle': 'When on: switching to an indexed project aligns the MCP managed row’s cwd with it; when the session directory has no index it falls back to the default project. “Set as default project” turns it off (that is an explicit choice)',
-      'panel.announceTitle': 'Inject this plugin’s capability announcement into the agent (a short note in Chinese telling the model this card exists)',
-      'panel.announceDisabled': 'The codegraph CLI is unavailable, so the announcement is not injected',
-      'panel.guidanceTitle': 'Inject the CodeGraph usage guidance (the CODEGRAPH_START block: when to prefer codegraph and how to fall back when it fails)',
-      'panel.guidanceDisabled': 'The codegraph CLI is unavailable, so the usage guidance is not injected',
-      'panel.perAgentTitle': 'One separate codegraph MCP process per agent (cwd = that agent session’s index root): parallel projects no longer share a single global cwd and no longer need an on-disk hot switch. The cost is one child process per agent (about 40 MB each), and it mounts only when the session directory really “has an index”.',
-      'panel.perAgentReason': 'the precondition does not hold',
-      'panel.perAgentTail': ' (still a single server hot-switching per session — everything works normally)',
-      'panel.perAgentFallback': '⚠ per-agent is not in effect; fell back to managed: {reason}{tail}',
-      'panel.perAgentActiveTitle': 'One separate codegraph MCP process per agent; agents whose session directory has no usable index do not mount one (so they cannot pick up another project’s context)',
-      'panel.perAgentActive': 'per-agent is active: {count} agents have their own MCP process. The global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
-      'panel.sharedTitle': 'Share MCP per workspace (index root): every session and subagent in the same workspace shares one codegraph MCP connection; each different workspace gets its own. Mounting has the same condition as per-agent: the session directory must have a usable index, otherwise nothing is mounted.',
-      'panel.sharedFallback': '⚠ per-workspace is not in effect; fell back to managed: {reason}{tail}',
-      'panel.sharedActiveTitle': 'Per-workspace MCP sharing is active: sessions and subagents in the same workspace reuse one MCP server; different workspaces stay isolated',
-      'panel.sharedActive': 'per-workspace is active: {connections} shared MCP connection(s) serve {agents} sessions. The global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
-      'panel.bridgeTitle': 'Singleton MCP bridge: every session and subagent shares one codegraph upstream that has no default project; every call must pass an absolute projectPath. Nothing is mounted per session or workspace, and no project is inferred from a session cwd.',
-      'panel.bridgeFallback': '⚠ bridge is not in effect; fell back to managed: {reason}{tail}',
-      'panel.bridgeReason': 'the precondition does not hold',
-      'panel.bridgeTail': ' (still a single server hot-switching per session — everything works normally)',
-      'panel.bridgeActiveTitle': 'Singleton MCP bridge is active: one stable set of root-scope proxy tools backed by a single upstream with no default project',
-      'panel.bridgeActive': 'bridge is active: {tools} stable proxy tool(s) registered; upstream state {state}. Every call must pass an absolute projectPath; the global managed row is suspended (disabled: true) and is restored when you switch back to managed.',
+      'panel.announceTitle': 'Inject this plugin’s capability announcement into the agent (independent of CLI and MCP bridge state)',
+      'panel.guidanceTitle': 'Inject the CodeGraph usage guidance (the CODEGRAPH_START block: when to prefer codegraph and how to fall back when it fails; only injected when the CLI is available and the MCP bridge is ready)',
+      'panel.mcpIntegrationTitle': 'The MCP bridge is the only mount mode: every session and subagent shares one upstream with no default project, and every call must pass an absolute projectPath. Turning it off unregisters the proxy tools while legacy cleanup still runs; turn it back on and save to retry startup.',
+      'panel.bridgeActiveTitle': 'The MCP bridge is the only mode: one stable set of root-scope proxy tools backed by the plugin’s single upstream with no default project. If startup fails, fix the cause and save the settings again or reload the plugin to retry.',
+      'panel.bridgeHint': 'The MCP bridge is the only MCP mode. If startup fails or migration is blocked, fix the cause above and save the settings again or reload the plugin to retry.',
       'panel.adoptionTitle': 'In-memory counters from the host (session/event tool/call), reset when the host restarts; projects are merged by index root. “File exploration” = tools like grep/glob/read that codegraph could have handled; bash and friends are not counted',
       'btn.cancel': 'Cancel',
-      'btn.setDefault': 'Set as default project',
+      'btn.setCurrent': 'Set as current project',
       'btn.confirmInit': 'Initialize?',
       'btn.initIndex': 'Initialize index',
       'btn.reindex': 'Reindex',
@@ -1555,15 +1448,12 @@ window.__ModuleLoader__.load({
       'btn.files': 'Files',
       'field.kind': 'Kind',
       'field.limit': 'Limit',
-      'placeholder.projectPath': 'Project path (leave empty to use the default)',
+      'placeholder.projectPath': 'Project path (leave empty to use the current project)',
       'placeholder.searchSymbol': 'Search symbols, e.g. definePlugin',
       'placeholder.kindAny': 'Any (function…)',
-      'check.followSession': 'Follow the current project',
       'check.announce': 'Announce capabilities to the agent',
       'check.guidance': 'Inject usage guidance',
-      'check.perAgent': 'per-agent MCP isolation',
-      'check.shared': 'Share MCP per workspace',
-      'check.bridge': 'Singleton MCP bridge',
+      'check.mcpIntegration': 'Enable MCP bridge',
       'hint.queryButtons': 'Search = symbol list (click through to details) · Explore = relevant symbol sources + call chains · Context = assemble context for a task · all three use the keyword on the left',
       'list.statusEmpty': 'Index status has not been read yet.',
       'list.noIndexHint': 'This directory has no index yet: click “Initialize index” below to run `codegraph init` once here (it only creates .codegraph/ and leaves source files alone; `codegraph uninit` removes it).',
@@ -1594,24 +1484,12 @@ window.__ModuleLoader__.load({
       'meta.seenHours': '{count} hours ago',
       'meta.seenDays': '{count} days ago',
       'badge.notIndexed': ' · not indexed',
-      'status.mcpUnknown': 'MCP: status unknown',
-      'status.mcpOwn': 'MCP: managed (this plugin maintains the working directory) · cwd {cwd}{disabled}{deadCwd}{following}{note}',
-      'status.mcpAligned': 'MCP: aligned with the row in the MCP card · cwd {cwd}{disabled}{deadCwd}{following}{note}',
-      'status.mcpExternal': 'MCP: a manually configured row was found; this plugin does not take it over',
-      'status.mcpUntracked': 'MCP: {note}',
-      'status.mcpUnmanaged': 'unmanaged',
-      'status.mcpDisabled': ' · disabled',
-      'status.mcpCwdUnset': '(not set)',
-      'status.deadCwd': ' · ⚠ cwd directory no longer exists',
-      'status.followingSession': ' · following session {path}',
-      'status.notAProjectWhy': 'its .codegraph/ has no index database, so it is not a codegraph project (the home directory is the usual case: ~/.codegraph is the CLI’s own install directory)',
-      'status.noIndexWhy': 'it has no .codegraph/ index',
-      'status.fromSession': ' (from the current session)',
-      'status.fromDefault': ' (from the default project)',
-      'status.fixCurrent': 'The current path {path} already has a valid index — click “Set as default project” to fix it.',
-      'status.fixOther': 'Switch the default project to an indexed directory to mount it automatically (or run `codegraph init` in that directory to build an index).',
-      'status.defaultWarning': '⚠ The directory used by the managed row {shown}{source} is not a valid index: {why}. codegraph_* tools without a loaded project need an explicit projectPath; {fix}',
-      'status.cliMissing': '⚠ No runnable CLI command found ({command}) (`--version` failed): neither the systemPrompt capability announcement nor the usage guidance will be injected, and status / search / sync / reindex on this card will fail too.',
+      'bridge.unknown': 'MCP bridge: status unknown',
+      'bridge.statusLine': 'MCP bridge: {state} · {tools} proxy tool(s) registered · {upstream} upstream tool(s)',
+      'bridge.blocked': 'MCP bridge blocked by migration: {reason}',
+      'bridge.failedDetail': 'MCP bridge failed: {error}',
+      'bridge.migratedNote': 'Legacy migration: removed the old managed block and set the codegraph row in the dsh-mcp block to disabled (other content preserved)',
+      'status.cliMissing': '⚠ No runnable CLI command found ({command}) (`--version` failed): the usage guidance will not be injected (the capability announcement still follows its switch), and status / search / sync / reindex on this card will fail too.',
       'status.cliFix': '\nTwo fixes, pick one: (1) set `command` in the plugin config to that CLI’s absolute path (editing the profile patch triggers a hot reload and a fresh probe); (2) restart the host from a newly opened terminal so the new environment block takes effect.',
       'status.cliNote': 'Note: the host process PATH is fixed when it starts — refreshing the page or reopening the card will not change it. After either fix above, click “Reprobe” to confirm in place; no host restart is needed.',
       'status.cliTimeoutHint': '\nThis failure is a timeout, not a missing command: most likely the machine was busy while the host was booting (dozens of concurrent child-process spawns, common on Windows; the host now retries automatically at 10s and 30s). Click “Reprobe” once the machine is idle; if it still times out on an idle machine, check the command path and the command itself.',
@@ -1619,7 +1497,7 @@ window.__ModuleLoader__.load({
       'status.probeAt': '\nLast probe: {time}',
       'status.staleWarning': '⚠ The index may be stale: {reasons}. MCP tools are currently serving a graph produced by an older extractor — click “Reindex” to fix it (in this state Sync reports Already up to date and does not solve it).',
       'status.projectSeen': '{path} ({ago} seen, via {via})',
-      'status.projectNotIndexed': '{path}: not indexed, switching has no effect — run codegraph init in that directory first ({via})',
+      'status.projectNotIndexed': '{path}: not indexed — set it as the current project, then initialize the index on this card ({via})',
       'meta.status': 'Status',
       'meta.indexed': '● Indexed',
       'meta.uninitialized': '○ Not initialized',
@@ -1663,19 +1541,14 @@ window.__ModuleLoader__.load({
       'msg.noMatchingFiles': 'No matching files in the index',
       'msg.cancelSent': 'Cancellation requested: the CLI process is being terminated (SIGTERM, forced after 3s).',
       'msg.initDone': 'Initialized and indexed: {output}',
-      'msg.defaultSet': 'Default project switched to {path}{session}; “Follow the current project” was turned off and the codegraph MCP server will hot-switch.',
-      'msg.sessionOnly': ' (effective for this session only)',
-      'msg.switched': 'Switched to {path} and turned off “Follow the current project”; the codegraph MCP server will hot-switch.',
+      'msg.currentProjectSet': 'Current project switched to {path}{session}',
+      'msg.sessionOnly': ' (effective for this run only; could not be persisted)',
+      'msg.mcpIntegrationOn': 'MCP bridge enabled',
+      'msg.mcpIntegrationOff': 'MCP bridge disabled (root proxy tools unregistered)',
       'msg.announceUpdated': 'Capability announcement updated',
       'msg.guidanceUpdated': 'Usage guidance updated',
-      'msg.followOn': 'Now following the current project',
-      'msg.followOff': 'Following turned off; the managed row uses the default project',
-      'msg.mcpScopePerAgent': 'Switched to per-agent: new sessions each mount a separate MCP process (open sessions are backfilled too)',
-      'msg.mcpScopeShared': 'Switched to per-workspace: sessions and subagents in the same workspace share one MCP connection (open sessions are backfilled by workspace)',
-      'msg.mcpScopeBridge': 'Switched to bridge: all sessions and subagents share one upstream with no default project; calls must pass an absolute projectPath',
-      'msg.mcpScopeManaged': 'Switched back to managed: the global managed row is restored and per-agent / per-workspace / bridge mounts are reclaimed',
       'msg.settingUpdated': 'Setting updated',
-      'msg.reprobeOk': 'Reprobe succeeded: the CLI is available and both systemPrompt sections are injected.',
+      'msg.reprobeOk': 'Reprobe succeeded: the CLI is available.',
       'msg.reprobeFailed': 'Reprobe finished: the CLI is still unavailable — see the reason below.',
       'msg.reportCopied': 'Diagnostic bundle copied to the clipboard.',
       'msg.copyUnavailable': 'Auto-copy is unavailable ({error}): the diagnostic bundle is expanded below — select it all and copy manually.',
@@ -1709,34 +1582,7 @@ window.__ModuleLoader__.load({
       'summary.summaryMeta': 'Updated {time} · generated by {model}',
       'summary.summaryPending': 'No AI description yet: it is generated automatically the next time this project changes, or press “Regenerate description”.',
       'summary.summaryRunning': 'Generating…',
-      'summary.processes': 'Processes',
-      'summary.processesCount': '{n} MCP subprocesses are running for this project',
-      'summary.processesNone': 'No resident process for this project',
-      'summary.processesHint': 'Closing them takes the codegraph tools away from those sessions immediately; the next time a session opens, they are mounted again under the rules in force then.',
-      'summary.processesMeta': '{n} processes',
-      'summary.processesSharedTitle': 'Shared MCP connections',
-      'summary.processesSharedCount': 'This project has {n} workspace-shared MCP connection(s) running, with {m} session(s) attached',
-      'summary.processesSharedCountBare': 'This project has {n} workspace-shared MCP connection(s) running',
-      'summary.processesSharedNone': 'No shared MCP connection for this project (no sessions attached)',
-      'summary.processesSharedHint': 'Releasing one session only removes its codegraph tools; the shared connection stays while another session in the same workspace is still using it. After the last session is released the connection exits, and CodeGraph’s own index daemon exits after about 5 minutes idle. The next message in that session reattaches automatically (that turn may still not see the tools; the following one will).',
-      'summary.processesSharedMeta': '{n} shared connections',
-      'summary.closeShared': 'Close shared connection',
-      'summary.closeSharedConfirm': 'Close this project’s shared MCP connection? Its {m} attached session(s) will be released too.',
-      'summary.closeSharedConfirmBare': 'Close this project’s shared MCP connection?',
-      'summary.closeOneShared': 'Release',
-      'summary.closeOneSharedConfirm': 'Release this session’s mount?',
-      'summary.confirmRelease': 'Release it',
-      'summary.closeOneSharedDone': 'Released {n} session mount(s)',
-      'summary.closeSharedDone': 'Released {n} session(s); shared connection closed',
-      'summary.closeProcesses': 'Close processes',
-      'summary.closeConfirm': 'Close these {n} processes?',
-      'summary.closeYes': 'Close them',
-      'summary.closeNo': 'Cancel',
-      'summary.closeDone': 'Closed {n} processes',
-      'summary.mountAt': 'mounted {time}',
-      'summary.closeOne': 'Close',
-      'summary.closeOneConfirm': 'Close this process?',
-      'summary.confirm': 'Close it',
+      'summary.confirm': 'Confirm',
       'summary.cancel': 'Cancel',
       'summary.edit': 'Edit',
       'summary.save': 'Save',
@@ -1884,34 +1730,19 @@ window.__ModuleLoader__.load({
       'summary.settingsTitle': 'Global settings',
       'summary.settingsHint': 'These settings apply to every project; they do not follow the project selected on the left.',
       'summary.backToProject': 'Back to project',
-      'summary.defaultProject': 'Default project',
-      'summary.defaultProjectHint': 'The directory the MCP managed row uses. It is the fallback when following is off, or when the session directory has no index.',
-      'summary.setDefault': 'Set the current project as default',
-      'summary.defaultSet': 'Default project updated',
+      'summary.currentProject': 'Current project (GUI)',
+      'summary.currentProjectHint': 'Used only for the project summary and the card’s default queries; it does not take part in the MCP bridge (every tool call must pass an absolute projectPath).',
+      'summary.setCurrent': 'Set the project selected on the left as current',
+      'summary.currentSet': 'Current project updated',
       'summary.agentSection': 'Agent integration',
-      'summary.checkFollow': 'Follow the current project',
-      'summary.checkFollowHint': 'When a session switches to an indexed project, the MCP managed row aligns its directory with it; a session directory without an index falls back to the default project.',
       'summary.checkAnnounce': 'Announce capabilities to the agent',
       'summary.checkAnnounceHint': 'Injects a short note telling the model this machine has Codegraph.',
       'summary.checkGuidance': 'Inject usage guidance',
       'summary.checkGuidanceHint': 'Injects the CodeGraph usage guidance: when to prefer it and how to fall back when it fails.',
-      'summary.checkPerAgent': 'per-agent MCP isolation',
-      'summary.checkPerAgentHint': 'One separate MCP process per agent, so parallel projects no longer share a directory.',
-      'summary.checkShared': 'Share MCP per workspace',
-      'summary.checkSharedHint': 'One MCP connection per workspace, shared by the workspace’s sessions and subagents; different workspaces do not share it.',
-      'summary.checkBridge': 'Singleton MCP bridge',
-      'summary.checkBridgeHint': 'Every session and subagent shares one upstream with no default project; each call must pass an absolute projectPath.',
-      'summary.maxProcs': 'Max resident MCP processes',
-      'summary.maxProcsHint': 'How many MCP subprocesses stay resident. 0 = on demand: nothing stays resident, the tool starts per call and exits afterwards (zero idle processes, about 1 second slower per call). Lowering it only affects future mounts — running processes are not killed.',
-      'summary.maxProcsSharedHint': 'Under per-workspace this caps workspace connections: leave empty (auto) for no limit, 0 = on demand (nothing resident), a positive number = at most N workspace connections.',
-      'summary.maxProcsRecommend': 'Your machine: {cpu} cores / {mem} GB free → up to {rec} recommended ({def} by default).',
-      'summary.maxProcsEffective': 'Effective now: {n}',
-      'summary.maxProcsOnDemand': 'On demand: nothing stays resident',
-      'summary.maxProcsAuto': 'Auto (unlimited)',
-      'summary.maxProcsSharedEffective': 'Effective now: up to {n} workspace connections',
-      'summary.idleRecycle': 'Idle recycle (minutes)',
-      'summary.idleRecycleHint': 'A session that is working is never reclaimed: the clock starts when it stops working (the agent becomes idle), not at its last tool use. After this much idle time the session’s codegraph mount is released (under per-workspace the shared connection exits only after the last session is released). The next time that session wakes (a message, a background task returning, etc.) it reattaches under the rules in force then — that turn may still not see the tools; the following one will. 0 disables recycling; minimum {min} minutes.',
-      'summary.idleRecycleValue': 'Current: {n} minutes',
+      'summary.checkMcpIntegration': 'Enable MCP bridge',
+      'summary.checkMcpIntegrationHint': 'The MCP bridge is the only mode; turning it off unregisters proxy tools while legacy cleanup still runs.',
+      'summary.bridgeSection': 'MCP bridge',
+      'summary.bridgeHint': 'The bridge is the only MCP mode. If startup fails, save the switches here again or reload the plugin to retry.',
       'summary.runtimeSection': 'Runtime',
       'summary.cliOk': 'codegraph CLI is available',
       'summary.cliBad': 'codegraph CLI is unavailable',
@@ -2081,9 +1912,7 @@ window.__ModuleLoader__.load({
       '.cg_error{color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px;margin:0;white-space:pre-wrap}',
       '.cg_ok{color:var(--dsw-alias-state-success-primary);font-size:12px;line-height:18px;margin:0}',
       '.cg_sectionTitle{margin:0;font-size:13px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-secondary)}',
-      // 面板分组（布局重构）：小标题 + 通栏细线。把原先「12 个按钮 + 5 类控件挤在一条
-      // 无分层长列」的面板（截图实证：按钮换行后行尾参差、复选框和说明文字混排、
-      // 「设为默认项目」孤悬在两组控件之间）按语义分组，每组内部仍是可换行的 flex 行。
+      // 面板分组（布局重构）：小标题 + 通栏细线。按语义分组，每组内部仍是可换行的 flex 行。
       //
       // UX 重构后的自上而下顺序：目标项目 → 索引状态 → 索引维护 → 搜索与查询 →
       // Agent 集成。此前「索引状态」沉在最底部，打开卡片要先越过两行输入框和 9 个
@@ -2151,7 +1980,7 @@ window.__ModuleLoader__.load({
       // 「上限」这类纯数字小输入用不着 150px，紧凑尺寸让参数行一行能多放一项
       '.cg_inputXs{width:64px;padding:4px 8px;font-size:12px;line-height:18px}',
       // 组内小标题（UX 重构）：比 .cg_sectionHeadText 更轻，用于一个分组内部的子层级——
-      // 「生命周期 / 查看与诊断 / 危险」「符号查询 / 改动影响」「跟随与提示词 / MCP 挂载」。
+      // 「生命周期 / 查看与诊断 / 危险」「符号查询 / 改动影响」「提示词注入 / MCP 桥接」。
       // 只留文字不带通栏线：组已经有自己的分隔线，组内再画一条就是噪音。
       '.cg_rowLabel{font-size:11px;font-weight:500;line-height:16px;letter-spacing:.06em;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
       // 删除类动作的行内槽位：与左侧常规按钮之间一道**竖向虚线**。
@@ -2360,13 +2189,10 @@ window.__ModuleLoader__.load({
       // ---- 全局设置页 ----
       '.cgs_settingRow{display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-top:.5px solid var(--dsw-alias-border-l1)}',
       '.cgs_settingRow:first-child{border-top:0;padding-top:0}',
-      // 数字设置行：标签与输入框同一行（输入框紧跟标签），说明文字在下面整行铺开。
-      // 不用 .cgs_settingRow 那一套——它的文本区是 flex:1，会把输入框推到最右边。
-      '.cgs_numberRow{display:flex;flex-direction:column;gap:3px;padding:8px 0;border-top:.5px solid var(--dsw-alias-border-l1)}',
+      // 标签与输入框同一行（查询页的上限旋钮、维护页的改名输入框共用）。
       '.cgs_settingHead{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}',
       // 改名输入框在 flex 行里要能被压缩，否则 100% 宽会把按钮挤出去。
       '.cgs_settingHead .cgs_search{width:auto;flex:1;min-width:140px}',
-      '.cgs_numberRow .cgs_numInput{margin-left:2px}',
       // 宿主 Checkbox 的配方：16×16 + 选中态走中性 brand（不是强调蓝）。
       // 类名必须含 "checkbox"：client-lint 检查十四按「选择器里出现 checkbox」识别复选框规则，
       // 叫 .cgs_checkInput 会被判成「这个复选框没有任何 accent-color 规则管到它」。
@@ -2385,16 +2211,8 @@ window.__ModuleLoader__.load({
       '.cgs_itemHide{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:var(--dsw-radius-xs);cursor:pointer;opacity:0}',
       '.cgs_item:hover .cgs_itemHide,.cgs_itemHide:focus-visible{opacity:1}',
       '.cgs_itemHide:hover{color:var(--dsw-alias-label-primary)}',
-      // 进程明细：会话名 + 工作目录 + 挂载时刻，一行一个；行间发丝线让「有几个」一眼可数。
-      '.cgs_agentList{display:flex;flex-direction:column;margin-top:2px}',
-      '.cgs_agentRow{display:flex;align-items:baseline;gap:8px;min-width:0;padding:6px 0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
-      '.cgs_agentRow+.cgs_agentRow{border-top:.5px solid var(--dsw-alias-border-l1)}',
       '.cgs_agentName{flex:none;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--dsw-alias-label-secondary)}',
       '.cgs_agentPath{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code)}',
-      '.cgs_agentTime{flex:none;white-space:nowrap}',
-      '.cgs_agentActions{flex:none;display:flex;align-items:center;gap:6px}',
-      '.cgs_agentBtn{flex:none;height:20px;padding:0 7px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);background:0 0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-xs);font-family:inherit;cursor:pointer}',
-      '.cgs_agentBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
       // ---- 结构页 ----
       // 目录行：卡片内一行一个（行间发丝线 + 悬停底）。树视图给百分比，热力视图给占比条，
       // 两种视图都不再是「一层名字 + 右侧一串数字」的空白卡片。
@@ -2529,35 +2347,6 @@ window.__ModuleLoader__.load({
     // 否则数组会被折成 "a,b" 一个值），构建时内联进本 factory。
     const qs = (params) => buildQuery(params)
 
-    /* ======================== 运行时会话引用 ======================== */
-
-    // apply 时注入的 sessions 服务（浏览器运行时全局 store，非 React 内部状态）。
-    // 用于读取「当前活动会话的工作目录」，让 Codegraph 默认跟随当前项目，
-    // 而不是钉死在宿主启动目录（process.cwd()）。
-    let sessionsService = null
-
-    /**
-     * 当前活动会话的工作目录；没有活动会话（或它没有 cwd）时返回 ''。
-     *
-     * 会话列表快照（SessionListState）只有 ids / byId / phase / subagentsByParent /
-     * jobsBySession —— **没有 current 字段**，所以旧实现读的 `snapshot.current` 恒为
-     * undefined，`byId[undefined]` 取不到任何会话，cwd 永远是 ''：卡片不跟随会话，
-     * 上报接口只会报到空路径，托管行 cwd 就永远停在默认项目上。
-     *
-     * 「主视图正在展示的那个会话」由 retainedBy.mainView > 0 标记，宿主自带的
-     * layout / workspace / cordis / settings-general 等客户端插件都这么取。
-     */
-    const activeSessionCwd = () => {
-      try {
-        const snapshot = sessionsService?.list?.getSnapshot?.()
-        const active = Object.values(snapshot?.byId ?? {}).find((row) => (row?.retainedBy?.mainView ?? 0) > 0)
-        const cwd = active?.cwd
-        return typeof cwd === 'string' && cwd !== '' ? cwd : ''
-      } catch {
-        return ''
-      }
-    }
-
     /* ==================== 「项目汇总」页：是否存在 / 怎么打开 ==================== */
 
     /**
@@ -2691,10 +2480,10 @@ window.__ModuleLoader__.load({
 
     /**
      * 面板分组（布局重构）：小标题 + 通栏细线的分组头，下面挂该组的具体控件行。
-     * 为什么分组：控件涨到 P2 规模后（12 个工具按钮、4 个开关、3 类查询参数），
-     * 一条无分层的长列在窄栏里就是「按钮换行行尾参差、开关和说明文字混排、
-     * 「设为默认项目」孤悬两组之间」的乱（用户截图实证）；按「目标项目 / 搜索与
-     * 查询 / 索引维护 / Agent 集成 / 索引状态」分组后，每组语义单一，扫一眼能定位。
+     * 为什么分组：控件涨到 P2 规模后（12 个工具按钮、3 个开关、3 类查询参数），
+     * 一条无分层的长列在窄栏里就是「按钮换行行尾参差、开关和说明文字混排」的乱；
+     * 按「目标项目 / 搜索与查询 / 索引维护 / Agent 集成 / 索引状态」分组后，
+     * 每组语义单一，扫一眼能定位。
      */
     /**
      * 结果区的页签（顺序 = 展示顺序）。触发按钮用同一批 key 调 setActiveTab，
@@ -2848,7 +2637,8 @@ window.__ModuleLoader__.load({
       }, [])
       const [open, setOpen] = React.useState(pageView)
       const [path, setPath] = React.useState('')
-      const [manual, setManual] = React.useState(false)
+      // 路径输入框默认跟随后端 GUI 当前项目；用户手动编辑过后不再被 GET 响应覆盖。
+      const manualRef = React.useRef(false)
       const [status, setStatus] = React.useState(null)
       const [query, setQuery] = React.useState('')
       // P2 查询参数面板：CLI 的 -k/--kind 与 -l/--limit 此前卡片够不着（limit 固定 20）。
@@ -2882,15 +2672,11 @@ window.__ModuleLoader__.load({
        * 完全没有反馈。按钮就在手指底下，是唯一「无论滚到哪都看得见」的位置。
        */
       const [busyAction, setBusyAction] = React.useState('')
-      const [mcp, setMcp] = React.useState(null)
-      // T6：宿主侧给的「到底有没有工具」结论（`mcpTools`）。托管行在 ≠ 工具在——
-      // CG69 现场（`- insert: []`）两份各自正确的字段被读成「已托管」，这里补一句原因。
-      const [mcpTools, setMcpTools] = React.useState(null)
-      // GET /default-path 的索引态：默认项目（= 托管 MCP 的 cwd）是否真是有效索引。
-      // 只看 mcp.mode 会把「已对齐一个非项目目录」显示成一切正常。
+      // GET /default-path 的运行时快照（bridge / mcpTools / migration / GUI 当前项目等）。
+      // 只读 bridge-only 字段，不再有旧模式与托管行状态。
       const [defaultInfo, setDefaultInfo] = React.useState(null)
-      const [settingDefault, setSettingDefault] = React.useState(false)
-      // CG21：「重新探测」和「设为默认项目」是两个动作，各自有忙态——共用一个布尔
+      const [settingCurrent, setSettingCurrent] = React.useState(false)
+      // CG21：「重新探测」和「设为当前项目」是两个动作，各自有忙态——共用一个布尔
       // 会把对方一起禁掉（点一个灰另一个）。
       const [reprobing, setReprobing] = React.useState(false)
       // P1-b：诊断包（GET /diagnose 回一段纯文本）。与其它忙态分开：它会读 daemon 日志，
@@ -2927,52 +2713,40 @@ window.__ModuleLoader__.load({
       // 也不用为一次动作引一套弹窗组件）。
       const [confirmInit, setConfirmInit] = React.useState(false)
 
-      // 当前活动会话的工作目录（随会话切换实时更新；无活动会话时为 ''）。
-      const currentCwd = React.useSyncExternalStore(
-        (subscribe) => sessionsService.list.subscribe(subscribe),
-        activeSessionCwd,
-      )
+      // 有效路径：留空交给后端 GUI 当前项目。
+      const effectivePath = path
 
-      // 有效路径：手动编辑过就用手动值（清空则回落后端默认）；
-      // 未编辑过则跟随当前活动会话的工作目录。
-      const effectivePath = path !== '' ? path : (manual ? '' : currentCwd)
-
-      const loadMcpStatus = React.useCallback(async () => {
+      const loadInfo = async () => {
         try {
           const data = await api('/api/dsh-codegraph/default-path')
-          setMcp(data.mcp || null)
-          setMcpTools(data.mcpTools && typeof data.mcpTools.tools === 'number' ? data.mcpTools : null)
-          setDefaultInfo({
+          const info = {
             defaultPath: typeof data.defaultPath === 'string' ? data.defaultPath : '',
+            effectivePath: typeof data.effectivePath === 'string' ? data.effectivePath : '',
             indexed: data.indexed === true,
             indexState: typeof data.indexState === 'string' ? data.indexState : '',
             // 提示词注入开关（settings 命名空间里的真值）+ CLI 探测结果
             // （undefined = 宿主还没探测完，此时不提示不可用）。
             announceToAgent: data.announceToAgent === true,
             usageGuidance: data.usageGuidance === true,
+            mcpIntegration: data.mcpIntegration === true,
             cliAvailable: data.cliAvailable,
             // 探测失败的实测原因（ENOENT / 非零退出 / 超时原文）与探测时刻。
             // 有它才能把「常见原因是…」这种猜测换成用户一眼能判断的原文。
             cliProbeError: typeof data.cliProbeError === 'string' ? data.cliProbeError : '',
             cliProbeAt: typeof data.cliProbeAt === 'number' ? data.cliProbeAt : 0,
             command: typeof data.command === 'string' ? data.command : '',
-            followSession: data.followSession === true,
-            effectivePath: typeof data.effectivePath === 'string' ? data.effectivePath : '',
-            sessionPath: typeof data.sessionPath === 'string' ? data.sessionPath : '',
-            // P0：MCP 挂载模式。requested = 用户选的，effective = 实际生效的；
-            // 两者不等时说明前提不成立（宿主没有 agent 事件面 / 有区块外手工行），
-            // 原因由宿主给出，卡片照原样显示——静默退回等于骗用户。
-            mcpScope: typeof data.mcpScope === 'string' ? data.mcpScope : 'managed',
-            effectiveMcpScope: typeof data.effectiveMcpScope === 'string' ? data.effectiveMcpScope : 'managed',
-            mcpScopeReason: typeof data.mcpScopeReason === 'string' ? data.mcpScopeReason : '',
-            agentMounts: typeof data.agentMounts === 'number' ? data.agentMounts : 0,
+            autoIndex: data.autoIndex === true,
             bridge: data.bridge && typeof data.bridge === 'object' ? data.bridge : null,
-          })
+            mcpTools: data.mcpTools && typeof data.mcpTools.tools === 'number' ? data.mcpTools : null,
+            migration: data.migration && typeof data.migration === 'object' ? data.migration : null,
+            blockedReason: typeof data.blockedReason === 'string' ? data.blockedReason : '',
+          }
+          setDefaultInfo(info)
+          if (!manualRef.current && info.defaultPath !== '') setPath(info.defaultPath)
         } catch {
-          setMcp(null)
           setDefaultInfo(null)
         }
-      }, [])
+      }
 
       /**
        * 进入 / 退出忙碌态。`loading` 管「禁用控件」，`busy` 管「在做什么」——
@@ -2999,41 +2773,39 @@ window.__ModuleLoader__.load({
         ? jsxs('span', { className: 'cg_btnBusy', children: [jsx('span', { className: 'cg_spinner' }), active] })
         : idle)
 
-      const loadStatus = React.useCallback(async () => {
+      const fetchStatus = async (target) => {
         beginBusy(t('msg.readingStatus'), 'status')
         setError('')
         setOk('')
         try {
-          const data = await api('/api/dsh-codegraph/status' + qs({ path: effectivePath }))
+          const data = await api('/api/dsh-codegraph/status' + qs({ path: target }))
           setStatus(data.status || data)
-          if (!manual && !currentCwd) setPath(data.path || '')
         } catch (err) {
           setError(err.message)
         } finally {
           endBusy()
         }
-      }, [effectivePath, manual, currentCwd])
+      }
+
+      const loadStatus = () => fetchStatus(effectivePath)
 
       /**
        * 取采纳率（P1）。刻意**不**并入 loadStatus：采纳率是宿主侧内存里的累计值，
        * 与目标路径的索引状态是两件事——某个项目未索引也可能有数字（模型在这个目录里
        * 用不用 codegraph），失败不该影响状态面板。
        */
-      const loadAdoption = React.useCallback(async () => {
+      const loadAdoption = async (target) => {
+        const queryPath = target === undefined ? effectivePath : target
         try {
-          const data = await api('/api/dsh-codegraph/metrics' + qs({ path: effectivePath }))
+          const data = await api('/api/dsh-codegraph/metrics' + qs({ path: queryPath }))
           setAdoption(data && data.summary ? data.summary : null)
         } catch {
           // 采纳率是观测功能：拿不到就不显示，不打扰用户（也不覆盖已有的错误提示）
           setAdoption(null)
         }
-      }, [effectivePath])
+      }
 
-      /**
-       * 拉项目列表（P2）。候选由宿主侧登记表给出——只含「用户真的在这里工作过」的目录
-       * （活跃会话 / 跟随上报 / 查过状态的路径），每条现算索引态。
-       */
-      const loadTelemetry = React.useCallback(async () => {
+      const loadTelemetry = async () => {
         try {
           const data = await api('/api/dsh-codegraph/telemetry')
           setTelemetry({ enabled: data.enabled, output: typeof data.output === 'string' ? data.output : '' })
@@ -3041,9 +2813,13 @@ window.__ModuleLoader__.load({
           // 旧版 CLI 没有 telemetry 子命令：不显示这一行，也不打扰用户
           setTelemetry(null)
         }
-      }, [])
+      }
 
-      const loadProjects = React.useCallback(async () => {
+      /**
+       * 拉项目列表（P2）。候选由宿主侧登记表给出——只含「用户真的在这里工作过」的目录
+       * （宿主工作区 / 活跃会话 / 查过状态的路径 / GUI 当前项目），每条现算索引态。
+       */
+      const loadProjects = async () => {
         try {
           const data = await api('/api/dsh-codegraph/projects')
           setProjects(Array.isArray(data.projects) ? data.projects : [])
@@ -3051,7 +2827,7 @@ window.__ModuleLoader__.load({
           // 项目列表是便利功能：拿不到就不显示，不打扰用户
           setProjects([])
         }
-      }, [])
+      }
 
       /**
        * 结果出来后，若结果区不在视野里就滚过去。
@@ -3075,20 +2851,13 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (open) {
+          loadInfo()
           loadStatus()
-          loadMcpStatus()
           loadAdoption()
           loadProjects()
           loadTelemetry()
         }
-      }, [open, loadStatus, loadMcpStatus, loadAdoption, loadProjects, loadTelemetry])
-
-      // 跟随当前项目：打开卡片或切换会话时，若用户未手动编辑过路径，
-      // 自动采用当前活动会话的工作目录；手动编辑后停止跟随。
-      React.useEffect(() => {
-        if (!open || manual) return
-        setPath(currentCwd)
-      }, [open, manual, currentCwd])
+      }, [open])
 
       // 目标路径一换，上一个目录的「确认初始化」就不该还挂着——否则很容易在 A 目录点上
       // 确认、切到 B 目录再点一次，把 B 给初始化了（那正是这个动作最该防的误伤）。
@@ -3209,7 +2978,7 @@ window.__ModuleLoader__.load({
           setOk(t('msg.uninitDone', { path: data.path || effectivePath, output: (data.output || '').slice(0, 160) }))
           setStatus(null)
           clearIndexResults()
-          await Promise.all([loadStatus(), loadMcpStatus(), loadProjects()])
+          await Promise.all([loadStatus(), loadInfo(), loadProjects()])
         } catch (err) {
           setError(err.message)
         } finally {
@@ -3280,7 +3049,7 @@ window.__ModuleLoader__.load({
        * 直接报 `CodeGraph not initialized in <path>` / `Run "codegraph init" first`
        * （`index --help` 那句「same result as a fresh init」说的是全量重建的结果，不是
        * 「index 会替你初始化」）。没有这个按钮，本卡片是唯一还要把用户赶回终端的一步；
-       * 而 MCP 托管行也只在目标已是有效索引时才写，新项目等于整块功能不可用。
+       * 新项目在初始化前索引状态 / 搜索 / 同步都是死路，等于整块功能不可用。
        */
       const runInit = async () => {
         if (!confirmInit) {
@@ -3303,8 +3072,7 @@ window.__ModuleLoader__.load({
           setOk(t('msg.initDone', { output: (data.output || '').slice(0, 200) }))
           clearIndexResults()
           await loadStatus()
-          // 索引态变了 → MCP 托管行的决策也跟着变，必须重新取一次
-          await loadMcpStatus()
+          await loadInfo()
         } catch (err) {
           setError(err.message)
         } finally {
@@ -3313,39 +3081,13 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // 把当前有效路径设为默认项目：宿主会持久化并热切换 codegraph MCP 服务器
-      const setDefaultProject = async () => {
-        if (!effectivePath) return
-        setSettingDefault(true)
-        setError('')
-        setOk('')
-        try {
-          const data = await api('/api/dsh-codegraph/default-path', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ path: effectivePath }),
-          })
-          setMcp(data.mcp || null)
-          setMcpTools(data.mcpTools && typeof data.mcpTools.tools === 'number' ? data.mcpTools : null)
-          setOk(t('msg.defaultSet', {
-            path: data.defaultPath || effectivePath,
-            session: data.persisted === false ? t('msg.sessionOnly') : '',
-          }))
-          await loadMcpStatus()
-        } catch (err) {
-          setError(err.message)
-        } finally {
-          setSettingDefault(false)
-        }
-      }
-
       /**
-       * 切到某个项目：复用「设为默认项目」那条链路（它会持久化 defaultPath 并关掉跟随、
-       * 热切换 MCP 服务器）。与点「设为默认项目」的区别只是路径来自列表而不是输入框。
+       * 把某个目录设为 GUI 当前项目（POST /default-path）：只改 defaultPath（用于卡片默认
+       * 查询与项目汇总），允许未索引目录，不触碰 MCP 桥接 / 迁移 / 其它设置。
        */
-      const switchProject = async (target) => {
+      const setCurrentProject = async (target) => {
         if (!target) return
-        setSettingDefault(true)
+        setSettingCurrent(true)
         setError('')
         setOk('')
         try {
@@ -3354,22 +3096,24 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: target }),
           })
-          // 切完把输入框也同步过去，否则卡片上「正在看的路径」还是旧的那个
-          setManual(true)
-          setPath(target)
-          setMcp(data.mcp || null)
-          setMcpTools(data.mcpTools && typeof data.mcpTools.tools === 'number' ? data.mcpTools : null)
-          setOk(t('msg.switched', { path: data.defaultPath || target }))
-          await Promise.all([loadMcpStatus(), loadProjects()])
+          const nextPath = typeof data.defaultPath === 'string' && data.defaultPath !== '' ? data.defaultPath : target
+          // 切完把输入框同步过去，否则卡片上「正在看的路径」还是旧的那个
+          manualRef.current = true
+          setPath(nextPath)
+          setOk(t('msg.currentProjectSet', {
+            path: nextPath,
+            session: data.persisted === false ? t('msg.sessionOnly') : '',
+          }))
+          await Promise.all([loadInfo(), fetchStatus(nextPath), loadProjects(), loadAdoption(nextPath)])
         } catch (err) {
           setError(err.message)
         } finally {
-          setSettingDefault(false)
+          setSettingCurrent(false)
         }
       }
 
-      // 提示词注入开关：写 settings 命名空间（宿主即时增删 systemPrompt section，
-      // 不需要重启）；CLI 探测失败时禁用——那时候两段本来就不会注入。
+      // Agent 集成开关（公告 / 使用指引 / MCP 桥接）：写 settings 命名空间；
+      // 服务端处理完 refreshBridge 后才返回，所以保存后重拉 default-path 能读到最新 bridge 状态。
       const toggleSetting = async (key, value) => {
         setError('')
         setOk('')
@@ -3379,25 +3123,15 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ [key]: value }),
           })
-          await loadMcpStatus()
-          // 切 MCP 模式后补挂 / 回收是**异步**的（每个会话要起 / 收一个子进程），刚切完
-          // 那一次刷新很可能读到「还没有会话挂上」。只在这一支补一次延迟刷新，不轮询。
-          if (key === 'mcpScope') setTimeout(() => { void loadMcpStatus() }, 3000)
+          await loadInfo()
           setOk({
             announceToAgent: t('msg.announceUpdated'),
             usageGuidance: t('msg.guidanceUpdated'),
-            followSession: value ? t('msg.followOn') : t('msg.followOff'),
-            mcpScope: value === 'per-agent'
-              ? t('msg.mcpScopePerAgent')
-              : value === 'per-workspace'
-                ? t('msg.mcpScopeShared')
-                : value === 'bridge'
-                  ? t('msg.mcpScopeBridge')
-                  : t('msg.mcpScopeManaged'),
+            mcpIntegration: value ? t('msg.mcpIntegrationOn') : t('msg.mcpIntegrationOff'),
           }[key] || t('msg.settingUpdated'))
         } catch (err) {
           setError(err.message)
-          await loadMcpStatus()
+          await loadInfo()
         }
       }
 
@@ -3405,7 +3139,7 @@ window.__ModuleLoader__.load({
        * 重新探测 CLI。为什么必须是一个显式动作：探测结果原先是挂载时锁存的一个布尔，
        * 刷新卡片只是再读一次同一个缓存——那句「刷新本卡片重试」在服务端不可能生效。
        * 现在它真的会重跑 `<command> --version`，并把实测原因（含失败原文）取回来。
-       * 忙态独立于「设为默认项目」（CG21：共用一个布尔会互相禁用）。
+       * 忙态独立于「设为当前项目」（CG21：共用一个布尔会互相禁用）。
        */
       const reprobe = async () => {
         setReprobing(true)
@@ -3413,13 +3147,13 @@ window.__ModuleLoader__.load({
         setOk('')
         try {
           const data = await api('/api/dsh-codegraph/reprobe', { method: 'POST' })
-          await loadMcpStatus()
+          await loadInfo()
           setOk(data.cliAvailable === true
             ? t('msg.reprobeOk')
             : t('msg.reprobeFailed'))
         } catch (err) {
           setError(err.message)
-          await loadMcpStatus()
+          await loadInfo()
         } finally {
           setReprobing(false)
         }
@@ -3427,7 +3161,7 @@ window.__ModuleLoader__.load({
 
       /**
        * 拉诊断包（P1-b）。为什么值得做成按钮：这个插件的故障几乎全是环境性的——
-       * PATH 里没有 CLI、`~/.codegraph` 被当成项目索引、托管行 cwd 被删、一次被强杀的
+       * PATH 里没有 CLI、`~/.codegraph` 被当成项目索引、旧配置迁移被阻断、一次被强杀的
        * index 留下坏锁、daemon 登记的是另一个版本。以前这些要用户从四五个地方凑原文，
        * 而排查者最需要的就是那几段原文。结果是一整段纯文本，直接复制即可。
        */
@@ -3463,51 +3197,16 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const mcpText = React.useMemo(() => {
-        if (!mcp) return t('status.mcpUnknown')
-        // 所有模式都带上宿主给的 note：未索引 / 手工行 / 联动关闭这些「没有托管」的
-        // 情况必须说出来，否则「已对齐 cwd」看起来像一切正常。
-        // 宿主给的 note 是**宿主侧正文**（不经 ctx.locale），原样透出。
-        const note = mcp.note ? ' · ' + mcp.note : ''
-        const following = defaultInfo && defaultInfo.followSession && defaultInfo.sessionPath && defaultInfo.sessionPath !== defaultInfo.defaultPath
-          ? t('status.followingSession', { path: defaultInfo.sessionPath })
-          : ''
-        // CG12：项目被删 / uninit 后坏行会一直留在 cordis.patch.yml 里（没有 fs.watch），
-        // 卡片至少要把「cwd 目录已经不在了」说出来。
-        const deadCwd = mcp.cwdExists === false ? t('status.deadCwd') : ''
-        // 可选片段一律走占位符：中英的语序与标点不同，拼接会把语序写死。
-        const suffix = {
-          disabled: mcp.disabled ? t('status.mcpDisabled') : '',
-          deadCwd,
-          following,
-          note,
-        }
-        const cwd = mcp.cwd || t('status.mcpCwdUnset')
-        if (mcp.mode === 'own') return t('status.mcpOwn', { cwd, ...suffix })
-        if (mcp.mode === 'dsh-mcp') return t('status.mcpAligned', { cwd, ...suffix })
-        if (mcp.mode === 'external') return t('status.mcpExternal')
-        return t('status.mcpUntracked', { note: mcp.note || t('status.mcpUnmanaged') })
-      }, [mcp, defaultInfo])
-
-      // 托管行实际用的目录不是有效索引时必须点名：MCP 服务器以它为 cwd，未加载项目时
-      // codegraph_* 工具会要求显式传 projectPath（家目录最常见——~/.codegraph 是
-      // codegraph CLI 自己的安装目录，插件不认它之后这里就会报警）。
-      const defaultWarning = React.useMemo(() => {
-        if (!defaultInfo || defaultInfo.indexed) return ''
-        const why = defaultInfo.indexState === 'not-a-project'
-          ? t('status.notAProjectWhy')
-          : t('status.noIndexWhy')
-        const shown = defaultInfo.effectivePath || defaultInfo.defaultPath || t('status.mcpCwdUnset')
-        const source = defaultInfo.followSession && defaultInfo.sessionPath === shown
-          ? t('status.fromSession')
-          : t('status.fromDefault')
-        const fix = status && status.initialized === true && effectivePath && effectivePath !== shown
-          ? t('status.fixCurrent', { path: effectivePath })
-          // 注意这里谈的是**托管行用的那个目录**（shown），它未必等于下面你正在看的路径；
-          // 所以只给不依赖「当前路径」的说法，别让人以为点卡片上的按钮就能修它。
-          : t('status.fixOther')
-        return t('status.defaultWarning', { shown, source, why, fix })
-      }, [defaultInfo, status, effectivePath])
+      // bridge-only 只读状态：服务端把「有没有工具 / 为什么 / 下一步」收敛在
+      // bridge + mcpTools + blockedReason 里；这里统一成一行状态 + 一条问题说明
+      // （mcpIntegration=false、迁移阻断、bridge 失败都会落到 bridgeIssue）。
+      const bridgeView = bridgeStatusView(
+        defaultInfo ? defaultInfo.bridge : null,
+        defaultInfo ? defaultInfo.mcpTools : null,
+        defaultInfo ? defaultInfo.blockedReason : '',
+        t,
+      )
+      const bridgeIssue = bridgeView.problem
 
       // 修法建议按失败原因分流（CG65）：「命令不存在」才谈 PATH / 绝对路径；「超时」
       // 是机器忙——改 command 路径救不了它，指引应是等空闲重探。判定只认运行器写入
@@ -3646,10 +3345,8 @@ window.__ModuleLoader__.load({
                 // **最上面**：找 Sync / 搜索的人第一眼就该知道它们去哪了，而不是滚到
                 // 底部发现按钮没了。
                 summaryLive ? summaryMovedRow() : null,
-                // ── 目标项目 ──「在看哪个目录 / 设默认 / 托管行状态 / 见过哪些项目」
-                // 收进同一组。此前路径输入框在面板第二行、「设为默认项目」孤悬在查询
-                // 参数之后（截图实证：按钮和它作用的路径隔了两屏），托管行文案又挂在
-                // 按钮后面——三件事散在三处，现在自上而下是一条「我在看哪个项目」的动线。
+                // ── 目标项目 ──「在看哪个目录 / 设为当前项目 / MCP 桥接状态 / 见过哪些项目」
+                // 收进同一组：自上而下是一条「我在看哪个项目」的动线。
                 group(t('panel.groupTarget'), [
                   jsxs('div', {
                     className: 'cg_row',
@@ -3660,35 +3357,27 @@ window.__ModuleLoader__.load({
                         value: path,
                         onChange: (event) => {
                           const value = event.target.value
-                          setManual(value !== '')
+                          manualRef.current = value !== ''
                           setPath(value)
                         },
                       }),
                       jsx('button', {
                         type: 'button',
                         className: 'cg_btnGhost',
-                        disabled: settingDefault || loading || !effectivePath,
-                        title: t('panel.setDefaultTitle'),
-                        onClick: setDefaultProject,
-                        children: settingDefault ? t('msg.switching') : t('btn.setDefault'),
+                        disabled: settingCurrent || loading || !effectivePath,
+                        title: t('panel.setCurrentTitle'),
+                        onClick: () => setCurrentProject(effectivePath),
+                        children: settingCurrent ? t('msg.switching') : t('btn.setCurrent'),
                       }),
                     ],
                   }),
-                  jsx('span', { className: 'cg_mcpMeta', children: mcpText }),
-                  // T6：托管行「看起来在」而工具是 0 个时，必须由状态行自己说清原因与
-                  // 下一步（CG69 现场：`- insert: []` 的快照如实报 mode=none，卡片却像
-                  // 「已托管」）。reason / nextStep 都是宿主侧正文，原样透出（同 mcp.note）。
-                  mcpTools && mcpTools.tools === 0
-                    ? jsx('p', {
-                      className: 'cg_warn',
-                      children: mcpTools.reason + (mcpTools.nextStep ? ' · ' + mcpTools.nextStep : ''),
-                    })
-                    : null,
-                  // P2 项目列表：一台 MCP 服务器同一时刻只挂一个项目，所以「换项目」是
-                  // 高频动作；以前只能手敲绝对路径。只列「用户真在这里工作过」的目录
-                  // （活跃会话 / 跟随上报 / 查过状态），不做全盘扫描。
-                  // 未索引的也列出来并标灰——用户会想知道「这个项目还没索引」，但它不能
-                  // 作为切换目标（切换要求有效索引），所以按钮禁用而不是隐藏。
+                  jsx('span', {
+                    className: 'cg_mcpMeta',
+                    title: t('panel.bridgeActiveTitle'),
+                    children: bridgeView.statusLine,
+                  }),
+                  // P2 项目列表：只列「用户真在这里工作过」的目录；切换只写 GUI 当前项目，
+                  // 因此未索引目录同样可选（设为当前项目后可在卡片里初始化索引）。
                   projects.length > 0
                     ? jsxs('div', {
                       className: 'cg_projects',
@@ -3698,11 +3387,11 @@ window.__ModuleLoader__.load({
                           type: 'button',
                           key: 'cg-project-' + item.path,
                           className: 'cg_projectBtn',
-                          disabled: settingDefault || !item.indexed || item.path === effectivePath,
+                          disabled: settingCurrent || loading || item.path === effectivePath,
                           title: item.indexed
                             ? t('status.projectSeen', { path: item.path, ago: seenAgoText(item.seenAgoMs, t), via: item.via })
                             : t('status.projectNotIndexed', { path: item.path, via: item.via }),
-                          onClick: () => switchProject(item.path),
+                          onClick: () => setCurrentProject(item.path),
                           children: shortPath(item.path) + (item.indexed ? '' : t('badge.notIndexed')),
                         })),
                       ],
@@ -3715,19 +3404,19 @@ window.__ModuleLoader__.load({
                 // 组就是「看到问题 → 修复它」的那一排按钮（过期警告与「重建索引」上下相邻）。
                 // ── 问题（UX：只放**会让下面全部失效**的警告，且必须在最前面）──
                 //
-                // 这两条原先在「Agent 集成」里——那是卡片的**最后一个分区**，要滚到底才看得见。
-                // 但它们的严重性是「什么都干不了」：
-                //   - CLI 探测不到 → systemPrompt 不注入，状态 / 搜索 / sync / 重建索引**全部报错**；
-                //   - 托管行指向的目录不是有效索引 → MCP 工具拿到的是错的/没有的项目上下文。
+                // 两条都意味着「什么都干不了」：
+                //   - CLI 探测不到 → 使用指引不注入，状态 / 搜索 / sync / 重建索引**全部报错**；
+                //   - MCP 桥接未就绪 / 关闭 / 被迁移阻断 → root 代理工具不可用（原因与下一步
+                //     来自 mcpTools.reason/nextStep，缺省回落到 blockedReason / bridge.error）。
                 // 有问题的东西必须排在数据与操作之前，否则用户会先看到一张「看着正常」的卡片，
                 // 点下去才发现全失败。健康时这一块**完全不渲染**，不占位。
-                (cliWarning || defaultWarning)
+                (cliWarning || bridgeIssue)
                   ? jsxs('div', {
                     className: 'cg_alerts',
                     children: [
                       cliWarning ? jsx('p', { className: 'cg_warn', children: cliWarning }) : null,
                       cliProbeDetail ? jsx('p', { className: 'cg_probeDetail', children: cliProbeDetail }) : null,
-                      defaultWarning ? jsx('p', { className: 'cg_warn', children: defaultWarning }) : null,
+                      bridgeIssue ? jsx('p', { className: 'cg_warn', children: bridgeIssue }) : null,
                     ],
                   })
                   : null,
@@ -3802,19 +3491,16 @@ window.__ModuleLoader__.load({
                       // 只有「用户正看着的这个目录还不是有效索引」时才出现。放在最前面：
                       // 那种情况下它就是这张卡片的主操作。
                       //
-                      // 判定必须用 `status.initialized === false`（= /status?path=<本卡片路径>），
-                      // **不能**用 `defaultInfo.indexed`：那个来自 /default-path，走的是后端的
-                      // effectiveProjectPath——「跟随当前项目」开着、而会话目录未索引时，它会回落到
-                      // **默认项目**，于是回一个 `indexed: true`（默认项目往往正是某个已索引的仓库），
-                      // 按钮就永远不出现。两个口径在这个场景下必然分叉，这里跟底部那句文案
-                      // （同一个条件）保持一致。
+                      // 判定用 `status.initialized === false`（= /status?path=<本卡片路径>），
+                      // 与底部那句文案（同一个条件）保持一致；/default-path 的 indexed 是
+                      // GUI 当前项目的状态，路径输入框手改后可能与它不同。
                       status && status.initialized === false
                         ? jsx('button', {
                           type: 'button',
                           className: confirmInit ? 'cg_btnDanger' : 'cg_btnGhost',
                           disabled: loading,
                           title: confirmInit
-                            ? t('panel.confirmInitTitle', { path: effectivePath || t('panel.defaultProject') })
+                            ? t('panel.confirmInitTitle', { path: effectivePath || t('panel.currentProject') })
                             : t('panel.initTitle'),
                           onClick: runInit,
                           children: busyOr('init', confirmInit ? t('btn.confirmInit') : t('btn.initIndex'), t('msg.initializing')),
@@ -3864,7 +3550,7 @@ window.__ModuleLoader__.load({
                             className: confirmUninit ? 'cg_btnDanger' : 'cg_btnGhost',
                             disabled: loading,
                             title: confirmUninit
-                              ? t('panel.confirmUninitTitle', { path: effectivePath || t('panel.defaultProject') })
+                              ? t('panel.confirmUninitTitle', { path: effectivePath || t('panel.currentProject') })
                               : t('panel.uninitTitle'),
                             onClick: runUninit,
                             children: busyOr('uninit', confirmUninit ? t('btn.confirmUninit') : t('btn.uninit'), t('msg.removingIndex')),
@@ -3887,7 +3573,7 @@ window.__ModuleLoader__.load({
                         onClick: reprobe,
                         children: reprobing ? t('msg.probing') : t('btn.reprobe'),
                       }),
-                      // 一键诊断包（P1-b）：把 PATH / 托管行 / 索引 / daemon / 最近失败
+                      // 一键诊断包（P1-b）：把 PATH / 迁移与桥接 / 索引 / daemon / 最近失败
                       // 的原文一次收齐，供排障与贴 issue。它是**只读**动作，排在危险动作之前；
                       // 此前排在「撤销索引」之后、紧邻「取消」，语义上是错位的。
                       jsx('button', {
@@ -4182,42 +3868,20 @@ window.__ModuleLoader__.load({
                       }),
                     ])
                   : null,
-                // ── Agent 集成 ── 提示词注入与 MCP 挂载的开关、相关警告收进一组。
-                // UX 重构：四个开关拆两行——「跟随与提示词」是轻量行为开关，
-                // 「per-agent MCP 隔离」是改 MCP 拓扑、有内存代价的决策，视觉同权正是
-                // 「乱」的来源之一。各自一行小标题，代价与后果各归各位。
+                // ── Agent 集成 ── 提示词注入与 MCP 桥接开关、只读桥接状态与采纳率收进一组。
                 group(t('panel.groupAgent'), [
-                  // UX 重构：四个开关拆两行——「跟随与提示词」是轻量行为开关，
-                  // 「per-agent MCP 隔离」是改 MCP 拓扑、有内存代价的决策，两者视觉同权
-                  // 正是「乱」的来源之一。各自一行小标题，代价与后果各归各位。
-                  jsx('div', { className: 'cg_rowLabel', children: t('panel.rowFollow') }),
+                  jsx('div', { className: 'cg_rowLabel', children: t('panel.rowPrompts') }),
                   jsxs('div', {
                     className: 'cg_checks',
                     children: [
                       jsx('label', {
                         className: 'cg_check',
-                        title: t('panel.followTitle'),
-                        children: [
-                          jsx('input', {
-                            type: 'checkbox',
-                            checked: defaultInfo ? defaultInfo.followSession === true : false,
-                            disabled: !defaultInfo,
-                            onChange: (event) => toggleSetting('followSession', event.target.checked),
-                          }),
-                          t('check.followSession'),
-                        ],
-                      }),
-                      jsx('label', {
-                        className: 'cg_check',
-                        'data-off': !defaultInfo || defaultInfo.cliAvailable !== true ? '1' : undefined,
-                        title: defaultInfo && defaultInfo.cliAvailable === true
-                          ? t('panel.announceTitle')
-                          : t('panel.announceDisabled'),
+                        title: t('panel.announceTitle'),
                         children: [
                           jsx('input', {
                             type: 'checkbox',
                             checked: defaultInfo ? defaultInfo.announceToAgent === true : false,
-                            disabled: !defaultInfo || defaultInfo.cliAvailable !== true,
+                            disabled: !defaultInfo,
                             onChange: (event) => toggleSetting('announceToAgent', event.target.checked),
                           }),
                           t('check.announce'),
@@ -4225,15 +3889,12 @@ window.__ModuleLoader__.load({
                       }),
                       jsx('label', {
                         className: 'cg_check',
-                        'data-off': !defaultInfo || defaultInfo.cliAvailable !== true ? '1' : undefined,
-                        title: defaultInfo && defaultInfo.cliAvailable === true
-                          ? t('panel.guidanceTitle')
-                          : t('panel.guidanceDisabled'),
+                        title: t('panel.guidanceTitle'),
                         children: [
                           jsx('input', {
                             type: 'checkbox',
                             checked: defaultInfo ? defaultInfo.usageGuidance === true : false,
-                            disabled: !defaultInfo || defaultInfo.cliAvailable !== true,
+                            disabled: !defaultInfo,
                             onChange: (event) => toggleSetting('usageGuidance', event.target.checked),
                           }),
                           t('check.guidance'),
@@ -4242,120 +3903,25 @@ window.__ModuleLoader__.load({
                     ],
                   }),
                   jsx('div', { className: 'cg_rowLabel', children: t('panel.rowMcp') }),
-                  jsx('div', {
+                  jsxs('div', {
                     className: 'cg_checks',
-                    children:
-                      // P0：MCP 挂载模式。默认 managed（保持原行为），per-agent 是显式选择。
-                      // 用户选了 per-agent 但前提不成立时，宿主会退回 managed 并给出原因——
-                      // 卡片必须显示「已退回」，否则用户以为开了、实际没开。
-                      // 与旧版一致，整个 label 仍以 defaultInfo 为前提（它直接读
-                      // defaultInfo.mcpScope；探测结果没回来时无从渲染，preview-card 的
-                      // null 探测用例盯的就是这条）。
-                      defaultInfo
-                        ? jsxs(React.Fragment, {
-                          children: [
-                            // 不给「未开启」挂 data-off 灰显：勾选框本身已经表达了
-                            // 「没勾 = 关」，再叠 55% 透明度会被读成**禁用**（用户实测
-                            // 截图：看起来点不了，实际能点）。它只在状态未加载时禁用
-                            // （下面的 disabled）。data-off 语义保留给真正不可用的开关
-                            // ——CLI 探测失败的那两个（灰 = 确实注不了入）。
-                            jsx('label', {
-                              className: 'cg_check',
-                              title: t('panel.perAgentTitle'),
-                              children: [
-                                jsx('input', {
-                                  type: 'checkbox',
-                                  checked: defaultInfo.mcpScope === 'per-agent',
-                                  disabled: !defaultInfo,
-                                  onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'per-agent' : 'managed'),
-                                }),
-                                t('check.perAgent'),
-                              ],
-                            }, 'perAgent'),
-                            jsx('label', {
-                              className: 'cg_check',
-                              title: t('panel.sharedTitle'),
-                              children: [
-                                jsx('input', {
-                                  type: 'checkbox',
-                                  checked: defaultInfo.mcpScope === 'per-workspace',
-                                  disabled: !defaultInfo,
-                                  onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'per-workspace' : 'managed'),
-                                }),
-                                t('check.shared'),
-                              ],
-                            }, 'shared'),
-                            jsx('label', {
-                              className: 'cg_check',
-                              title: t('panel.bridgeTitle'),
-                              children: [
-                                jsx('input', {
-                                  type: 'checkbox',
-                                  checked: defaultInfo.mcpScope === 'bridge',
-                                  disabled: !defaultInfo,
-                                  onChange: (event) => toggleSetting('mcpScope', event.target.checked ? 'bridge' : 'managed'),
-                                }),
-                                t('check.bridge'),
-                              ],
-                            }, 'bridge'),
-                          ],
-                        }, 'scopeChecks')
-                        : null,
+                    children: jsx('label', {
+                      className: 'cg_check',
+                      title: t('panel.mcpIntegrationTitle'),
+                      children: [
+                        jsx('input', {
+                          type: 'checkbox',
+                          checked: defaultInfo ? defaultInfo.mcpIntegration === true : false,
+                          disabled: !defaultInfo,
+                          onChange: (event) => toggleSetting('mcpIntegration', event.target.checked),
+                        }),
+                        t('check.mcpIntegration'),
+                      ],
+                    }, 'mcpIntegration'),
                   }),
-                  // 退回提示：只在「用户要 per-agent、实际不是」时出现。
-                  defaultInfo && defaultInfo.mcpScope === 'per-agent' && defaultInfo.effectiveMcpScope !== 'per-agent'
-                    ? jsx('p', {
-                      className: 'cg_warn',
-                      children: t('panel.perAgentFallback', {
-                        reason: defaultInfo.mcpScopeReason || t('panel.perAgentReason'),
-                        tail: t('panel.perAgentTail'),
-                      }),
-                    })
-                    : null,
-                  defaultInfo && defaultInfo.mcpScope === 'per-workspace' && defaultInfo.effectiveMcpScope !== 'per-workspace'
-                    ? jsx('p', {
-                      className: 'cg_warn',
-                      children: t('panel.sharedFallback', {
-                        reason: defaultInfo.mcpScopeReason || t('panel.perAgentReason'),
-                        tail: t('panel.perAgentTail'),
-                      }),
-                    })
-                    : null,
-                  defaultInfo && defaultInfo.mcpScope === 'bridge' && defaultInfo.effectiveMcpScope !== 'bridge'
-                    ? jsx('p', {
-                      className: 'cg_warn',
-                      children: t('panel.bridgeFallback', {
-                        reason: defaultInfo.mcpScopeReason || t('panel.bridgeReason'),
-                        tail: t('panel.bridgeTail'),
-                      }),
-                    })
-                    : null,
-                  defaultInfo && defaultInfo.effectiveMcpScope === 'per-agent'
-                    ? jsx('p', {
-                      className: 'cg_mcpMeta',
-                      title: t('panel.perAgentActiveTitle'),
-                      children: t('panel.perAgentActive', { count: String(defaultInfo.agentMounts) }),
-                    })
-                    : null,
-                  defaultInfo && defaultInfo.effectiveMcpScope === 'per-workspace'
-                    ? jsx('p', {
-                      className: 'cg_mcpMeta',
-                      title: t('panel.sharedActiveTitle'),
-                      children: t('panel.sharedActive', {
-                        agents: String(defaultInfo.agentMounts ?? 0),
-                        connections: String(defaultInfo.sharedConnections ?? 0),
-                      }),
-                    })
-                    : null,
-                  defaultInfo && defaultInfo.effectiveMcpScope === 'bridge'
-                    ? jsx('p', {
-                      className: 'cg_mcpMeta',
-                      title: t('panel.bridgeActiveTitle'),
-                      children: t('panel.bridgeActive', {
-                        tools: String(mcpTools ? mcpTools.tools : (defaultInfo.bridge?.registeredTools ?? 0)),
-                        state: String(defaultInfo.bridge?.state ?? '—'),
-                      }),
-                    })
+                  jsx('p', { className: 'cg_mcpMeta', children: t('panel.bridgeHint') }),
+                  defaultInfo && defaultInfo.migration && defaultInfo.migration.status === 'migrated'
+                    ? jsx('p', { className: 'cg_mcpMeta', children: t('bridge.migratedNote') })
                     : null,
                   // P1 采纳率：模型到底用不用 codegraph。放在开关下面——它是「配置对不对」
                   // 之后的第二个问题（「配好了，模型买账吗」）。
@@ -4374,84 +3940,9 @@ window.__ModuleLoader__.load({
       })
     }
 
-    /* ============================ 活动会话上报 ============================ */
-
-    /**
-     * 把当前活动会话的工作目录报给宿主，让宿主把 MCP 托管行的 cwd 对齐过去。
-     *
-     * 为什么放在 apply 而不是卡片里：卡片只在设置面板展开时挂载，而「跟着当前项目走」
-     * 必须在这之前就成立。客户端半体在页面加载时就跑 apply，所以订阅会话列表放在这里。
-     * 连续切换（打开会话 → 切项目）用 400ms 合并，只在取值变化时发一次请求。
-     *
-     * CG15：失败要能重试。旧实现把 lastSent 写在 fetch 之前、失败只 console.warn——
-     * 一次网络抖动 / 宿主重启就把「跟随当前项目」永久关死，直到用户切换会话。现在
-     * lastSent 只在成功（或服务端明确拒绝的 4xx）后落位；网络错误 / 5xx 走指数退避
-     * 重试（1s 起、封顶 30s）；404（宿主启动期路由未挂上）与 5xx 同为瞬态，一并重试。
-     */
-    function installSessionReporter(ctx) {
-      let lastSent = null
-      let timer = null
-      let retryTimer = null
-      let retryDelayMs = 0
-      let disposed = false
-
-      const readCwd = () => activeSessionCwd()
-
-      const report = async () => {
-        const cwd = readCwd()
-        if (disposed || cwd === lastSent) return
-        try {
-          const response = await fetch('/api/dsh-codegraph/follow', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ path: cwd }),
-          })
-          // 404 也要重试（评审追记）：宿主启动期路由还没挂上时 /follow 会 404，那是
-          // 瞬态而不是拒绝；5xx 是服务端抖动。其余 4xx（400 目录不存在、403 越权）
-          // 才是明确拒绝——记下这个值等下一次会话变化，不重试轰炸。
-          if (!response.ok && (response.status === 404 || response.status >= 500)) {
-            throw new Error('HTTP ' + response.status)
-          }
-          lastSent = cwd
-          retryDelayMs = 0
-        } catch (error) {
-          console.warn('[dsh-codegraph] failed to report the active session directory; will retry: ' + (error instanceof Error ? error.message : String(error)))
-          if (disposed) return
-          retryDelayMs = nextRetryDelayMs(retryDelayMs)
-          if (retryTimer !== null) clearTimeout(retryTimer)
-          retryTimer = setTimeout(() => {
-            retryTimer = null
-            void report()
-          }, retryDelayMs)
-        }
-      }
-
-      const schedule = () => {
-        if (disposed) return
-        if (timer !== null) clearTimeout(timer)
-        timer = setTimeout(() => {
-          timer = null
-          void report()
-        }, 400)
-      }
-
-      ctx.effect(() => {
-        const subscribe = sessionsService?.list?.subscribe
-        // 首次进入先报一次：宿主重启后也能立刻对齐，不用等用户切会话
-        schedule()
-        const off = typeof subscribe === 'function' ? subscribe(schedule) : undefined
-        return () => {
-          disposed = true
-          if (timer !== null) clearTimeout(timer)
-          if (retryTimer !== null) clearTimeout(retryTimer)
-          if (typeof off === 'function') off()
-        }
-      })
-    }
-
     /* ================================ 插件入口 ================================ */
 
-    exports.inject = ['slots', 'sessions']
+    exports.inject = ['slots']
 
     /**
      * DSH ≥0.1.6-alpha.2 的行配置 key：`<bundle 包名>#<行 id>`，行 id 取自 bundle 的
@@ -4677,17 +4168,6 @@ window.__ModuleLoader__.load({
         ? 'cgs_healthDotOk'
         : (healthTone === 'warn' ? 'cgs_healthDotWarn' : '')
 
-      // per-workspace 下 processes 是共享连接数、agents 是会话数；文案口径统一在这里算，
-      // 免得「1 个连接」和「2 个会话」被拼成「2 个进程」。
-      const processData = actions.processes ?? { kind: 'idle' }
-      const processReady = processData.kind === 'ready'
-      const processView = processSectionCopy(
-        processReady ? processData.mode : '',
-        processReady ? processData.processes : 0,
-        processReady && Array.isArray(processData.agents) ? processData.agents.length : 0,
-        t,
-      )
-
       return jsxs(React.Fragment, {
         children: [
           jsx('div', {
@@ -4801,121 +4281,6 @@ window.__ModuleLoader__.load({
               jsx('p', { className: 'cgs_muted', children: t('summary.indexedAt', { time: fmtTime(status.lastIndexed) }) }),
             ],
           }), 'health'),
-          summarySection(processView.title, jsxs('div', {
-            children: [
-              jsx('p', {
-                className: 'cgs_text',
-                children: processView.count,
-              }),
-              // 每一行对应一个挂载的会话：名称 + 工作目录 + 挂载时刻。per-agent 下它
-              // 就是单独进程，per-workspace 下这些行共用同一个连接。
-              processReady
-                && Array.isArray(processData.agents)
-                && processData.agents.length > 0
-                ? jsx('div', {
-                  className: 'cgs_agentList',
-                  children: processData.agents.map((agent) => {
-                    const agentId = String(agent.id ?? '')
-                    const title = sessionTitleOf(agentId)
-                    // 行内二次确认：点关闭/释放后先出确认文案，再点一次才真的发。
-                    const pending = actions.pendingAgentId === agentId
-                    return jsxs('div', {
-                      className: 'cgs_agentRow',
-                      // 悬停看完整会话 id，方便对照侧栏或日志。
-                      title: agentId,
-                      children: [
-                        jsx('span', {
-                          className: 'cgs_agentName',
-                          children: title !== '' ? title : shortSessionId(agentId),
-                        }),
-                        jsx('span', { className: 'cgs_agentPath', children: String(agent.cwd ?? '') }),
-                        pending
-                          ? jsxs('span', {
-                            className: 'cgs_agentActions',
-                            children: [
-                              jsx('span', { children: processView.closeOneConfirm }),
-                              jsx('button', {
-                                type: 'button',
-                                className: 'cgs_agentBtn',
-                                onClick: actions.onConfirmCloseOne,
-                                children: processView.closeOneYes,
-                              }),
-                              jsx('button', {
-                                type: 'button',
-                                className: 'cgs_agentBtn',
-                                onClick: actions.onCancelCloseOne,
-                                children: t('summary.cancel'),
-                              }),
-                            ],
-                          })
-                          : jsxs('span', {
-                            className: 'cgs_agentActions',
-                            children: [
-                              jsx('span', {
-                                className: 'cgs_agentTime',
-                                children: t('summary.mountAt', { time: fmtEpoch(agent.at) }),
-                              }),
-                              jsx('button', {
-                                type: 'button',
-                                className: 'cgs_agentBtn',
-                                onClick: () => actions.onRequestCloseOne(agentId),
-                                children: processView.closeOne,
-                              }),
-                            ],
-                          }),
-                      ],
-                    }, agentId)
-                  }),
-                })
-                : null,
-              jsx('p', { className: 'cgs_checkHint', children: processView.hint }),
-              actions.confirmClose === true
-                ? jsxs('div', {
-                  children: [
-                    jsx('p', {
-                      className: 'cgs_msgErr',
-                      children: processView.closeAllConfirm,
-                    }),
-                    jsxs('div', {
-                      className: 'cgs_foot',
-                      children: [
-                        jsx('button', {
-                          type: 'button',
-                          className: 'cgs_footBtn',
-                          disabled: actions.closing === true,
-                          onClick: actions.onConfirmClose,
-                          children: t('summary.closeYes'),
-                        }),
-                        jsx('button', {
-                          type: 'button',
-                          className: 'cgs_footBtn',
-                          onClick: actions.onCancelClose,
-                          children: t('summary.closeNo'),
-                        }),
-                      ],
-                    }),
-                  ],
-                })
-                : jsx('div', {
-                  className: 'cgs_foot',
-                  children: jsx('button', {
-                    type: 'button',
-                    className: 'cgs_footBtn',
-                    disabled: !(processReady && processData.processes > 0),
-                    onClick: actions.onRequestClose,
-                    children: processView.closeAll,
-                  }),
-                }),
-              actions.closeMessage === undefined
-                ? null
-                : jsx('p', {
-                  className: actions.closeMessage.ok === true ? 'cgs_msgOk' : 'cgs_msgErr',
-                  children: actions.closeMessage.text,
-                }),
-            ],
-          }), 'processes', processReady
-            ? processView.meta
-            : undefined),
           jsx('p', { className: 'cgs_muted', children: t('summary.note') }),
         ],
       })
@@ -6129,176 +5494,6 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 「MCP 常驻子进程上限」的输入控件。
-     *
-     * 用本地 draft 而不是受控直连：每敲一个数字就发一次 POST 会把设置写成中间值
-     * （想输 12，先写了 1）。失焦 / 回车时才提交。
-     */
-    function SummaryMaxProcs(props) {
-      // 未设置（-1）时框里显示**具体数字**（本机推荐值的一半）——这不是占位符：
-      // 用户看到的 8 就是当前真正生效的值，不需要理解「自动 / 负数」这回事。
-      // per-workspace 的自动语义不同：未设置 = 不设上限，没有可显示的推荐数字，留空并
-      // 以占位符说明；此时输入任意正数才会变成显式上限。
-      const autoUnlimited = props.mode === 'per-workspace' && props.configured < 0
-      const shown = props.configured >= 0 ? props.configured : props.effective
-      const shownText = autoUnlimited ? '' : String(shown)
-      const [draft, setDraft] = React.useState(shownText)
-      // 外部值变了（保存后刷新、别处改过）要同步回来，否则输入框停在旧数字。
-      React.useEffect(() => { setDraft(shownText) }, [shownText])
-      const commit = () => {
-        const raw = draft.trim()
-        // per-workspace：清空 = 恢复自动（不限）；per-agent 仍以具体数字表示自动值。
-        if (raw === '') {
-          if (props.mode === 'per-workspace') {
-            if (props.configured >= 0) props.onCommit(-1)
-          } else {
-            setDraft(String(shown))
-          }
-          return
-        }
-        const parsed = Number(raw)
-        if (Number.isInteger(parsed) && parsed >= 0) {
-          if (parsed !== props.configured || autoUnlimited) props.onCommit(parsed)
-          return
-        }
-        // 非法输入（空 / 小数 / 负数）直接回到当前值，不把垃圾写进配置。
-        setDraft(shownText)
-      }
-      return jsxs('div', {
-        className: 'cgs_numberRow',
-        children: [
-          // 标签与输入框同一行——输入框紧跟标签，不推到行尾。
-          jsxs('div', {
-            className: 'cgs_settingHead',
-            children: [
-              jsx('span', { className: 'cgs_checkLabel', children: t('summary.maxProcs') }),
-              jsx('input', {
-                className: 'cgs_numInput',
-                type: 'number',
-                min: 0,
-                max: 16,
-                value: draft,
-                placeholder: autoUnlimited ? t('summary.maxProcsAuto') : undefined,
-                'aria-label': t('summary.maxProcs'),
-                onChange: (event) => setDraft(event.target.value),
-                onBlur: commit,
-                onKeyDown: (event) => {
-                  if (event.key === 'Enter') commit()
-                },
-              }),
-            ],
-          }),
-          jsx('span', {
-            className: 'cgs_checkHint',
-            children: t(props.mode === 'per-workspace' ? 'summary.maxProcsSharedHint' : 'summary.maxProcsHint'),
-          }),
-          props.mode === 'per-workspace'
-            ? null
-            : jsx('span', {
-              className: 'cgs_checkHint',
-              children: t('summary.maxProcsRecommend', {
-                cpu: fmtNum(props.cpuCount),
-                // MB → GB，保留 1 位小数
-                mem: (Math.round(props.freeMemMB / 102.4) / 10).toFixed(1),
-                rec: fmtNum(props.recommended),
-                def: fmtNum(props.defaultValue),
-              }),
-            }),
-          jsx('span', {
-            className: 'cgs_checkHint',
-            // 这里只报**上限**。运行中的进程数属于「项目」视角，放在概览页的
-            // 「进程情况」里按项目显示——全局设置里报合计会让人以为插件自己占了几个。
-            children: props.effective === 0
-              ? t('summary.maxProcsOnDemand')
-              : autoUnlimited
-                ? t('summary.maxProcsAuto')
-                : props.mode === 'per-workspace'
-                  ? t('summary.maxProcsSharedEffective', { n: fmtNum(props.configured) })
-                  : t('summary.maxProcsEffective', { n: fmtNum(props.effective) }),
-          }),
-        ],
-      }, 'maxProcs')
-    }
-
-    /**
-     * 「空闲回收时间」输入控件。
-     *
-     * 0 = 关闭回收；否则不低于服务端下发的下限（目前 5 分钟）。检测到 agent 是否在工作后，
-     * 短 TTL 不会误回收长任务，所以下限已经放开；具体值由 /status 的
-     * idleRecycleMinMinutes 决定，避免前后端各写一个数字。
-     */
-    function SummaryIdleRecycle(props) {
-      const shown = props.value
-      const minMinutes = Number.isFinite(Number(props.minMinutes)) && Number(props.minMinutes) > 0
-        ? Number(props.minMinutes)
-        : 5
-      const [draft, setDraft] = React.useState(String(shown))
-      React.useEffect(() => { setDraft(String(shown)) }, [shown])
-      const commit = () => {
-        const parsed = Number(draft)
-        if (Number.isInteger(parsed) && (parsed === 0 || parsed >= minMinutes)) {
-          if (parsed !== shown) props.onCommit(parsed)
-          return
-        }
-        // 非法值（空 / 小数 / 1~下限-1）回到当前值，不把坏数字写进配置。
-        setDraft(String(shown))
-      }
-      return jsxs('div', {
-        className: 'cgs_numberRow',
-        children: [
-          jsxs('div', {
-            className: 'cgs_settingHead',
-            children: [
-              jsx('span', { className: 'cgs_checkLabel', children: t('summary.idleRecycle') }),
-              jsx('input', {
-                className: 'cgs_numInput',
-                type: 'number',
-                min: 0,
-                step: 1,
-                value: draft,
-                'aria-label': t('summary.idleRecycle'),
-                onChange: (event) => setDraft(event.target.value),
-                onBlur: commit,
-                onKeyDown: (event) => {
-                  if (event.key === 'Enter') commit()
-                },
-              }),
-            ],
-          }),
-          jsx('span', { className: 'cgs_checkHint', children: t('summary.idleRecycleHint', { min: fmtNum(minMinutes) }) }),
-          jsx('span', {
-            className: 'cgs_checkHint',
-            children: t('summary.idleRecycleValue', { n: fmtNum(shown) }),
-          }),
-        ],
-      }, 'idleRecycle')
-    }
-
-    /**
-     * 会话显示名。
-     *
-     * 会话标题**不在 SessionHeader 里**（那里只有 id / cwd / createdAt），侧栏显示的名字
-     * 来自客户端 sessions store 的列表行。所以这里按 id 去快照里查；查不到就退回 id 的
-     * 短号——宁可显示 `7fb4579a…` 也不要空着或显示「未命名」。
-     */
-    const sessionTitleOf = (id) => {
-      try {
-        const snapshot = sessionsService?.list?.getSnapshot?.()
-        const row = snapshot?.byId?.[id]
-        const title = row?.title ?? row?.name
-        return typeof title === 'string' && title.trim() !== '' ? title.trim() : ''
-      } catch {
-        return ''
-      }
-    }
-
-    /** 会话 id 的短号（标题拿不到时的兜底）。 */
-    const shortSessionId = (id) => {
-      const text = String(id ?? '')
-      return text.startsWith('session-') ? text.slice(8, 16) : text.slice(0, 8)
-    }
-
-    /**
      * 毫秒时间戳 → 本地时间字符串。
      *
      * 不能直接用 `fmtTime`：它的入参约定是 **ISO 字符串**，遇到 number 会原样回
@@ -6311,7 +5506,7 @@ window.__ModuleLoader__.load({
       : '—')
 
     /**
-     * 全局设置页：默认项目 / Agent 集成（4 项）/ 运行状况（CLI + 采纳率 + 诊断包）。
+     * 全局设置页：GUI 当前项目 / Agent 集成（3 项）/ MCP 桥接状态 / 运行状况（CLI + 采纳率 + 诊断包）。
      *
      * 只放**跨项目**的东西。按项目生效的能力（同步 / 重建 / 解锁 / 撤销、搜索、探索、上下文）
      * 属于「维护」「查询」页签——放进这里会让人误以为改一次就作用于所有项目。
@@ -6324,25 +5519,8 @@ window.__ModuleLoader__.load({
         return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: state.error }) })
       }
       const data = state.data ?? {}
-      const perAgent = data.effectiveMcpScope === 'per-agent'
-      const perWorkspace = data.effectiveMcpScope === 'per-workspace'
-      const perBridge = data.effectiveMcpScope === 'bridge'
-      const scopeFallback = data.mcpScope === 'per-agent' && !perAgent
-        ? t('panel.perAgentFallback', {
-          reason: data.mcpScopeReason || t('panel.perAgentReason'),
-          tail: t('panel.perAgentTail'),
-        })
-        : data.mcpScope === 'per-workspace' && !perWorkspace
-          ? t('panel.sharedFallback', {
-            reason: data.mcpScopeReason || t('panel.perAgentReason'),
-            tail: t('panel.perAgentTail'),
-          })
-          : data.mcpScope === 'bridge' && !perBridge
-            ? t('panel.bridgeFallback', {
-              reason: data.mcpScopeReason || t('panel.bridgeReason'),
-              tail: t('panel.bridgeTail'),
-            })
-            : ''
+      // bridge-only 只读状态：状态行 + 问题说明都来自新合同字段（bridge / mcpTools / blockedReason）。
+      const bridgeView = bridgeStatusView(data.bridge, data.mcpTools, data.blockedReason, t)
       // 采纳率：取「已索引项目」那一组的窄口径（discoveryRate 才是该看的数，见
       // AdoptionSummary 的注释；宽口径被 read 调用稀释到 2% 量级，没有参考价值）。
       const indexedGroup = (state.metrics && state.metrics.grouped && state.metrics.grouped.indexed) || {}
@@ -6357,7 +5535,7 @@ window.__ModuleLoader__.load({
       return jsxs(React.Fragment, {
         children: [
           jsx('p', { className: 'cgs_muted', children: t('summary.settingsHint') }),
-          summarySection(t('summary.defaultProject'), jsxs('div', {
+          summarySection(t('summary.currentProject'), jsxs('div', {
             children: [
               jsx('p', {
                 className: 'cgs_kv',
@@ -6367,58 +5545,43 @@ window.__ModuleLoader__.load({
                   children: String(data.defaultPath ?? '—'),
                 }),
               }),
-              jsx('p', { className: 'cgs_checkHint', children: t('summary.defaultProjectHint') }),
+              jsx('p', { className: 'cgs_checkHint', children: t('summary.currentProjectHint') }),
               jsx('div', {
                 className: 'cgs_foot',
                 children: jsx('button', {
                   type: 'button',
                   className: 'cgs_footBtn',
                   onClick: handlers.setDefault,
-                  children: t('summary.setDefault'),
+                  children: t('summary.setCurrent'),
                 }),
               }),
             ],
-          }), 'defaultProject'),
+          }), 'currentProject'),
           summarySection(t('summary.agentSection'), jsxs('div', {
             children: [
-              summaryCheck('cgs-follow', t('summary.checkFollow'), t('summary.checkFollowHint'),
-                data.followSession, false, (value) => handlers.patch({ followSession: value })),
               summaryCheck('cgs-announce', t('summary.checkAnnounce'), t('summary.checkAnnounceHint'),
                 data.announceToAgent, false, (value) => handlers.patch({ announceToAgent: value })),
               summaryCheck('cgs-guidance', t('summary.checkGuidance'), t('summary.checkGuidanceHint'),
                 data.usageGuidance, false, (value) => handlers.patch({ usageGuidance: value })),
-              summaryCheck('cgs-peragent', t('summary.checkPerAgent'), t('summary.checkPerAgentHint'),
-                perAgent, false, (value) => handlers.patch({ mcpScope: value ? 'per-agent' : 'managed' })),
-              summaryCheck('cgs-perworkspace', t('summary.checkShared'), t('summary.checkSharedHint'),
-                perWorkspace, false, (value) => handlers.patch({ mcpScope: value ? 'per-workspace' : 'managed' })),
-              summaryCheck('cgs-bridge', t('summary.checkBridge'), t('summary.checkBridgeHint'),
-                perBridge, false, (value) => handlers.patch({ mcpScope: value ? 'bridge' : 'managed' })),
-              scopeFallback !== ''
-                ? jsx('p', { className: 'cgs_msgErr', children: scopeFallback })
-                : null,
-              perBridge
-                ? null
-                : jsxs(React.Fragment, {
-                  children: [
-                    jsx(SummaryMaxProcs, {
-                      configured: typeof data.maxMcpProcessesConfigured === 'number' ? data.maxMcpProcessesConfigured : 0,
-                      effective: Number(data.maxMcpProcesses ?? 0),
-                      recommended: Number(data.recommendedMaxMcpProcesses ?? 1),
-                      defaultValue: Math.max(1, Math.floor(Number(data.recommendedMaxMcpProcesses ?? 1) / 2)),
-                      cpuCount: Number(data.hostCpuCount ?? 0),
-                      freeMemMB: Number(data.hostFreeMemMB ?? 0),
-                      mode: perWorkspace ? 'per-workspace' : 'per-agent',
-                      onCommit: (value) => handlers.patch({ maxMcpProcesses: value }),
-                    }, 'maxProcs'),
-                    jsx(SummaryIdleRecycle, {
-                      value: typeof data.idleRecycleMinutes === 'number' ? data.idleRecycleMinutes : 60,
-                      minMinutes: Number(data.idleRecycleMinMinutes ?? 5),
-                      onCommit: (value) => handlers.patch({ idleRecycleMinutes: value }),
-                    }, 'idleRecycle'),
-                  ],
-                }, 'legacyLimits'),
+              summaryCheck('cgs-mcp', t('summary.checkMcpIntegration'), t('summary.checkMcpIntegrationHint'),
+                data.mcpIntegration, false, (value) => handlers.patch({ mcpIntegration: value })),
             ],
           }), 'agent'),
+          summarySection(t('summary.bridgeSection'), jsxs('div', {
+            children: [
+              jsx('p', {
+                className: bridgeView.ready ? 'cgs_msgOk' : 'cgs_msgErr',
+                children: bridgeView.statusLine,
+              }),
+              bridgeView.problem !== ''
+                ? jsx('p', { className: 'cgs_msgErr', children: bridgeView.problem })
+                : null,
+              data.migration && data.migration.status === 'migrated'
+                ? jsx('p', { className: 'cgs_checkHint', children: t('bridge.migratedNote') })
+                : null,
+              jsx('p', { className: 'cgs_checkHint', children: t('summary.bridgeHint') }),
+            ],
+          }), 'bridge'),
           summarySection(t('summary.runtimeSection'), jsxs('div', {
             children: [
               jsx('p', {
@@ -6523,17 +5686,9 @@ window.__ModuleLoader__.load({
       // 手动编辑「这个项目在做什么」。
       const [editingSummary, setEditingSummary] = React.useState(false)
       const [summaryDraft, setSummaryDraft] = React.useState('')
-      // 进程情况：本项目有几个常驻 MCP 子进程 + 关闭前的二次确认。
-      const [processState, setProcessState] = React.useState({ kind: 'idle' })
-      const [confirmClose, setConfirmClose] = React.useState(false)
-      const [closeMessage, setCloseMessage] = React.useState(undefined)
-      const [closing, setClosing] = React.useState(false)
-      const [processReload, setProcessReload] = React.useState(0)
       // 页头「初始化索引」的三态：idle → confirm（红色确认态）→ running。
       const [initState, setInitState] = React.useState('idle')
       const [initMessage, setInitMessage] = React.useState(undefined)
-      // 正在等待二次确认的单个进程（会话 id）；'' = 没有。
-      const [pendingAgentId, setPendingAgentId] = React.useState('')
       // CLI 探测的进行态与结果：就地显示在「运行状况」卡里，不共用页面底部的全局消息。
       const [probeMessage, setProbeMessage] = React.useState(undefined)
       const [probing, setProbing] = React.useState(false)
@@ -6549,17 +5704,13 @@ window.__ModuleLoader__.load({
        *
        * 这些是**页面级** state（选项目只换 props、不卸载组件），所以不清的话：
        *   - A 上点了「删除索引」（进入二次确认）→ 切到 B → 确认条还在，点下去删的是 B；
-       *   - A 上点了「编辑描述」→ 切到 B → textarea 仍是 A 的文本，保存写进 B；
-       *   - A 上等着关某个进程 → 切到 B → 确认关的是 B 的进程。
+       *   - A 上点了「编辑描述」→ 切到 B → textarea 仍是 A 的文本，保存写进 B。
        * 复位点是「选中的项目变了」，与渲染时机无关。
        */
       React.useEffect(() => {
         setEditingSummary(false)
         setSummaryDraft('')
         setRegenerateState({ kind: 'idle' })
-        setConfirmClose(false)
-        setPendingAgentId('')
-        setCloseMessage(undefined)
         // 「确认初始化」也跟着项目走：在 A 上点成确认态、切到 B，那一下不能建到 B 上。
         setInitState('idle')
         setInitMessage(undefined)
@@ -6578,7 +5729,7 @@ window.__ModuleLoader__.load({
           .then((data) => setListState({
             kind: 'ready',
             projects: Array.isArray(data.projects) ? data.projects : [],
-            effectivePath: String(data.effectivePath ?? ''),
+            effectivePath: String(data.effectivePath ?? data.defaultPath ?? ''),
           }))
           .catch((error) => setListState({ kind: 'failed', error: summaryErrorText(error) }))
       }, [])
@@ -6707,9 +5858,9 @@ window.__ModuleLoader__.load({
       const settingsHandlers = {
         patch: (patch) => postGlobal('/api/dsh-codegraph/settings', patch, t('summary.saved')),
         setDefault: () => {
-          // 默认项目就是「当前选中的那个」——设置页里没有第二个选择器，避免两处不同步。
+          // 当前项目就是「当前选中的那个」——设置页里没有第二个选择器，避免两处不同步。
           if (selectedPath === '') return
-          postGlobal('/api/dsh-codegraph/default-path', { path: selectedPath }, t('summary.defaultSet'))
+          postGlobal('/api/dsh-codegraph/default-path', { path: selectedPath }, t('summary.currentSet'))
         },
         // 箭头包裹而不是直接引用：`reprobeCli` 定义在本对象之后，直接写 `reprobe: reprobeCli`
         // 会在对象求值时触发 TDZ（Cannot access 'reprobeCli' before initialization），
@@ -6731,9 +5882,9 @@ window.__ModuleLoader__.load({
         message,
       }
 
-      // 首次拿到列表时自动选中一个项目——优先「当前生效且已索引」，其次任意已索引，
-      // 最后才退回生效路径 / 第一个。为什么不直接用 effectivePath：宿主把默认项目
-      // （常见是 profile 目录）报成生效路径，而它多半没索引，打开就是一片空数字。
+      // 首次拿到列表时自动选中一个项目——优先「当前项目且已索引」，其次任意已索引，
+      // 最后才退回当前项目路径 / 第一个。为什么不直接用 effectivePath：GUI 当前项目
+      // 可能未索引（例如刚切到一个还没 init 的目录），打开就是一片空数字。
       React.useEffect(() => {
         if (listState.kind !== 'ready' || selectedPath !== '') return
         const entries = listState.projects
@@ -6761,31 +5912,6 @@ window.__ModuleLoader__.load({
           })
         return () => { cancelled = true }
       }, [selectedPath, statusReload])
-
-      // 「进程情况」：本项目当前有几个常驻 MCP 子进程。关闭后靠 processReload 重新拉。
-      React.useEffect(() => {
-        if (selectedPath === '') {
-          setProcessState({ kind: 'idle' })
-          return undefined
-        }
-        let cancelled = false
-        setProcessState({ kind: 'loading' })
-        api('/api/dsh-codegraph/summary/processes' + qs({ path: selectedPath }))
-          .then((data) => {
-            if (!cancelled) {
-              setProcessState({
-                kind: 'ready',
-                mode: String(data.mode ?? ''),
-                processes: Number(data.processes ?? 0),
-                agents: Array.isArray(data.agents) ? data.agents : [],
-              })
-            }
-          })
-          .catch((error) => {
-            if (!cancelled) setProcessState({ kind: 'failed', error: summaryErrorText(error) })
-          })
-        return () => { cancelled = true }
-      }, [selectedPath, processReload])
 
       /** 手动保存描述：空字符串 = 清除，交回自动校准。 */
       const saveSummaryText = (text) => {
@@ -6838,53 +5964,6 @@ window.__ModuleLoader__.load({
             text: t('summary.saveFailed', { error: summaryErrorText(error) }),
           }))
           .finally(() => setProbing(false))
-      }
-
-      /** 释放单个会话的挂载（行内二次确认后调用）。per-agent 下是关闭它的独立进程；
-       * per-workspace 下只摘掉这个会话，连接在最后一个会话释放时才退出。 */
-      const closeOneProcess = (agentId) => {
-        if (agentId === '') return
-        const closeCopy = processSectionCopy(
-          processState.kind === 'ready' ? processState.mode : '', 0, 0, t)
-        setCloseMessage(undefined)
-        api('/api/dsh-codegraph/summary/processes/close', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ agentId }),
-        })
-          .then((data) => {
-            setPendingAgentId('')
-            setCloseMessage({ ok: true, text: closeCopy.closeOneDone(Number(data.closed ?? 0)) })
-            setProcessReload((count) => count + 1)
-          })
-          .catch((error) => setCloseMessage({
-            ok: false,
-            text: t('summary.saveFailed', { error: summaryErrorText(error) }),
-          }))
-      }
-
-      /** 关闭/释放本项目下的全部挂载（per-workspace 下即关闭共享连接）：先弹确认，确认后才真的 POST。 */
-      const closeProcesses = () => {
-        if (selectedPath === '') return
-        const closeCopy = processSectionCopy(
-          processState.kind === 'ready' ? processState.mode : '', 0, 0, t)
-        setClosing(true)
-        setCloseMessage(undefined)
-        api('/api/dsh-codegraph/summary/processes/close', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ path: selectedPath }),
-        })
-          .then((data) => {
-            setConfirmClose(false)
-            setCloseMessage({ ok: true, text: closeCopy.closeAllDone(Number(data.closed ?? 0)) })
-            setProcessReload((count) => count + 1)
-          })
-          .catch((error) => setCloseMessage({
-            ok: false,
-            text: t('summary.saveFailed', { error: summaryErrorText(error) }),
-          }))
-          .finally(() => setClosing(false))
       }
 
       const projects = listState.kind === 'ready' ? listState.projects : []
@@ -7246,21 +6325,6 @@ window.__ModuleLoader__.load({
                       running: regenerateState.kind === 'running',
                       error: regenerateState.kind === 'failed' ? regenerateState.error : undefined,
                       onRegenerate: regenerateSummary,
-                      processes: processState,
-                      confirmClose,
-                      closing,
-                      closeMessage,
-                      onRequestClose: () => {
-                        setCloseMessage(undefined)
-                        setConfirmClose(true)
-                      },
-                      onCancelClose: () => setConfirmClose(false),
-                      onConfirmClose: closeProcesses,
-                      // 单个进程：行内二次确认，只关那一个会话。
-                      pendingAgentId,
-                      onRequestCloseOne: (agentId) => setPendingAgentId(agentId),
-                      onCancelCloseOne: () => setPendingAgentId(''),
-                      onConfirmCloseOne: () => closeOneProcess(pendingAgentId),
                       // 手动编辑描述。
                       editing: editingSummary,
                       draft: summaryDraft,
@@ -7303,14 +6367,12 @@ window.__ModuleLoader__.load({
 
     exports.apply = (ctx) => {
       installI18n(ctx)
-      sessionsService = ctx.sessions
       // 布局服务：卡片上「去项目汇总」的入口要用它切主区页（老宿主没有就退化成说明文字）。
       try {
         layoutService = typeof ctx.get === 'function' ? ctx.get('layout') ?? null : null
       } catch {
         layoutService = null
       }
-      installSessionReporter(ctx)
       // 样式由卡片实例自管（ensureStyle/releaseStyle 引用计数，CG08）——这里不再全局
       // 注入一次又随插件卸载摘掉，那会让另一张还在显示的卡片全裸。
       /*

@@ -164,7 +164,7 @@ describe('P2 项目列表', () => {
     rmStubDir(plain)
   })
 
-  it('当前默认项目始终在列表里（否则「切换」会缺掉正在用的那个）', async () => {
+  it('GUI 当前项目始终在列表里（否则「切换」会缺掉正在用的那个）', async () => {
     const repo = indexedProject('cg-proj-current-')
     const { call } = mount({ defaultPath: repo })
     const out = await call('/api/dsh-codegraph/projects')
@@ -173,16 +173,15 @@ describe('P2 项目列表', () => {
     rmStubDir(repo)
   })
 
-  it('跟随上报的会话目录也进列表；空串不上报', async () => {
-    const repo = indexedProject('cg-proj-follow-')
+  it('/default-path 设置的 GUI 当前项目也进列表', async () => {
+    const repo = indexedProject('cg-proj-default-')
     const { call } = mount({ defaultPath: '/tmp' })
-    await call('/api/dsh-codegraph/follow', { method: 'POST', body: { path: repo } })
+    const set = await call('/api/dsh-codegraph/default-path', { method: 'POST', body: { path: repo } })
+    expect(set.status).toBe(200)
     const out = await call('/api/dsh-codegraph/projects')
     const row = (out.body?.projects as Array<Record<string, unknown>>).find((p) => p.path === repo)
     expect(row).toBeDefined()
-    // via 只记**第一次**来源：/follow 是它进列表的原因，之后 /projects 的补登记
-    // 不该把它改写成「生效路径」（实测过的真实问题）
-    expect(row?.via).toContain('会话')
+    expect(row?.via).toContain('GUI 当前项目')
     rmStubDir(repo)
   })
 

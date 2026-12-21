@@ -2,176 +2,194 @@
 
 中文 | [English](README.en.md)
 
-> 本仓库从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取而来，保留该目录的 git 历史；
-> 历史章节中提到的 monorepo 级脚本、文档与旧 commit 哈希（改写后已变化）均以原仓库为准。
-
-> DSH 的「Codegraph」卡片：把代码图谱的状态、符号搜索、调用链搬进 GUI，并替你把 codegraph MCP 服务器的项目目录对齐好。
+> 本仓库从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取而来，保留该目录的 git 历史；历史文档中提到的 monorepo 级脚本、文档与旧 commit 哈希以原仓库为准。
+>
+> DSH 的「Codegraph」卡片：在 GUI 里展示代码图谱状态、索引维护、符号搜索、调用链与项目汇总，并通过插件宿主进程内的**单例 MCP bridge** 向所有会话与子代理提供 codegraph MCP 工具（每次调用显式传绝对 `projectPath`）。
 
 ## 特性
 
-- **`status --json` 字段分区呈现**：`initialized` / `version` / `projectPath` / `fileCount` / `nodeCount` / `edgeCount` / `lastIndexed` / `pendingChanges` / `languages` / `dbSizeBytes` 分区铺开，原始 JSON 收进 `<details>`；符号下钻输出带行号的 verbatim 源码 + `callers` / `callees` / `impact` 三段关系。CLI 的过期信号（`reindexRecommended` / `builtWithVersion` / 提取器版本差 / `worktreeMismatch`）会在面板上给出一行警告并把「重建索引」标成建议动作。
-- **索引两条路径、超时分两档**：`sync -- <path>` 增量、`index [--force] -- <path>` 全量重建走 `indexTimeoutMs`（默认 600s，`0` = 不限时）；`status` / `query` / `callers` / `callees` / `impact` / `node` 走 `cliTimeoutMs`（默认 60s，`0` = 不限时）。超时与取消都走「SIGTERM → 3s 清理窗口 → SIGKILL」的进程组升级链，POSIX 与 Windows 同一套语义；索引类操作进行中卡片有「取消」按钮，关闭页面也会中止 CLI。
-- **托管 MCP 服务器行**：dsh-mcp-client 不声明 MCP roots，`codegraph serve --mcp` 只从 `process.cwd()` 向上解析 `.codegraph/`；插件在 `~/.dsh/cordis.patch.yml` 维护 `@deepseek-ai/dsh-mcp-client` 行并写 `config.cwd`，改写经 watchUserPatches 热加载重建 MCP 连接。同一台服务器同一时刻只挂一个项目，其余项目用 `projectPath` 查询。
-- **索引判定取 `.codegraph/*.db` 且与 CLI 同口径向上解析**：从目标目录向上（到 git 根为止）找第一个带索引库的 `.codegraph/`，命中根即项目根——monorepo 子目录里的会话不再被误判「未索引」。只看目录存在会把 codegraph CLI 自身的安装目录 `~/.codegraph` 判成项目索引，托管行随之落在未索引 cwd 上——实测该状态下 `codegraph_explore` 的 required 由 `["query"]` 变为 `["query","projectPath"]`。非真索引时不改写现有 cwd，卡片给出 `indexState` 与原因。
-- **写入纪律**：对 `~/.dsh/cordis.patch.yml` 的每次写都带 mtime+size 盖章复核（dsh-mcp 同款 CAS，≤3 次重读）；复用 dsh-mcp 区块时只定点改 codegraph 行自己的 `cwd:` 一行，区块里的注释、其它服务器行、loader 合法的 override 条目逐字节保留；区块损坏时拒绝追加第二个区块（serverName 撞名会让 codegraph MCP 整体加载失败），把原因报给卡片。
-- **托管行 cwd 跟随活动会话**：`followSession`（默认开）在会话切到有效索引项目时对齐托管行，否则回落到绑定路径；绑定路径由「设为默认项目」写入 settings 命名空间 `codegraph` 并把 `followSession` 置 false（显式指定优先于会话跟随）。会话上报失败会退避重试，不再一次抖动就永久失效。
-- **三种 MCP 作用域模式（per-agent / per-workspace / bridge；后两者是本地 fork 新增）**（`mcpScope` 默认 `'per-agent'`；显式写 `'managed'` 即回滚到旧行为）：
-  - **per-agent**：每个 agent 在自己的 Cordis scope 里挂一份独立的 `dsh-mcp-client`，`cwd` 固定为它会话目录解析出的索引根——多项目并行不再共享一个全局 cwd，也不再需要「写盘 → 热加载 → 重建连接」那条链；全局托管行会被**挂起**（`disabled: true`，切回 managed 自动恢复）。代价是每个已索引会话一个子进程（实测空 Node 基线约 40MB）。**会话目录没有可用索引时该 agent 不挂**（不回落默认项目）：家目录 / 无索引仓库里开的会话拿不到 `mcp__codegraph__*`，而不是拿到「某个别的项目」的上下文。
-  - **per-workspace（本地 fork 新增）**：同一索引根下的所有会话与子代理**共享一个** `dsh-mcp-client`（一个 MCP 子进程），不同索引根各自连接；工具定义与 server instructions 复制进每个 agent 的 scope，`tools/change` 时增量刷新，最后一个 agent 离开时关闭连接。`maxMcpProcesses` 按工作区连接数计（自动 = 不限，0 = 按需）。详见下文「按工作区共享 MCP」。
-  - **bridge（本地 fork 新增，第一阶段实验模式）**：插件宿主进程内的**单例桥接**——唯一一条没有默认项目的上游 MCP 连接，加一套注册在宿主 root scope 的稳定代理工具；所有会话与子代理共享它，每次调用必须显式传绝对 `projectPath`。不按 agent / 工作区挂连接，不读会话 cwd，也不会从工作区推断项目。详见下文「单例 MCP 桥接（bridge）」。
-  per-agent / per-workspace 的前提与约束相同：前提不成立时（宿主没有 agent 事件面 / 区块外有手工 codegraph 行 / MCP 总开关关闭）仍**退回 managed 并在卡片上说明原因**，退回后行为与旧版一致。bridge 不依赖 agent 事件面（它的工具是 root 级的），但仍受 MCP 总开关与区块外手工行约束。**scoped / bridge 启动会等 env 的就绪服务**（`dshEnvReady`）：子进程继承宿主的 `scrubbedParentEnv()`，所以要等 env 的同步预注入完成；宿主没装 env 时不等（见 `src/env-gate.ts`）。挂载模式以**持续生效**为准：`agents` 服务迟到时插件会在服务到货时重新裁决并补挂（codegraph CG69）。机制实测与取舍见 [docs/p0-plan.md](./docs/p0-plan.md)。
-- **一键初始化**：未初始化的目录有三个入口，都是两步确认——设置卡片、**「项目汇总」页头**（选中项目后**任何页签**都看得见，选完点两下即可）、汇总的「维护」页。跑的都是 `codegraph init`；`index` / `sync` 都要求项目先 init 过。
-- **systemPrompt 分两段，门禁刻意不对等**：`plugin:dsh-codegraph`（order 150，≤70 字符：只说「本机有这个插件、提到就引导用户去开卡片」）与 `plugin:dsh-codegraph:usage`（order 151，≤600 字符：何时用 / 两个入口 / 失败怎么办）。公告段**只看** `announceToAgent` 开关——它讲的是卡片，而卡片路由无条件注册，所以 CLI 探测没落地或失败时它照常注入；usage 段要 `CLI 探测可用 && usageGuidance && 生效路径已索引` 三道全过。两个开关写 settings 命名空间后即时增删 section。
+- **仅一种 MCP 模式：bridge**：插件宿主进程维护唯一一条 codegraph MCP 上游与一套宿主 root scope 的稳定代理工具，所有会话与子代理共享；每次调用必须显式传绝对 `projectPath`，不读取会话 cwd 或 GUI 的 `defaultPath`。旧 `managed` / `per-agent` / `per-workspace` 模式及配套配置已删除；升级迁移见下文。
+- **代码索引能力**：`status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index` / `init` / `uninit` / `explore` / `context` / `files`。`status --json` 字段分区展示，符号下钻带行号的 verbatim 源码与 `callers` / `callees` / `impact` 三段关系；CLI 的过期信号（`reindexRecommended` / 版本或提取器版本差 / `worktreeMismatch`）会给出一行警告并把「重建索引」标成建议动作。
+- **自动索引维护（`autoIndex`，默认开）**：合法 MCP 调用前自动 init 未索引的 Git 项目 / linked worktree、过期时自动全量重建；按 checkout 监听 Git HEAD 并在维护窗口内 `sync` 或重建；订阅 `worktree/cleanup` 生命周期并在 `removed` 时清理该 worktree 自己的 `.codegraph`。
+- **索引两条路径、超时分两档**：`sync` 增量，`index [--force]` 全量重建走 `indexTimeoutMs`（默认 600000ms，0 = 不限时）；`status` / `query` / `callers` / `callees` / `impact` / `node` 走 `cliTimeoutMs`（默认 60000ms，0 = 不限时）。超时与取消走「SIGTERM → 3s 清理窗口 → SIGKILL」的进程组升级链，POSIX 与 Windows 同一套语义；索引类操作进行中卡片有「取消」按钮，关闭页面也会中止 CLI。
+- **索引判定**：只看 `.codegraph/` 下的 `*.db` 索引库，与 CLI 同口径从目标目录向上解析到 git 根，monorepo 子目录里的会话归并到索引根；只看目录存在会把 CLI 安装数据 `~/.codegraph` 误判成项目索引，本插件不这样做。
+- **「项目汇总」面板（左栏入口）**：把已索引项目汇成一页；左栏候选 = 宿主工作区 + 活跃会话目录 + 插件观察到的路径 + GUI 当前项目；右栏覆盖概览、结构、功能（内置规则的可下钻功能树）、构成、查询与维护；「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开，24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖）。
+- **系统提示词两段**：公告段（`plugin:dsh-codegraph`，order 150，≤70 字符）与 usage 段（`plugin:dsh-codegraph:usage`，order 151，≤600 字符，CODEGRAPH_START 区块）；两段门禁不同，见「系统提示词」。
+- **采纳率与诊断包**：从宿主 `session/event` 只读统计 `mcp__codegraph__*` 的采纳率；`/diagnose` 输出 CLI 探测、索引状态、GUI 当前项目、bridge 状态、迁移结果、脱敏补丁摘录、自动索引维护、最近一次 CLI 失败与采纳率。
 
-- **「项目汇总」面板（左栏入口）**：左侧栏「新会话」下方与「上下文洞察」「记忆系统」并列，把已索引的项目汇成一页可读摘要。右栏六个页签：概览（文件/定义/关系 + 「这个项目在做什么」+ 进程情况）、结构（目录聚合：树 / 热力）、**功能（可下钻的功能树：模块 → 功能域 → 子功能 → 文件）**（左栏候选 = 宿主侧栏的**工作区** + 有会话的目录 + 默认项目，打开时现并、不需要再手动加一次）、构成（符号类型色带）、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；重建与同步可取消）。
-  功能归类**全部是写死的规则**（特征文件 + 目录 + 文件名，见 `client-src/pure.js` 的 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型。第三方库、测试、一次性脚本、备份与临时目录默认折叠且不计入功能统计——实测 1726 个文件的项目里有 1382 个是 `miniprogram_npm` / 厂商 `Drivers` / `FreeRTOS`，不折叠的话「通讯」会被厂商库塞满。模块类型看**特征文件**而不是目录名（`app.json` / `pom.xml` / `APP/`+`Drivers/` / `mainwindow.cpp`），Keil 工程没有 `CMakeLists.txt` 也认得出固件。网页前端单独一类：构建配置（`vite.config.*` / `next.config.*` / `.umirc.ts`）或 umi 的 `config/config.ts` + `src/pages/` / `src/App.*`——注意判据只用**代码索引里看得到的文件**，`package.json`、`index.html` 这类不进索引，不能当依据。归类漏掉的文件不会被藏起来：模块卡片上直接写「未归类 N」，悬停卡片还能看到类型判定依据（命中的那个特征文件，见 `moduleKindEvidence`）。模块切分按**证据锚点**定起点（`src/App.*` 的模块是项目根而不是 `src`），容器下钻切出却没有任何证据的源码层子目录（典型是单个前端应用的 `src/views`、`src/api`）会并回已被判定类型的祖先模块；`packages/` 这类真容器下的子包不并。构建产物目录（`pack.*`、`.umi-production`、`docs-dist`）与服务端工程打包的 `resources/static` 静态资源同样折叠，不计入功能统计。
-  「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开），24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖；关掉它其余页签照常可用。
+## MCP 桥接（唯一模式）
 
-**设置卡片与项目汇总是两个入口、各管一摊**（2026-12）：卡片只留**接线与诊断**——目标项目（含「设为默认项目」与 MCP 托管行）、索引状态（组头刷新）、诊断（重新探测 / 诊断包）、Agent 集成（跟随 / 公告 / 指引 / per-agent / per-workspace / bridge）；索引维护与符号查询搬到了「项目汇总」，卡片顶部留一行可点的说明。老宿主（没有 `sidebar.panellist` / `main` 槽）上汇总页挂不上，**卡片自动回到全量形态**，功能一点不少。
+MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** codegraph MCP 上游，并把它在宿主 root scope 上暴露为一套稳定的 `mcp__codegraph__*` 代理工具。所有会话与子代理共享这套工具。旧 `managed` / `per-agent` / `per-workspace` 模式、共享连接池与按需原生工具已删除。
 
-![Codegraph 控制台（设置卡片）：目标项目、8 格索引状态（组头刷新）、诊断、Agent 集成](./docs/dsh-plugin-kit-codegraph.png)
+### 运行时
 
-## 为什么要托管 MCP 的工作目录
+- **没有默认项目的单一上游**：`dsh-mcp-client` 挂在私有 scope，子进程以 `CODEGRAPH_NO_DAEMON=1` 运行在系统临时目录（创建时检查目录自身与所有祖先都没有可用的 `.codegraph/` 索引）。桥接层重写工具 schema：`projectPath` 必填，并改写上游「省略即使用默认项目」的说明；代理执行前再次校验——缺失、空串、相对路径一律拒绝，绝不读取会话 cwd 或 `defaultPath` 兜底。跨仓库调用是允许的，路径必须由调用方显式给出。
+- **宿主 root scope 上的稳定代理工具**：上游工具只在私有 scope；桥接层把 `mcp__codegraph__*` 复制成 root 级代理定义，所以所有会话与子代理看到同一套工具。`start` 时注册、`stop` 时注销；上游重启与维护只替换内部连接，不注销 root 工具，维护窗口内到达的调用在门内排队。桥接层过滤掉不带 `projectPath` 的上游工具。当前上游（1.6.7）只暴露 `codegraph_explore`，`required` 含 `projectPath`。
+- **上游 server instructions 复制**：私有 scope 里 mcp-client 渲染的 `mcp:codegraph` section 会被读取并复制到宿主 root 的同名 section（order 取 `MCP_SERVERS`，`maxChars: 32768` 按字符计，数值对齐 mcp-client 的 32768 字节预算；`interpolate: false`）。`openConnection` 成功后、`tools/change` 时、维护重开上游后都会重读；文本函数实时读缓存；`stop()` 时注销。读取或注册失败只 warn，不阻塞工具挂载；没有 root systemPrompt 或 `MCP_SERVERS` 顺序时只 warn 一次；启动失败清理不会留下空 section。
+- **启动 / 重开的有界重试与取消**：启动与维护重开共用同一重试循环，默认最多 4 次尝试，失败后等待 1s / 2s / 4s；`stop()` 或设置变化会立即取消等待。每次失败都清理半开连接、私有 scope 与本轮新注册的 root 工具；最终失败写入 `state='failed'` 与包含尝试次数、最后错误的 `error`。维护重开失败保留既有 root 代理、neutral 目录与旧 section 直到 `stop()`；`work` 失败且重开也失败时优先抛 `work` 的错误。启动/重开失败没有单独的 HTTP 重试路由：重新保存设置（`POST /settings`）会走一轮统一刷新，或重载插件。
+- **维护窗口**：自动 init / 过期重建与手动 `/init` / `/index` / `/sync` / `/uninit` 全部走同一个桥接维护窗口（先等待在途 MCP 调用、关闭上游释放 writer lock、执行 CLI、再重开上游并放行排队调用；root 代理工具在维护期间保持注册）。bridge 为 `failed` / `stopped` 时没有可释放的上游，直接执行 CLI；手动与自动维护互斥排队，`/init`、`/index` 会清对应 root 的自动维护冷却。
+- **宿主依赖与回收**：需要宿主提供 `@deepseek-ai/dsh-mcp-client` 与 `@deepseek-ai/dsh-scope`；优先从运行中的宿主路径解析并动态 import（`src/host-deps.ts`），仅宿主运行时确实没有该包时回退裸 import 并警告一次，宿主包存在但解析/import 失败则直接报错。启动 bridge 前会等待 env 就绪服务（`dshEnvReady`，见 `src/env-gate.ts`；宿主没装 env 时不等）。卸载/HMR 时停止 bridge、撤销 watcher/维护等待、注销 root 工具与 `mcp:codegraph` section，并保留孤儿 codegraph 进程扫描兜底。
 
-DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**进程工作目录**向上找 `.codegraph/`；
-`dsh web` 常从家目录启动，这时 `mcp__codegraph__*` 一律回 `No CodeGraph project is loaded for this session.`。
-本插件因此托管一行 codegraph MCP 服务器（`~/.dsh/cordis.patch.yml`，`codegraph serve --mcp`，cwd = 默认项目
-路径）：默认项目变化即重写该行，watchUserPatches 热加载后挂到新项目。细则：
+### 自动索引维护（autoIndex）
 
-- 优先复用 `@hyzyn/dsh-mcp` 区块里已有的 codegraph 行（只补 cwd，其余字段含禁用状态不动），没有才写本插件自己的区块以避免 serverName 撞名；区块外的手工行只检测不碰。目标路径必须有**真索引**（`.codegraph/` 里有 `.db`）才托管：只看目录存在会把 CLI 安装数据 `~/.codegraph` 当项目索引，命中时**不改写现有 cwd、不凭空建行**，卡片提示「默认项目 X 不是有效索引」+ 一键修复。
-- 多项目：一台服务器同时挂一个默认项目，其余用 `projectPath` 查询或回卡片切换。跟随语义：cwd = 跟随开启且会话目录是有效索引时取会话目录，否则取绑定路径；跟随由**浏览器半体**上报，故只在有 GUI 页面时生效。关闭用 `mcpIntegration: false`（撤销托管行）。完整机制见 [docs/p0-plan.md](./docs/p0-plan.md)。
+`autoIndex` 是安装级配置，默认 `true`。开启时，合法 MCP 调用进入上游前（`beforeCall`）与 HEAD 变化时在桥接维护窗口内自动维护：
 
-## 按工作区共享 MCP（per-workspace）
+- **自动 init（仅 Git）**：未索引且位于 Git 工作树内的显式 `projectPath`，在最近的工作树根执行 `codegraph init --yes --local-only -- <root>`（CLI >= 1.6.3；不带 `-f` / `--force`）。linked worktree（`.git` 是文件）在 worktree 根独立初始化；未初始化的 linked worktree 在 `autoIndex=false` 时直接拒绝，不借用主仓索引。非 Git 的未索引路径不自动写盘，返回包含下一步（手动 `codegraph init` 或确认 `projectPath`）的错误。init 后若仍有 stale 信号，会继续自动全量重建。
+- **自动重建**：已索引 root 先读 `codegraph status --json`；`staleReasonsFromStatus` 非空（`reindexRecommended`、版本 / 提取器版本差、`worktreeMismatch` 的 `true` 或 `{worktreeRoot,indexRoot}` 对象）时，在维护窗口内复查仍过期才执行全量 `codegraph index -- <root>`，**绝不带 `--force`**；无过期信号不写盘。`pendingChanges`（`{added,modified,removed}`）由 `pendingChangeCount` 汇总。
+- **串行、防抖与冷却**：同一 root 的 init / 重建 single-flight 共享一个 Promise；失败（含重建后过期信号仍在）写入 60s 冷却并抛可读错误（含动作、路径、CLI stderr 尾部与「可在 N 秒后重试或手动重建」），冷却期内不重复执行；手动 `/init`、`/index` 会清对应 root 的冷却。成功但过期仍在也进入冷却，避免每次调用重复全量重建。
+- **`autoIndex=false`**：关闭自动 init、过期重建与 HEAD 自动写（checkout HEAD watcher 也不装配）；手动 `/init` / `/index` / `/sync` / `/uninit` 照常。**它不关闭已装配的 worktree/cleanup 生命周期在 `removed` 时对残留 `.codegraph` 的清理。**`autoIndex` 不在 `/settings` 白名单，只能通过 profile 配置修改，可经 `GET /default-path` 与 `/diagnose` 读取。
 
-`mcpScope: 'per-workspace'` 是本地 fork 新增的模式。它解决 per-agent 的一个实际问题：主会话和它开出的子代理、或同一工作区里的多个会话，各自挂一个 codegraph MCP 子进程，连接数与内存都按会话线性增长，而它们查的是同一份索引。
+### checkout HEAD watcher
 
-- **一个索引根一个连接**：插件用 `@deepseek-ai/dsh-scope` 的 `createScope` 建一个 agent 不可见的私有 scope，把 `dsh-mcp-client` 挂进去，`cwd` = 该工作区的索引根。同根的后续 agent 只增加引用，不新建连接；并发挂载共享同一个创建中的连接。最后一个 agent 离开（`agent/disposed`、空闲回收或切回 managed）时，连接才释放。
-- **工具与说明复制到 agent scope**：私有 scope 里的 `mcp__codegraph__*` 工具定义被复制到每个 agent 自己的 tools 层（命名与原模式一致，全局工具不复制）；mcp-client 注册的 server instructions 也按同名 `mcp:codegraph` 段落复制进每个 agent 的 systemPrompt，因此「优先用 codegraph_explore 而不是直接 Read」那段说明不会因为共享连接而丢失。`tools/change`（mcp-client 同步工具表或重连）会触发增量刷新。
-- **边界与失败**：挂载条件（会话目录有可用索引、CLI 可用、MCP 总开关开、没有区块外手工 codegraph 行、宿主有 agent 事件面）与 per-agent 相同。会话目录自身及祖先（到 git 根）都没有可用的 `.codegraph/` 索引时**不挂，也不会启动 codegraph MCP 进程**，且不回落默认项目（避免拿到别的项目上下文）；子目录会向上解析到所属索引根并共享该根连接。模式级前提不满足（宿主没有 agent 事件面、区块外有手工 codegraph 行）时整个模式退回 managed 并在卡片/汇总里说明原因。启动失败只记在该 agent 的台账与日志，不向 `agent/created` 抛错。`maxMcpProcesses` 按工作区连接数计：不填/填 -1（自动）= 不限，0 = 按需，N = 最多 N 个工作区连接。
-- **项目汇总的计数口径**：per-workspace 下「进程情况」按共享连接计数，列出的行是挂载在该连接上的会话；释放单行只摘掉这个会话的挂载（最后一个会话释放时连接才退出），关闭共享连接则释放该工作区下的全部会话。per-agent 下仍按独立进程显示。
-- **空闲回收看工作状态**：以 dsh-agent 的 `agent.status` 为准，`running` 时即使长时间没用 codegraph 也不回收；只有停止工作（`idle`）才从那一刻开始计时，空闲超过设定分钟数（最低 5，默认 60，0 = 关闭）后回收该会话的连接引用（最后一条引用释放时共享连接才退出）。per-workspace 会把该 agent 的工具定义换成惰性代理并保留 server instructions：空闲后首个回合工具表里仍有 `mcp__codegraph__*`，代理在首次调用（或收到唤醒时）自动重挂连接，从而避免「重挂晚于工具表组装」导致的首步工具缺失 / `is not a function`。per-agent 模式仍直接 detach（该窗口保留），空闲回收日志会按实际路径区分「工具代理保留」与「工具已注销」。被回收的会话下次被唤醒（用户消息、后台任务返回等）时自动重挂；挂载时会按当时的工作/空闲状态重建计时基准，不会刚挂上就回收。
-- **当前边界**：只复制工具定义与 server instructions；mcp-client 在私有 scope 里注册的 MCP resources（若服务器提供）不会复制到 agent scope。服务器 instructions 读取失败不影响工具挂载，只少那段提示词。per-workspace 还要求宿主提供 `@deepseek-ai/dsh-scope`（DSH 0.3.0 自带）；宿主没有它时共享连接无法建立，只记日志并表现为该 agent 未挂载（不会退回 managed，可切回 per-agent / managed）。惰性代理复制工具定义元数据时，若宿主定义带 `projectContent` 闭包（MCP 图片/附件结果投影），该闭包仍绑定旧连接的投影表，重挂后图片结果可能无法投影；codegraph 当前工具只返回文本，不受影响，未来若返回图片需让代理把 `projectContent` 委托给当前真实定义。
-- **宿主依赖解析**：`@deepseek-ai/dsh-mcp-client` 与 `@deepseek-ai/dsh-scope` 优先从运行中的宿主路径解析——`DSH_INSTALL_DIR` 的兄弟目录、Electron `process.resourcesPath` 下的 `app.asar/dsh/node_modules/@deepseek-ai`、或宿主入口 `process.argv[1]` 的祖先链——再以 `file://` URL 动态 import（`src/host-deps.ts`）。注意 DSH 桌面宿主进程的 `process.env` 默认没有 `DSH_INSTALL_DIR`（该变量只注入 bash 执行环境），桌面实际命中 `electron-resources` / `process.argv` 候选；`DSH_INSTALL_DIR` 适用于显式注入该环境变量的部署。这样桌面版 app.asar 安装下不会落到仓库旧 devDependency 副本，插件与宿主 mcp-client 共用同一份 `dsh-scope` 模块实例（该包的 scope 身份是模块级 Symbol）。只有宿主运行时里确实没有该包（纯 Node 开发/测试）时才回退裸 import 并打一次告警；若宿主包目录存在但 `package.json`/入口解析失败，或入口 import 失败，直接报错，不再回退旧副本。
+- 按每个 checkout 解析 `.git` 目录或 `gitdir:` 文件、`commondir` 与 HEAD 相关文件（HEAD、`logs/HEAD`、`logs`、`gitDir`、`packed-refs`、`commonDir/refs`；递归不可用时降级）。`fs.watch` 事件防抖默认 300ms，低频轮询兜底默认 3s（unref）。
+- watch 幂等；先建立基线，只有 HEAD commit 真的变化才回调；同一 commit 切换分支不触发；`git rev-parse` 无 commit 是合法 `null`，其它瞬时失败跳过本轮；同一 root 只保留一个 watcher。root 或 `.git` 消失时只回收 watcher/内存态并回调 `onVanished`，**不删除任何索引或文件**。
+- HEAD 变化后的自动维护（`autoIndex=true`）：先留 1s grace（等上游自带的 checkout auto-sync 先跑），再在同一个桥接维护窗口内重读 status：有 stale 信号时全量 `codegraph index -- <root>`（无 `--force`）；否则 `pendingChanges > 0` 时增量 `codegraph sync -- <root>`；都没有则跳过。grace 结束、进入维护窗口前、取得维护窗口后都会复查 watcher 门禁、worktree pending 状态与目录仍存在，期间到达的 scheduled/removed 会跳过写盘。同 root single-flight；在途期间再次 HEAD 变化会合并成 dirty 标记，当前一轮结束后自动补跑一次（`forget` / removed 会清掉 dirty）。尊重既有的 60s 失败冷却，不绕过手动清冷却；HEAD 路径自身的 status/index/sync 失败只写 `lastFailure` 与 warn 日志、不写冷却，下一次 HEAD 变化可直接重试。`forget(path)` 清除 path / 子目录 / 符号链接对应的内存失败与冷却记录（不删文件）。
 
-## 单例 MCP 桥接（bridge，第一阶段）
+### worktree 清理生命周期
 
-`mcpScope: 'bridge'` 是本地 fork 新增的实验模式。它不再按会话或工作区复制 MCP 连接，而是由插件宿主进程维护**唯一一条** codegraph MCP 上游：
+- 仅当 bridge 生命周期允许（`enabled && mcpIntegration`）时订阅宿主 `worktree/cleanup`；兼容 `{sessionId?, path, cleanup:{revision?, status}}` 与平铺形状，畸形事件 warn 并忽略。`scheduled` 立即登记 pending（阻断该路径及子路径的 `beforeCall`，抛「正在清理」错误）并启动共享窗口 timer（默认 30s；每个新 scheduled 都重置超时）；首个 scheduled 打开 `bridge.runMaintenance(work)`，工作等待 pending 全部进入终态；提前到达的 final、重复事件与迟到 final 都能收敛。窗口启动失败/被拒（bridge starting/failed 或队列拒绝）不会丢窗口：按 `windowRetryMs`（默认 1s，可注入）有界重试，后台 `start()` 成功/失败后也会补触发，30s 超时仍兜底。
+- `removed` 清 pending、`unwatchWithin`、`forget`，并只递归删除该 worktree 的 `<path>/.codegraph`（拒绝根/home/非绝对路径、path 或 `.codegraph` 为符号链接、非目录；不跟随符号链接）。若清理窗口已存在但尚未取得维护窗口（上游可能仍开着），删除先排队、取得维护窗口后先执行；窗口 work 已开始（上游已关闭）时同步删除。窗口启动失败/重试不丢待删队列；bridge 不可用、超时或 dispose 时回退直接删除并告警记录。`retained` / `failed` 只清 pending、不删文件。
+- 限制：`scheduled` 不能阻止 DSH 随后删除目录，removal 仍可能与窗口并发；没有清理窗口时（例如从未收到 scheduled，或 bridge 停止且窗口从未活动）`removed` 仍同步删除，可能与在途的自动索引 / HEAD 维护并发；缺 `sessionId` / `revision` 的扁平事件按 path+status fallback 键永久去重（真实 DSH 0.3.0-rc.4 始终带这两项）。真实宿主 `worktree/cleanup` 事件时序未在本轮验证。
 
-- **一个没有默认项目的上游**：`dsh-mcp-client` 挂在私有 scope 里，子进程以 `CODEGRAPH_NO_DAEMON=1` 运行在系统临时目录（创建时向上检查，没有可用 `.codegraph/` 就拒绝启动）。工具 schema 由桥接层重写：`projectPath` 必填，并改写掉上游「省略即使用默认项目」的说明。代理执行前再检查一次——缺失、空串、相对路径一律拒绝，且不读取会话 cwd 兜底。跨仓库调用是允许的，路径必须由调用方显式给出。
-- **宿主 root scope 上的稳定代理工具**：上游工具只在私有 scope；桥接层把 `mcp__codegraph__*` 复制成 root 级代理定义，所以所有会话与子代理共享同一套工具。上游重启时只替换内部连接，不注销 root 工具；维护窗口里到达的调用在门内排队。
-- **维护窗口**：全量 `index` 与 `uninit` 会先等待在途 MCP 调用、关闭上游（释放 writer lock）、执行 CLI，再重开上游并放行排队调用。`sync` 仍直接执行（上游持锁时也可用），分支切换后的增量同步由上游 watcher 负责。bridge 生效时旧的 `autoReindex` 后台路径会让位。
-- **模式互斥与状态**：进入 bridge 会挂起全局托管行并回收 per-agent / per-workspace 的挂载；切出时注销 root 代理工具并释放上游。`/api/dsh-codegraph/default-path` 返回 `effectiveMcpScope: 'bridge'` 和 `bridge` 状态（上游 state、工具列表、已注册代理数）。调用中出现过的显式 `projectPath` 会登记到 GUI 项目候选（来源「MCP 调用」）；`onProjectPath` 只登记，不参与路由。
-- **第一阶段边界**：默认模式仍是 `per-agent`；bridge 是显式 opt-in。尚未包含：未索引 Git 工作树的自动 `init --yes --local-only`、版本/索引格式过期时的自动全量重建、每个 checkout 的 Git HEAD watcher、DSH worktree 清理触发点，以及上游 MCP server instructions 的 root 复刻（当前只保证工具定义与参数约束）。bridge 启动失败不会自动重试；卡片会显示失败原因，切回 managed 再切回 bridge 可重试。旧三种模式与相关 UI/配置仍保留，将在后续阶段移除。完整的状态、验证、后续阶段与迁移说明见下文「bridge 第一阶段续作上下文」。
-- **依赖**：与其他 scoped 模式相同，需要宿主提供 `@deepseek-ai/dsh-mcp-client` 与 `@deepseek-ai/dsh-scope`；不依赖 `agents` 事件面。`maxMcpProcesses` 不作用于 bridge（它始终只维护一个上游）。
+### 开关与门禁
 
-## bridge 第一阶段续作上下文（2026-12-20）
+- **`enabled`（安装级，默认开）**：`false` 时插件整体不工作——不注册路由、不注入提示词、不执行旧行迁移、不写 profile、不创建 bridge。
+- **`mcpIntegration`（volatile，默认开）**：bridge 总开关。`false` 时停止 bridge、不注册 root 代理、不装配 worktree/cleanup 生命周期；**旧托管行迁移仍会执行**（清理自有区块、停用 dsh-mcp 区块内的 codegraph 行、检测外部手工行/解析错误并记录结果）。此时不启动 bridge，也不因外部手工行阻断 GUI；公告段仍按 `announceToAgent` 注入，usage 段因 bridge 非 ready 不注入。重新开启后按最新迁移结果决定是否启动 bridge。
+- **`announceToAgent` / `usageGuidance`（volatile，默认开）**：控制两段 systemPrompt 的注入，实际门禁见「系统提示词」。
+- **统一刷新**：运行期由 resolved settings 快照驱动（stored settings 覆盖 plugin config）；设置变化、初始挂载与显式保存设置都走同一个串行刷新队列（`sync` / `refreshBridge`），先刷新 prompt、同步生命周期装配，再按需跑迁移与 bridge 启停。仅 `defaultPath` 变化不触发迁移、不碰 MCP、不启停 bridge。
+- **迁移阻断门禁**：迁移结果为 `external-row`、`parse-error` 或 `write-error` 时记录 `blockedReason`，不启动 bridge、不注册 root 代理，卡片/接口给出原因与下一步；用户修正补丁文件后重新保存设置（`POST /settings`）或重载插件可重跑迁移并恢复。
+- **自动写盘门禁**：worktree/cleanup 订阅要求 bridge 生命周期允许；checkout HEAD watcher 与自动 init/rebuild 还要求 `autoIndex !== false`；迁移阻断期间不自动写盘。`worktree/cleanup` 的 `removed` 清理在生命周期已装配时不受 `autoIndex=false` 影响。
 
-> 给下一位接手者：以下记录截至 2026-12-20 的进展、决策、验证与后续阶段；没有另立正式阶段文档，以此节为准。本仓库已从 `dsh-plugin-kit` 抽取为独立仓库，本节按原样保留。
+## 升级与迁移（bridge-only）
 
-**分支与状态**
+阶段 4 起 MCP 只有 bridge 模式，旧 `managed` / `per-agent` / `per-workspace` 模式、共享连接池、空闲回收、按需原生工具、`followSession`、`maxMcpProcesses` 与托管行写入链路已从源码、UI 与配置中删除。
 
-- 仓库：独立单包仓库（从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取，保留该目录的 git 历史）；当前分支 `main`。
-- 默认模式仍是 `per-agent`；bridge 是显式 opt-in。本阶段没有改用户的 DSH profile、没有自动启用 bridge；旧 `managed` / `per-agent` / `per-workspace` 的代码路径、UI 与配置都保留。
-- 会话运行时：DSH 0.3.0-rc.4，codegraph CLI 1.6.7。`package.json` 的开发依赖里 `@deepseek-ai/dsh-mcp-client` 仍是 `^0.1.7-rc.2`；要跑真实宿主，先用 `scripts/link-dsh-runtime.mjs` 指向宿主中的 0.3.x 运行时，单测不能替代真机验证。
+- **旧 settings 键**：`mcpScope`、`followSession`、`maxMcpProcesses`、`idleRecycleMinutes`、旧 `autoReindex` 已从 Config schema 删除。Schemastery 对未知键保持宽松：profile / patch 里遗留的旧键会被忽略，**不阻断加载**，无需手工清理；但 `POST /settings` 白名单不含旧键，发送会返回 400。`enabled`、`command`、超时、`indexForce`、`summaryAi`、`summaryIntervalHours`、`autoIndex` 是安装级配置，从 profile 补丁的 `config` 覆盖。
+- **启动时迁移旧托管行**（`enabled !== false` 时幂等执行，覆盖 profile 层补丁与 home 层 `DSH_HOME/cordis.patch.yml`）：
+  1. 删除本插件旧自有托管区块（`# --- dsh-codegraph mcp managed ...` 到对应结束标记），其它内容逐字节保留；
+  2. 把 `dsh-mcp` 托管区块内 `serverName=codegraph` 的行设为 `disabled: true`；保留注释、其它服务器行、未知字段、行顺序与 CRLF/尾换行；已经 `disabled: true` 的行不动，不重排其它服务器；
+  3. 若补丁区块外存在手工 codegraph 行：**不修改任何文件**，返回 `external-row`，记录外部行文件、层级（profile/home）与 `id`/`cwd`，bridge 不启动；修正方式是把该行移入 dsh-mcp 托管区块或删除后重新保存设置/重载插件；
+  4. 解析失败（`parse-error`）或写入失败（`write-error`，含 mtime+size CAS 复核发现并发修改）时不覆盖文件，bridge 不启动并给出原因；
+  5. 无变化时不写盘；再次运行幂等（`clean` / `changed=false`）。写盘使用 mtime+size CAS 与原子写，保留原文件行尾与其它字节。
+- **`mcpIntegration=false` 时仍迁移**：清理自有区块、停用 dsh-mcp 代码行、检测外部行/解析错误照常执行，只是不启动 bridge、不注册 root 代理、不装配生命周期；迁移结果仍可在 `/default-path`、`/diagnose` 中看到。
+- **接口与 UI 清理**：旧路由 `POST /follow`、`GET /agents`、`/summary/processes`、`/summary/processes/close` 已删除（返回 404/405）；`/default-path`、`/projects`、`/summary/list`、`/diagnose` 不再返回 `mcpScope`、`effectiveMcpScope`、`mcpScopeReason`、`followSession`、`sessionPath`、`mcpOnDemand`、`maxMcpProcesses`、`idleRecycleMinutes`、`recommendedMaxMcpProcesses`、`host*`、托管行快照（`mcp` / `mcpRow` 等）与 agent/进程列表。设置卡片与项目汇总已删除模式开关、跟随、进程上限、空闲回收、进程表与按 agent 汇总等旧控件，保留 bridge 状态/错误、`mcpIntegration`、公告/usage 开关、GUI 当前项目选择、索引维护、诊断与项目汇总。
+- **旧文档**：`docs/p0-plan.md` 是 per-agent 时代的设计记录，已由 bridge-only 取代，仅作历史存档。
 
-**实现地图**
+## 配置
 
-- `src/bridge.ts`：桥接核心。单上游挂在私有 scope，创建中性临时 cwd（检查自己与所有祖先没有 `.codegraph/codegraph.db`），环境带 `CODEGRAPH_NO_DAEMON=1`；把私有 scope 中带 `projectPath` 的 `mcp__codegraph__*` 工具复制成宿主 root 代理，把 `projectPath` 改为 required 并改写说明；执行前再次校验非空绝对路径。`start` / `stop` / `restart` / `runMaintenance` 串行；root 工具只在 `start` / `stop` 时注册 / 注销，上游重启与维护不注销。
-- `src/index.ts`：接入。`applyScopeMode` 进入 bridge 时回收 per-agent / per-workspace 挂载、挂起全局托管行并启动 bridge，离开时停止；`agent/created` 与 idle reattach 跳过 bridge；bridge 生效时禁用按需原生 `codegraph_explore` 和旧 `autoReindex`；手动全量 `/index` 与 `/uninit` 包在 `withBridgeMaintenance` 里；`/default-path`、`/settings` 与 `/status` 输出 bridge 状态；unload / cleanup effect 停止 bridge；合法调用中的 `projectPath` 登记到 GUI 项目候选。
-- `src/scope.ts`：`McpScopeMode`、`MCP_SCOPE_MODES`、`normalizeMcpScope` 新增 `'bridge'`；`resolveScopeMode` 对 bridge 不要求 agent 事件面，但仍受 MCP 总开关与区块外手工行约束。`DEFAULT_MCP_SCOPE` 仍是 `'per-agent'`。
-- `client-src/index.js` → `client.js`：设置卡片与项目汇总的 bridge 开关、生效 / 回退文案；bridge 下隐藏汇总里的 `maxMcpProcesses` / idle 回收控件。改 `client-src` 后必须重新构建。
-- 回归：`test/bridge.test.ts`（13 个假 host 契约测试）、`test/bridge-status.test.ts`（4 个状态文案测试）、`test/agent-scope.test.ts`（模式解析新增项）。全部用假 host，不启动真实 DSH。
-- `lib/` 与 `client.js` 是入库的构建产物。改 TS / `client-src` 后运行 `pnpm build`，并把产物一起提交；README 双语标题层级需保持同步（新增标题两边一起改）。
+设置面在宿主里的位置随 DSH 版本变化，但始终是同一份表单。最终配置共 12 个字段：
 
-**必须保持的契约**
+| 字段 | 默认值 | 级别 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `true` | 安装级 | 插件总开关；`false` 时不注册路由/提示、不迁移、不写 profile、不启动 bridge。 |
+| `mcpIntegration` | `true` | volatile（settings 可写） | bridge 总开关；`false` 时停止 bridge、不注册 root 代理、不装配生命周期，但迁移仍执行。 |
+| `defaultPath` | `''`（解析为 `process.cwd()`） | volatile（经 `/default-path` 写入） | **仅 GUI 当前项目**：项目列表/汇总选择与 CLI 路由缺省 `path`；MCP 任何路径都不读取它。 |
+| `announceToAgent` | `true` | volatile（settings 可写） | 是否注入公告段。 |
+| `usageGuidance` | `true` | volatile（settings 可写） | 是否允许注入 usage 段（实际还要求 CLI 可用且 bridge ready）。 |
+| `summaryAi` | `true` | 安装级 | 是否让 AI 写项目描述（只有项目「正在开发」且距上次校准超过 `summaryIntervalHours` 才触发）。 |
+| `summaryIntervalHours` | `24` | 安装级 | 同一项目两次 AI 校准的最小间隔（小时）。 |
+| `command` | `'codegraph'` | 安装级 | codegraph CLI 命令（走 PATH）。 |
+| `cliTimeoutMs` | `60000` | 安装级 | 查询类命令超时毫秒数；`0` = 不限时。 |
+| `indexTimeoutMs` | `600000` | 安装级 | 索引类命令超时毫秒数；`0` = 不限时。 |
+| `indexForce` | `false` | 安装级 | 给手动 `codegraph index` 追加 `--force`；自动重建永不追加。 |
+| `autoIndex` | `true` | 安装级 | bridge 自动 init / 过期重建 / HEAD 自动写；`false` 不关闭已装配生命周期的 worktree `removed` 清理。 |
 
-- 单一上游、中性 cwd、无默认项目；不读取会话 cwd、不自动注入或猜 `projectPath`。缺失 / 空串 / 相对路径在进入上游前报错；允许跨仓库的绝对路径。
-- root 代理工具在 `start` 时注册、`stop` 时注销；重启和维护只替换内部连接，不注销 root 工具。维护期间到达的调用在 gate 里排队。维护先暂停并等待在途调用，再销毁上游、执行 CLI、重开上游，最后放行排队调用。
-- 进入 bridge 会挂起全局托管行并回收旧 scoped 挂载；离开 bridge 会停止上游、注销 root 代理工具。当前上游（1.6.7，无默认项目）只列出 `codegraph_explore`，`required` 含 `projectPath`；桥接层过滤掉不带 `projectPath` 的工具。
-- `start` 在注册 root 代理前，如果 root 里还有同名 `mcp__codegraph__*` 工具，最多等 3000ms 让其消失（通常是从 managed 切过来时旧托管行尚未卸载）；`BridgeDeps.conflictWaitMs` 只是测试注入点。该检测使用 `tools.getAll(undefined)`，依赖 DSH 0.3.0 接口与单测假设，尚未真宿主验证。
-- `maxMcpProcesses` 不作用于 bridge（始终只有一条上游）。bridge 启动失败只记录日志并进入 `failed`，不会自动重试；切回 managed 再切回 bridge，或重载插件，才会重试。
-- bridge 生效时 `sync` 仍直接执行（上游持锁时也可用）；全量 `index` 与 `uninit` 才走维护窗口。`init` 未包进维护窗口。
+- settings 命名空间 `codegraph` 中保存的 `announceToAgent` / `usageGuidance` / `mcpIntegration` / `defaultPath` 优先于插件配置；`POST /settings` 只接受前三个布尔开关，`defaultPath` 通过 `POST /default-path` 写入。
+- 安装级字段（`enabled`、`command`、`cliTimeoutMs`、`indexTimeoutMs`、`indexForce`、`summaryAi`、`summaryIntervalHours`、`autoIndex`）只读插件配置、不进 settings 命名空间；在 profile 补丁里按 id 覆盖，例如：
 
-**已验证（2026-12-20）**
+```yaml
+- id: codegraph
+  config:
+    indexTimeoutMs: 1800000
+    indexForce: true
+    autoIndex: true
+```
 
-- `pnpm build` 通过；`pnpm typecheck`（含 client lint）通过。
-- `pnpm test`：28 个文件、536 个测试全部通过。
-- 真实 CLI 探测（codegraph 1.6.7、无默认项目、`CODEGRAPH_NO_DAEMON=1`）：上游 `tools/list` 只有 `codegraph_explore`，`required` 为 `["query","projectPath"]`，server instructions 长度 1147；说明桥接层只复制工具定义，不能算完整复制了上下文。
-- 读上游源码确认 `CODEGRAPH_NO_DAEMON` 的 direct 模式仍启用文件 watcher；没有做真实分支切换验证。
+- 旧的 `mcpScope` / `followSession` / `maxMcpProcesses` / `idleRecycleMinutes` / `autoReindex` 键已删除并被忽略（不阻断加载）。
+- 超时命中时卡片报错会直接点名对应配置项（`cliTimeoutMs` / `indexTimeoutMs`）。
 
-**未验证与已知缺口（下一位先看这里）**
+## 系统提示词
 
-- **没有真实 DSH 宿主的 bridge 端到端结果**：root 工具是否真对所有会话可见、真实上游自动重连后 proxy 是否仍工作、`managed ↔ bridge` 切换时序、卸载后子进程是否收净，都还没测。现有 `scripts/verify-codegraph-*.mjs` 是旧模式的 harness，bridge 版尚未编写。
-- 上游 MCP server instructions 尚未复制到 host root；目前只改工具 schema 与工具描述（`projectPath` 必填）。
-- 此前实测：上游持有项目 writer lock 时 `codegraph index` 会因 writer lock 失败，`codegraph sync` 可以成功。后续自动化必须以这个实测为准，并继续复用维护窗口。
-- 没有自动 `init --yes --local-only`、版本 / 索引格式过期时的自动全量重建、每个 checkout 的 Git HEAD watcher，也没有 DSH worktree 清理触发点。未索引的显式 `projectPath` 目前不会自动建索引，需要先用卡片或 CLI `init` / `index`。
-- 阶段 2 开工前需要先定：自动 init 只对 Git 项目 / worktree，还是对任意显式目录也做（当前建议 Git-only，非 Git 目录先要求确认）。另外，此前调研到上游 codegraph 在 worktree 边界上有已知问题（issue #1236 / #3243 / #3561 / #3662；其找根逻辑不识别 worktree 边界），阶段 3 需要复验。
-- `init` 没有走 bridge 维护窗口；如果上游已在某项目上持有 writer lock，`init` 的并发安全性要在阶段 2 重新确认。
+安装且插件启用后最多注入两段 systemPrompt（合计约 220 token）；bridge ready 时还会把上游 server instructions 复制为 `mcp:codegraph` section（见「MCP 桥接」）。
 
-**后续阶段（2026-12-20 讨论版本，尚未实现）**
+- `plugin:dsh-codegraph`（order 150，≤70 字符）：公告段——只说明本机装有 dsh-codegraph，用户提到代码图谱/索引/调用链时引导其打开 设置 → 插件配置 → Codegraph 卡片；不列卡片按钮。
+- `plugin:dsh-codegraph:usage`（order 151，≤600 字符，CODEGRAPH_START 区块）：CodeGraph 使用指引——仓库根有 `.codegraph/` 索引库（CLI 自己的 `~/.codegraph` 安装目录不算）时优先于 grep/read 使用：MCP 入口 `mcp__codegraph__codegraph_explore`（被问及 `projectPath` 时传绝对路径）；shell 兜底 `${command} explore "<symbols or question>"`，`--path <dir>` 换项目；没有 `.codegraph/` 就用常规搜索，不要替用户运行 `codegraph init`。
 
-1. **阶段 1.5（进入阶段 2 前的门）**：补真实 DSH 宿主 smoke（临时 profile 下 root 工具可见、真实自动重连、从现有模式切到 bridge 再切回、卸载后无孤儿进程）；补 server instructions 复制；决定并实现启动失败的有界重试；确认 3 秒同名冲突检测在真宿主中的行为。
-2. **阶段 2（索引自动化）**：显式 `projectPath` 指向未索引 Git 项目 / worktree 时自动 `init --yes --local-only`；版本 / 索引格式 / 提取器过期时自动全量 `index`；自动维护与手动维护共用串行窗口；补失败提示与重复 init / rebuild 的防抖；分支切换后的增量 sync 继续交给上游 watcher。验收：新 clone / worktree 首次合法调用可用；切换分支后索引最新；维护时模型看不到工具消失，也不出现 writer lock 报错。
-3. **阶段 3（checkout / worktree 生命周期）**：按 checkout 的 Git HEAD watcher；接入 DSH worktree 清理 / 会话释放，删除 worktree 时回收 `.codegraph` 与对应连接资源；处理多 worktree 的索引解析与隔离。
-4. **阶段 4（收口）**：bridge 变为默认；迁移现有模式设置；删除 `managed` / `per-agent` / `per-workspace` 的代码路径、UI、配置，以及共享连接、`maxMcpProcesses`、idle recycle 等遗留机制；清理本文档中为兼容保留的说明。
+两段门禁：
 
-**迁移到新目录 / 开新会话**
+1. **启用与开关**：`enabled=false` 时两段都不存在。公告段要求 `enabled && announceToAgent`；usage 段要求 `enabled && usageGuidance` 且通过下面两道门禁。开关通过 `POST /settings` 写 settings（即时增删 section），也可用安装级配置 `announceToAgent: false` / `usageGuidance: false` 关闭。
+2. **CLI 可用（仅 usage 段）**：挂载时探测 `<command> --version`，未落地或失败时 usage 不注入；公告段不受它影响。`POST /reprobe` 或卡片「重新探测」会重跑探测并即时刷新两段。
+3. **bridge ready（仅 usage 段）**：只有 bridge `state === 'ready'`（root 代理工具已注册）时才注入 usage；`starting` / `restarting` / `failed` / `stopped` 或迁移阻断都会撤销 usage 段。**不再看 `defaultPath`、索引状态或会话**——bridge 调用必须显式传 `projectPath`，不存在「当前项目」。
+4. 公告段不要求 CLI 或 bridge，只宣告插件卡片存在；`mcpIntegration=false` 时公告段仍照常按 `announceToAgent` 注入。
 
-- 本仓库已从 `dsh-plugin-kit` monorepo 抽取为独立单包仓库（仓库根即 `@hyzyn/dsh-codegraph`，`packages/codegraph` 的提交历史保留）；迁移只需复制本仓库根目录（含 `.git`）。
-- 新目录里先确认 `git status` 干净，再 `pnpm install`（若 `node_modules` 不能随迁移复用），然后重跑上面的构建 / 类型检查 / 测试命令。
-- 新会话继续开发时，不要改用户的 DSH profile 或自动把默认切到 bridge；真实宿主测试使用隔离的 DSH home / 临时 profile，并继续保留旧模式和默认值，直到阶段 4。
+## 项目列表与汇总
+
+`defaultPath` 只表示 **GUI 当前项目**，用于项目列表/汇总默认选择与 REST 路由的缺省 `path`，不参与任何 MCP 路径。
+
+- `GET /default-path` 返回 GUI 当前项目（`defaultPath` / `effectivePath`）、索引状态、CLI 探测、`command`、`autoIndex`、`indexMaintenance`、三个开关、`bridge`、`mcpTools`、`migration` 与可选 `blockedReason`；会等待首次迁移完成，但不等待 bridge 启动或 env 就绪。若当前项目已索引会按门禁装配 checkout watcher。
+- `POST /default-path` 只读取 `path`（trim 后非空且必须是已存在目录；允许未索引目录；其它键忽略），更新 settings 的 `defaultPath` 与 GUI 当前项目内存值；**不触发迁移、不启停 bridge、不装配/撤销生命周期**。响应包含 `persisted` 与当前最小状态（不含 `cliAvailable` / `cliProbeAt` / `indexMaintenance` / `autoIndex` / `command`，需要完整元信息请再 `GET /default-path`）。
+- `GET /projects` 与 `GET /summary/list` 返回相同形状 `{ ok, projects, indexedCount, effectivePath, defaultPath }`；候选来自宿主工作区、活跃会话目录与插件观察到的路径（含 GUI 当前项目，`via` 标为「GUI 当前项目」），每次现算索引状态，monorepo 子目录归并到索引根。刻意不读 `~/.dsh/sessions/`（DSH 内部存储格式，改格式即静默失效），不运行 CLI 探测；`effectivePath` / `defaultPath` 永远只是 GUI 当前项目。`/summary/list` 用于汇总左栏，每条带目录名 `name`。
+- 项目汇总右栏页签：概览、结构、功能（下钻的功能树）、构成、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；同步与重建可取消）。功能归类全部是写死在 `client-src/pure.js` 的规则（特征文件 + 目录 + 文件名，见 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型；第三方库、测试、一次性脚本、备份与临时目录、构建产物与静态资源默认折叠且不计入功能统计；模块类型看特征文件而不是目录名，漏归类的文件不会被藏起来，模块卡片上直接写「未归类 N」。项目描述是面板里唯一的 AI 内容（`summaryAi`，默认开），手改后不再被自动校准覆盖。
 
 ## CLI 面
 
 卡片覆盖 `status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index` / `init`，并补齐：
 
-- **`explore`**（与 MCP 的 `codegraph_explore` 同输出）、**`context`**（为一个**任务**组装上下文，与 explore 面向「区域」相对）、**`files`**（索引里的文件结构：语言 / 符号数 / 大小）。explore / context 的上限旋钮（`--max-files` / `--max-nodes`）在卡片与汇总面板上都能直接调，留空 = 用 CLI 默认。
-- **`uninit`**：删除 `.codegraph/`（与 `init` 反向，本卡片第二个破坏性动作，两步确认）。**必须带 `-f`**：不带时 CLI 问 `Continue? (y/N)`，而运行器没有 TTY、读到 EOF 就中止且不删除。
-- **`telemetry`**：只读转达上游匿名用量统计状态；**刻意不给开关**（那是用户的全局偏好，由 CLI 自己的 `telemetry on|off` 管）。
-- **查询参数面板**：`query -k/--kind`（类型过滤）、`callers|callees -l/--limit`（CLI 默认 20，会截断大符号）。
-
-`kind` 用**自由文本**而不是下拉枚举：上游加新 kind 时插件不必跟着改，填错 CLI 自己回空结果。
-
-## 项目列表（一键切换）
-
-一台 codegraph MCP 服务器同一时刻只挂一个项目，所以「换项目」是高频动作：`GET /projects` + 卡片上一排胶囊按钮解决它。
-候选**只用界内的数据源**：宿主 `sessions.list()` 的活跃会话 `header.cwd` + 插件观察到的路径（`/follow` 上报、查过 `/status` 的目录、当前默认项目）；**刻意不读 `~/.dsh/sessions/`**（那是 DSH 的内部存储格式，改格式即静默失效）。每个候选现算 `locateIndex`：只有**真索引**才可切换，未索引的列出但**禁用**；按「最近见过」排序、容量 50 条，切换复用「设为默认项目」链路（持久化 `defaultPath` → 关闭跟随 → 热切换 MCP）。
+- **`explore`**（与 MCP 的 `codegraph_explore` 同输出）、**`context`**（为一个任务组装上下文）、**`files`**（索引里的文件结构：语言 / 符号数 / 大小）。explore / context 的上限旋钮（`--max-files` / `--max-nodes`）在卡片与汇总面板上都能直接调，留空用 CLI 默认。
+- **`uninit`**：删除 `.codegraph/`（与 `init` 反向，本卡片第二个破坏性动作，两步确认）。必须带 `-f`：不带时 CLI 会问 `Continue? (y/N)`，而运行器没有 TTY、读到 EOF 就中止且不删除。
+- **`telemetry`**：只读转达上游匿名用量统计状态；刻意不给开关（那是用户的全局偏好，由 CLI 自己的 `telemetry on|off` 管）。
+- **查询参数面板**：`query -k/--kind`（类型过滤）、`callers|callees -l/--limit`（CLI 默认 20，会截断大符号）。`kind` 用自由文本而不是下拉枚举：上游加新 kind 时插件不必跟着改，填错 CLI 自己回空结果。
+- `init` 参数为 `init --yes --local-only -- <path>`（CLI >= 1.6.3）：`--yes` 跳过交互、`--local-only` 只写 `.codegraph/{codegraph.db,.gitignore}`（CLI 1.6.7 实测 `.gitignore` 内容为单行 `*`，不包含 `!.gitignore`），不碰任何源文件也不改项目根的 `.gitignore`，工作树保持干净；**不带 `-f` / `--force`**（CLI 用它兜住家目录 / 文件系统根这类误伤，插件不替用户绕过），不支持这组旗标的旧 CLI 会直接失败并回报原始 stderr。`index` 不会替你初始化：未初始化的目录跑 `index` / `sync` 会报 `CodeGraph not initialized in <path>` 与 `Run "codegraph init" first`，故卡片的「初始化索引」按钮走 `init`。`init` / `index` 会触发 CLI 自己的匿名用量统计（`codegraph telemetry off` 或 `CODEGRAPH_TELEMETRY=0` 可关），插件不改该偏好。
 
 ## API
+
+所有路由都挂在 `/api/dsh-codegraph` 前缀下、精确匹配；成功响应含 `ok: true`，错误响应至少含 `error: string`（部分 CLI 失败还带 `ok: false` 与 `path`），以 HTTP 状态码为准。所有 CLI 查询/维护路由的 `path` 省略时使用 GUI 当前项目（`defaultPath`），该默认只用于 CLI 与卡片展示，绝不作为 MCP 路径。
 
 | 路由 | 方法 | 说明 |
 | --- | --- | --- |
 | `/api/dsh-codegraph/status?path=` | GET | 索引状态（JSON） |
 | `/api/dsh-codegraph/query?q=&path=&limit=` | GET | 搜索符号 |
-| `/api/dsh-codegraph/callers?symbol=&path=` | GET | 查调用者 |
-| `/api/dsh-codegraph/callees?symbol=&path=` | GET | 查被调用者 |
+| `/api/dsh-codegraph/callers?symbol=&path=` | GET | 查调用者（`limit` 可选） |
+| `/api/dsh-codegraph/callees?symbol=&path=` | GET | 查被调用者（`limit` 可选） |
 | `/api/dsh-codegraph/impact?symbol=&path=&depth=` | GET | 查影响面 |
 | `/api/dsh-codegraph/node?name=&path=` | GET | 查符号/文件详情 |
-| `/api/dsh-codegraph/sync` | POST | 增量同步 `{ path }` |
-| `/api/dsh-codegraph/index` | POST | 全量重建 `{ path }`（要求项目**已经初始化过**，见下） |
-| `/api/dsh-codegraph/init` | POST | 在**未初始化**的目录跑一次 `codegraph init`（建 `.codegraph/` + 首次索引），成功后重算 MCP 托管行；已索引目录回 409 |
-| `/api/dsh-codegraph/default-path` | GET | 绑定路径 `defaultPath` + 生效路径 `effectivePath` + `sessionPath` + `followSession` + 提示词开关 + `cliAvailable` / `cliProbeError` / `cliProbeAt` + MCP 托管状态 `mcp` + **`mcpTools`**（`{ tools, reason, nextStep? }`：这个会话到底有没有 `mcp__codegraph__*`——托管行在 ≠ 工具在，空占位 `- insert: []` 时给原因与下一步）（`indexState` 针对**生效路径**） |
-| `/api/dsh-codegraph/follow` | POST | 上报活动会话目录 `{ path }`（空 = 无活动会话）；宿主据此对齐托管行 cwd，非索引目录自动回落 |
-| `/api/dsh-codegraph/settings` | POST | 写开关 `{ announceToAgent?, usageGuidance?, mcpIntegration?, followSession? }`（布尔）与 `{ mcpScope? }`（`'managed'` / `'per-agent'` / `'per-workspace'` / `'bridge'`，非法值 400），即时生效 |
-| `/api/dsh-codegraph/default-path` | POST | 设为默认项目 `{ path }`（需 `.codegraph/` 里有索引库），同步热切换 MCP |
-| `/api/dsh-codegraph/reprobe` | POST | 重跑一次 `<command> --version` 探测，回 `{ cliAvailable, cliProbeError, cliProbeAt }` 并同步 systemPrompt 门禁 |
+| `/api/dsh-codegraph/sync` | POST | 增量同步 `{ path }`；走桥接维护窗口，与自动维护和 `/init` / `/index` / `/uninit` 串行 |
+| `/api/dsh-codegraph/index` | POST | 全量重建 `{ path }`；要求项目已初始化；走桥接维护窗口并清对应 root 的自动维护冷却；按 `indexForce` 决定是否 `--force` |
+| `/api/dsh-codegraph/init` | POST | 在未初始化目录跑 `codegraph init --yes --local-only -- <path>`；走桥接维护窗口并清冷却；已索引目录（或其祖先已有索引）回 409 |
+| `/api/dsh-codegraph/default-path` | GET | GUI 当前项目与元信息：`defaultPath` / `effectivePath` / `indexed` / `indexState` / `cliAvailable` / `cliProbeError` / `cliProbeAt` / `command` / `autoIndex` / `indexMaintenance` / `announceToAgent` / `usageGuidance` / `mcpIntegration` / `bridge` / `mcpTools` / `migration` / 可选 `blockedReason`；等待首次迁移，不等待 bridge 启动 |
+| `/api/dsh-codegraph/default-path` | POST | 仅切换 GUI 当前项目 `{ path }`（已存在目录，允许未索引；其它键忽略）；不迁移、不启停 bridge；回 `defaultPath` / `effectivePath` / `indexed` / `indexState` / `persisted` / 三开关 / `bridge` / `mcpTools` / `migration`（首次迁移尚未完成时可省略）/ 可选 `blockedReason` |
+| `/api/dsh-codegraph/settings` | POST | 白名单仅 `announceToAgent` / `usageGuidance` / `mcpIntegration`（布尔）；其它键（含旧字段、`defaultPath`、`enabled`）400；成功后刷新 prompt 并走统一 bridge 刷新、等待本轮 sync；回三开关、GUI 当前项目、CLI 探测、`command`、`bridge`、`mcpTools`、`migration`、可选 `blockedReason` |
+| `/api/dsh-codegraph/reprobe` | POST | 重跑一次 `<command> --version` 探测，回 `{ cliAvailable, cliProbeError, cliProbeAt, command }` 并同步 systemPrompt 门禁 |
 | `/api/dsh-codegraph/files` | GET | 文件结构 `{ path, files, raw }`（`codegraph files --json`）；旋钮 `filter` / `pattern` / `maxDepth` |
 | `/api/dsh-codegraph/explore` | GET | 探索 `{ path, query, output }`（`codegraph explore`，与 MCP 的 `codegraph_explore` 同输出，markdown）；旋钮 `maxFiles` |
 | `/api/dsh-codegraph/context` | GET | 任务上下文 `{ path, task, output }`（`codegraph context`，markdown）；旋钮 `maxNodes` |
-| `/api/dsh-codegraph/uninit` | POST | **删除 `.codegraph/`** `{ path }`（`codegraph uninit -f`）；未索引目录回 409；撤销的是索引所在的**根** |
+| `/api/dsh-codegraph/uninit` | POST | **删除 `.codegraph/`** `{ path }`（`codegraph uninit -f`）；走桥接维护窗口；未索引目录回 409；撤销的是索引所在的**根** |
 | `/api/dsh-codegraph/telemetry` | GET | 只读转达上游匿名用量统计状态 `{ enabled, output }` |
-| `/api/dsh-codegraph/projects` | GET | 已见项目列表 `{ projects, indexedCount, effectivePath }`——候选来自活跃会话与插件观察到的 cwd（`/follow` 上报、查过 status 的路径、默认项目），每条现算索引态；monorepo 子目录归并到索引根 |
-| `/api/dsh-codegraph/agents` | GET | scoped MCP 挂载台账 `{ mode, requested, effective, reason, fallback, mounted, live, connections, agents }`——每个 agent 挂没挂上、挂在哪个索引根、没挂的原因，以及实际活跃连接数（只读） |
-| `/api/dsh-codegraph/unlock` | POST | 清挡住索引的陈旧锁 `{ path }`（`codegraph unlock`，幂等：没锁时 exit 0） |
-| `/api/dsh-codegraph/cancel` | POST | 取消进行中的 CLI 调用 `{ path? }`（合法 JSON body：`{}` = 全部；畸形 body 回 400，不会升级成「取消全部」）；关标签页的断连也会自动中止对应调用 |
-| `/api/dsh-codegraph/diagnose` | GET | 收集诊断包 `{ path?, report }`：`report` 是一段纯文本，含版本/平台、CLI 探测实测原文、索引状态、托管行与**脱敏后**的补丁区块原文、`~/.codegraph` 的 daemon 登记与日志尾、最近一次 CLI 失败、以及采纳率 |
-| `/api/dsh-codegraph/metrics` | GET | 采纳率 `{ path? }`：不带 `path` 回全部项目 `{ summaries, since }`；带 `path` 回该项目 `{ project, summary, text, since }` |
+| `/api/dsh-codegraph/projects` | GET | 项目候选 `{ projects, indexedCount, effectivePath, defaultPath }`；含宿主工作区、活跃会话、观察到的路径与 GUI 当前项目；每条现算索引态 |
+| `/api/dsh-codegraph/summary/list` | GET | 项目汇总左栏候选，响应形状与 `/projects` 相同（每条另带 `name`） |
+| `/api/dsh-codegraph/summary/visibility` | POST | 项目显示/隐藏 `{ path, hidden }` |
+| `/api/dsh-codegraph/summary/rename` | POST | 项目自定义显示名 `{ path, name }`（≤60 字符；空串恢复目录名） |
+| `/api/dsh-codegraph/summary/describe` | POST | 手写项目描述 `{ path, text }`（≤500 字符；空串交回自动校准） |
+| `/api/dsh-codegraph/summary/generate` | POST | 手动重新生成项目描述 `{ path }` |
+| `/api/dsh-codegraph/unlock` | POST | 清遮挡索引的陈旧锁 `{ path }`（`codegraph unlock`，没锁时 exit 0） |
+| `/api/dsh-codegraph/cancel` | POST | 取消进行中的 CLI 调用 `{ path? }`（`{}` = 全部；畸形 body 回 400，不会升级为全部）；关标签页断连也会自动中止对应调用 |
+| `/api/dsh-codegraph/diagnose` | GET | 诊断包 `{ path?, report, bridge, migration, blockedReason?, autoIndex, indexMaintenance }`；默认目标为 GUI 当前项目，等待首次迁移，CLI 尚未探测时补一次探测 |
+| `/api/dsh-codegraph/metrics` | GET | 采纳率 `{ path? }`：不带 `path` 回 `{ summaries, grouped, since }`；带 `path` 回 `{ project, summary, text, since }` |
 
-`mcp` 是**盘上快照**（不推测下次写入）：`mode` / `cwd` / `disabled` / `indexed` / `cwdExists` + `note`。托管行为空的两种已知空态由 `note` 自证——空占位 `- insert: []` 且默认项目未索引时是「没有已索引的默认项目…设为默认项目后会自动写入」，scoped / bridge 模式生效时是「托管行已挂起（工具按 agent / 工作区 / 单例桥接提供）」；真有行在托管时不写 `note`（卡片上 cwd / disabled 已经说清状态，不让它每刷一次重复一遍）。
+**bridge / mcpTools / migration 响应形状**
 
-所有路由的准入 = 本机回环围栏 ∪ 非本机宿主会话（反代 / `--trusted-host` 凭 DSH 会话放行：未登录 401、外部 Host 403）；旧宿主没有 `connection` 服务时退回 loopback-only。`reprobe` 只认 POST：它会真的起一个子进程，不该由 GET 顺带触发。`diagnose` 只认 GET（只读），但它可能补跑一次探测，所以不会在写路径上被顺手调用。
+- `bridge`：`{ state, tools, registeredTools, neutralCwd?, error?, startedAt? }`；`state` 为 `stopped` / `starting` / `ready` / `restarting` / `stopping` / `failed`，`tools` 是上游工具原名列表，`registeredTools` 是实际注册的 root 代理工具数。
+- `mcpTools`：`{ tools, reason, nextStep? }`，`tools` 是会话可用的 `mcp__codegraph__*` 工具数（阻断/关闭时为 0），`reason` 可直接渲染，`nextStep` 是下一步建议。判定优先级：`enabled=false` → `mcpIntegration=false` → `blockedReason` → `bridge.state` / `registeredTools`；bridge ready 但未注册工具时报告「上游未暴露任何代理工具」，不写死工具数。
+- `migration`（`MigrationSummary`）：`{ status, changed, patchFile, homeLayerFile?, files, externalRow?, error?, warnings }`；`status` 为 `clean` / `migrated` / `external-row` / `parse-error` / `write-error`（`/diagnose` 在迁移尚未执行时返回 `null`）。`files[]` 含每个处理目标的 `file` / `role`（`profile` | `home`）/ `exists` / `changed` / `ownBlocksRemoved` / `ownBlockLinesRemoved` / `dshMcpBlocks` / `codegraphRows` / `disabledRows` / `alreadyDisabledRows`。`blockedReason` 只在三类阻断时出现：`external-row`（`补丁文件存在区块外的手工 codegraph 行：…`）、`parse-error`（`解析补丁文件失败：…`）、`write-error`（`迁移旧托管行写入失败：…`）。
 
-诊断包的脱敏口径（`diagnose`）：`~/.dsh/cordis.patch.yml` 是所有 MCP 服务器共用的文件，别家的行里可能有 `headers` / `env` 这类凭据，所以**只摘 codegraph 相关的两个区块**（本插件区块 + dsh-mcp 卡片区块），并按**键名**处理——`id` / `name` / `serverName` / `transport` / `command` / `args` / `cwd` / `disabled` 留值（这些正是排查要看的东西），其余键一律 `<redacted>`，且 `headers:` / `env:` 这类敏感键会污染整棵子树（连 `authorization:` 的值一起抹掉，但键名保留）。新增字段默认脱敏（fail-closed）。
+**语义与约束**
+
+- **准入**：所有路由经 `admitRoute`（本机回环围栏 ∪ 非本机宿主鉴权；未登录 401、外部 Host 403；旧宿主没有 `connection` 服务时退回 loopback-only）与 `guard`（方法检查）。`/reprobe` 只认 POST，`/diagnose` 只认 GET（只读，但可能补跑一次探测）。
+- **POST body**：畸形 / 超限（>512KB）/ 空 / 非对象 body 一律 400，不会被当成「没指定路径」而在 GUI 当前项目上执行写操作。
+- **参数校验**：查询/状态路由要求路径真实存在且是目录（否则 400）；`--limit` / `--depth` 只收正整数（`limit` 上限 10000，`depth` 上限由 CLI 钳到 10）；`/init` 对索引已存在（含祖先已有索引）的目录回 409。
+- **`/diagnose` 报告**：纯文本，含插件/运行环境、`command` 与 CLI 探测原文、超时、诊断目标与索引状态、GUI 当前项目、插件启用与 MCP 集成、MCP bridge（state / registeredTools / tools / neutralCwd / startedAt / error）、阻断原因、迁移结果（status / changed / error / 外部手工行 / 各文件摘要 / 警告）、脱敏的补丁区块摘录（只摘 codegraph 相关的自有区块与 dsh-mcp 区块；按**键名**脱敏：`id` / `name` / `serverName` / `transport` / `command` / `args` / `cwd` / `disabled` / `enabled` 留值，其余 `<redacted>`，`headers` / `env` 等敏感键污染整棵子树，新增字段默认脱敏）、`~/.codegraph` 安装目录与 daemon、自动索引维护、最近一次 CLI 失败、以及采纳率。已删除旧托管行生效路径、模式、follow/会话上报段。
+- **重试**：没有单独的 bridge 重试路由；重新保存三开关（`POST /settings`）走一轮统一刷新，或重载插件。迁移被阻断时先修正补丁文件，再重新保存设置重试。
+- **已删除的旧路由与字段**：旧版 API 前缀下的 `/follow`、`/agents`、`/summary/processes`、`/summary/processes/close` 已删除（404/405）；旧响应字段 `mcpScope`、`effectiveMcpScope`、`mcpScopeReason`、`followSession`、`sessionPath`、`mcpOnDemand`、`maxMcpProcesses`、`idleRecycleMinutes`、`recommendedMaxMcpProcesses`、`host*`、`mcp` / `mcpRow` 等托管行快照与 agent/进程列表已移除。
 
 ## 采纳率仪表
 
@@ -180,152 +198,51 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 - **数据来源**：宿主既有的 `session/event` 事件流（只数 `tool/call`，与 `dsh-agent-instructions` / `dsh-acp` 同一个公开订阅面）。不数 `tool/result`——采纳率问的是「模型想不想用」，失败了也是想用（那是另一个问题，由诊断包回答）。
 - **分子/分母（窄口径是主口径）**：命中 `mcp__codegraph__*`；**窄口径**分母是「发现类」调用（`grep` / `glob` / `search` / `find` / `list_dir`），**宽口径**还含 `read` / `view` / `open`。两个都报：`read` 多半是「打开已知道要改的文件」，而 codegraph 替代的是「找东西」——把 `read` 算进主口径会把数字永久压在个位数。
 - **`bash` / 媒体 / 网络类不计入分母**：跑测试、装依赖、git 与代码探索无关；`read_image` / `read_pdf` / `web_search` 同理。**实测数字、两个口径的取舍与对路线图的影响见 [docs/adoption-audit.md](./docs/adoption-audit.md)**。
-- **分母为 0 显示「还没有探索类调用」而不是 0%**（「一次都没探索」与「探索了但全用 grep」是两回事）；**项目键 = 索引根**（`resolveIndexedRoot`，与托管行 cwd、注入门禁同一口径），所以同一仓库的多个会话归并成一条。未索引项目也会记，但文案标明「这个数字不代表提示词效果」，`/metrics` 另给 `grouped.indexed` / `grouped.unindexed` 合计。
+- **分母为 0 显示「还没有探索类调用」而不是 0%**（「一次都没探索」与「探索了但全用 grep」是两回事）；**项目键 = 索引根**（`resolveIndexedRoot`，与索引解析、诊断同一口径），同一仓库的多个会话归并成一条。未索引项目也会记，但文案标明「这个数字不代表提示词效果」，`/metrics` 另给 `grouped.indexed` / `grouped.unindexed` 合计。
 - **只在内存里，宿主重启即归零**，`since` 如实给出起点（观测值，不是审计日志；落盘会把工具名与项目路径长期留在磁盘上）。同一份数据也进诊断包（`/diagnose`）：报告「codegraph 好像没效果」时，第一个要分清的就是「模型根本没用」还是「用了但结果不对」。
-
-请求语义（v0.4.2 起）：
-
-- **POST 路由对畸形 / 超限 / 非对象的 body 一律 400**——不会把「请求体没读出来」当成「没指定路径」而在默认项目上执行写操作。`/cancel` 也在这道门禁内：`{}`（合法 JSON、未指定 path）才是「取消全部」，畸形 body 不会顺带把别的项目正在跑的索引杀掉。
-- **路径必须真实存在且是目录**：`status` / `query` / `callers` / `callees` / `impact` / `node` 对不存在的路径回 400（CLI 对不存在的路径会 exit 0 + 空结果，静默得像「没有匹配」）；`--limit` / `--depth` 只收正整数（`limit` 上限 10000，`depth` 的上限由 CLI 自己钳到 10）。
-- **祖先口径**：`/default-path` 的 POST 在 monorepo 子目录上会绑定**索引所在的仓库根**；对子目录调 `/init` 回 409（祖先已有索引，避免建出嵌套索引）；`/follow` 拒绝不存在目录的路径上报。
 
 ## 兼容性（DSH / codegraph CLI）
 
-- **DSH**：支持二十二档——`0.1.7-rc.2`、`0.2.0-rc.1`、`0.2.0-rc.2`、`0.2.1-alpha.1`、`0.2.1-alpha.2`、`0.2.1-alpha.5`、`0.2.1-rc.1`、`0.2.1-rc.2`、`0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.3`、`0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3`、`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4`。其中 **`0.2.1-alpha.5` 与 `0.2.2-alpha.3` 是仅有的两档「带着真实宿主行为变化、且落在本仓使用面上」**（前者：判定器字段名、`engines.dsh` 的读法、凭据层级、macOS picker 四处；后者：**移除一个主题令牌**，三处侧栏 hover 已随档适配），`0.2.0-rc.1` 则是唯一需要补**范围边界**的那档；其余各档要么零差异、要么只是范围覆盖问题（`0.2.2-rc.5` 是最新一档：17963 个文件逐字节/归一化比对后，本仓 import 的宿主包 `lib/`、`dsh` CLI 的 `lib/`、槽目录、官方 bundle 清单与主题令牌 450 条全部相同；真实改动集中在**网页搜索的 provider 选择**（`dsh-web` 的 `WebSearchRequest` 多一个可选 `llmProvider`），而本仓对 `ctx.web` / `searchProvider` 全仓零引用，同样属**引用面零差异**；`0.2.2-rc.4` 则是本仓 import 的宿主包 `lib/` 逐字节相同、主题令牌 450 → 450 无需重建，唯一真实改动（`dsh-llm` 新增 `CONTENT_REFUSED` 错误码）落在本仓零导入的包上，也是**引用面零差异**；`0.2.2-rc.3` 则是本仓 import 的宿主包 `lib/` 逐字节相同、主题令牌 450 → 450 无需重建、新增的两条客户端槽本仓零注册，同样**零差异**；`0.2.2-rc.2` 则是宿主 API 面零改动但主题令牌 +36 的那档；`0.2.2-rc.1` 是逐文件比对的零差异）。
-  - **逐档证据不在这里**：每档的验证方式、实测记录、API 面比对与「未跑」清单在 [ROADMAP § 已完成](./ROADMAP.md#已完成042-之后的工作树) 的「host cohort 逐档实测证据」——README 只留声明；同一事实两处全文是债（[docs/conventions.md](../../docs/conventions.md#文档分层)）。
-  - **`0.1.6-alpha.2` / `0.1.5-rc.2` / `0.1.0-rc.7`（历史基线，已不支持）**：那些档位的 `settings` 服务还是旧的 `register(ns, schema)` API，0.1.7 线已换成 `SettingsForms`；本包 `peerDependencies` 下限 `^0.1.7-rc.2` 也会让新宿主拒绝加载到旧宿主上。旧档位的证据保留在 git 历史里，仅作参考。
-  - `package.json` 声明 `peerDependencies: { "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4" }`（`peerDependenciesMeta` 标 `optional`，只压 pnpm 的 unmet-peer 噪音）。DSH 0.1.7-rc.1 起**安装前**与**启动时**都据此判定：不兼容时安装抛 `incompatible-version`、启动时该行整行 `disabled`（bundle 则整包 skip）。同时保留 `dsh.engines.dsh: ">=0.1.7-rc.2"` 作为**市场展示位**（宿主不读它；市场解析器只认单段，所以写最低档），peer 覆盖的最低档需与 `dsh.engines.dsh` 保持一致。
-  - **为什么用 peer 而不是 `engines.dsh`**：`dsh-app-boot` 只遍历 `peerDependencies` 里名为 `@deepseek-ai/dsh` 或以 `@deepseek-ai/dsh-` 开头的项，用 `semver.satisfies(runtime, range, { includePrerelease: true })` 判定。`engines.dsh` 仍然声明——宿主不读它，但插件市场 / 社区条目按它展示兼容性（解析器只认 `>=X.Y.Z[-预发布]`，写 `||` 会被判「无法验证」而 fail-closed），且与 peer 覆盖的最低档一致。
-  - **为什么范围是多段**：预发布参与匹配，`^0.1.7-rc.2` = `>=0.1.7-rc.2 <0.2.0-0`——单段会把整条 0.2 线判死；后续段把适配过的档位逐档显式写出（本仓规则是「适配到哪一档就把哪一档写进范围，并留下实测证据」，`RELEASING.md` 的加档规则据此写明「零差异不是显式化的定义、只是常态」）。第十二段 `^0.2.2-alpha.3` 已被 `^0.2.1-rc.5` 覆盖（显式声明），但**不是零差异**——0.2.2 线首档新增 25 个宿主包、依赖集合 86 → 90，并移除了 `--dsw-specific-sidebar-nav-item-hover`（rss / search 的侧栏 hover 底色在 alpha.3 上会整条失效，三处已改用宿主侧栏自己用的 `--dsw-alias-interactive-bg-hover`；主题令牌快照 403 → 414）。命中任一段即放行，二十二档的 API 面都已逐文件比对。第十八段 `^0.3.0-alpha.1` 是**修边界**（`^0.2.2-rc.5` 展开为 `>=0.2.2-rc.5 <0.3.0-0`，不含它），而且**是一次真换档**：宿主 `dsh-tools` 把 `schemas()` 整个删掉、换成 `getAll()`，本仓 4 处消费已收敛到 `@hyzyn/dsh-kit` 的 `tools-compat` 双名回退（否则只读档工具裁剪 / MCP 按需加载 / 全局搜索的 MCP 通道会**静默失效**，单测还照样全绿）；执行器同时拆成 root registry（`dsh-tool-executor-native` → `dsh-tool-registry-native`）；主题令牌 450 → 453（+3 / 0 删除）、客户端槽 116 → 149（+35 / −2 / 0 改名，本仓注册的 6 条全部存活）；宿主自带的 Node 下限抬到 `^24.22.3 || >=26.13.1`（本仓开发下限仍是 22.19）。逐条证据见 `scripts/check-dsh-peers.mjs` 头部的第十八档条目与 ROADMAP 的同档条目。第十九段 `^0.3.0-rc.1` 是同一 0.3.0 线内的**显式声明、引用面零差异**档：alpha.1 → rc.1 逐文件比对后包集合一致、本仓 import 的宿主包 `lib/` 全部逐字节相同，唯一真实变化是客户端槽 149 → 150（新增 `conversation.session.panel.activity.item.actions`，本仓零注册）与官方 bundle 清单里 `dsh-cua-bundle` 的位置；主题令牌仍是 453，快照只换了版本元数据；第二十段 `^0.3.0-rc.2` 是同一 0.3.0 线内的**显式声明、引用面零差异**档：rc.1 → rc.2 逐文件比对后宿主包集合只少了随 CUA 内置化退休的 `dsh-cua-bundle`，本仓 import 的宿主运行代码 `lib/` 全部逐字节相同（`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` / `dsh-base` 只改文档链接注释，`dsh-app-boot` 仅新增 CUA bundle 迁移且判定器逐字节相同，`dsh-client-ui-theme` 逐字节相同），客户端槽 150 → 151（新增 `plugins.item.control`，本仓注册的 6 条全存活），主题令牌仍是 453，CUA 内置化本仓零引用。第二十一段 `^0.3.0-rc.3` 是同一 0.3.0 线内的**显式声明、引用面零差异**档：rc.2 → rc.3 逐文件比对后宿主包集合一致（389 → 389）、`dsh` 依赖集合 98 → 98、`engines.node` 不变，`cordis` / `cordis-plugin-loader` / `schemastery` / `cosmokit` 等运行时依赖只抬补丁位且代码逐字节相同；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽 151 → 152（仅新增 `app-cast.overlay`，0 删除 / 0 改名，本仓注册的 6 条宿主槽全存活）。真实变化是 CUA（`ui-cua` 在 macOS / Windows 默认开启、内置 `computer-use` 技能默认提供、`app-cast` 覆盖层）、用户提问 / 审批倒计时（`dsh-user-questions` 新增 `watchTimeout` / `holdTimeout`、`autoReject`）与聊天预设（`dsh-tool-registry-native` 新增可选 `allow`、`dsh-working-directory-context` 新增 `required`，chat 预设只保留 `web_search` / `web_fetch` 并省略工作目录提示），本仓对这些接口与预设零引用。`0.3.0-rc.4` 同样是**显式声明、引用面零差异**档——rc.3 → rc.4 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变；378 个 `dsh-*` 宿主包统一从 `0.3.0-rc.3` 升到 `0.3.0-rc.4`，`cordis` / `cordis-plugin-loader` / `cordis-plugin-include` / `cordis-plugin-timer` / `schemastery` / `cosmokit` 保持原位，`cordis-plugin-group` 仅 npm 树（1.2.1）与 pnpm 树（1.2.0）解析差异、源码逐字节相同；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽声明无增删（165 → 165，本仓注册的 6 条宿主槽全存活）。真实 `lib/` 差异仅落在 2 个本仓引用面之外的包：`dsh-tool-bash` 把内置 `bash` 工具 `description` 从执行 / 回放 schema 的必填位移到模型参数包装层（执行与 `presentBashCall` 容忍省略），`dsh-client-ui-tool` 的 `terminal-card-model` 配合按 `meta.cwd` 识别无 description 的一次性 bash；本仓不注册 `bash` 工具、不 import `dsh-client-ui-tool`、不消费 `presentCall` / 工具参数 `required`，零引用，无需改插件代码。要临时放行别的组合，把豁免写进 profile 自己的 `compatibility.json`（`dsh plugin --profile <p> allow-version <pkg@ver> --dsh-version <ver> --accept-risk`），而不是随手往范围里加段——每加一段都必须是实测过、且 API 面比对过的 cohort。第十三段 `^0.2.2-rc.1` 是**零差异的显式声明**：宿主包集合与依赖集合（90 → 90）都不变，本仓 import 的 26 个宿主包、`dsh` CLI 的 `lib/`、槽目录全部逐字节相同，`lib/` 有差异的 4 个客户端包里只有版本串（`cordis` 4.0.6-alpha.2 → 4.1.0、`schemastery` 3.18.6-alpha.2 → 3.19.0 这类预发布转正的包 `lib/` 也逐字节相同）。第十四段 `^0.2.2-rc.2` 同样是**显式声明**（`>=0.2.2-rc.1 <0.3.0-0` 本来就含它），但它**不是零差异**：宿主 API 面确实一处未改——判定器 `plugin-compatibility.ts`、`defineTool`（`core/tools/src/schema.ts`）、`dsh-host-webserver` 的 `src/` 在两档之间 **diff 为空**，工具错误分类只是**纯增量**（新增 `ToolContextUnavailableError` 与审批拒绝的 `ApprovalError` 三元码，`errorInfo()` 的判据一字未动，`throw new Error` 的旧写法照旧被接受）；真正变的是**主题令牌表 414 → 450（+36 / 0 删除 / 0 改名）**，本仓在用的 45 个 `--dsw-*` 全部存活，快照已用 `0.2.2-rc.2` 宿主重新生成。另有一条**行为变化要记着**：`0.2.2-rc.2` 起插件客户端 bundle 加载失败**不再中止宿主启动**（`boot-client.ts` 的 `requiredClientEntryNames` 白名单只含内置包，插件侧降级为一次 `console.warn`），所以「页面能打开」不再能证明插件加载了——验收要看控制台与 `error` / `entryId`。第十五段 `^0.2.2-rc.3` 是**零差异的显式声明**（`>=0.2.2-rc.2 <0.3.0-0` 本来就含它，预发布之间不比大小）：逐文件比对 rc.2（桌面版 `app.asar` 里的 dsh 载荷）与本机 rc.3，**本仓 import 的宿主包 `lib/` 全部逐字节相同**（`cordis` / `dsh-app-boot` 判定器 / `dsh-tools` / `dsh-host-webserver` / `dsh-mcp-client` / `dsh-subprocess` / `dsh-subprocess-local` / `dsh-settings` / `dsh-storage` / `schemastery`）；真正有改动的只有 8 个包的 `src/`，且一处都不落在本仓引用面内——`dsh-client-ui-sidebar` / `-workspace` 的槽面**只增**（新增 `sidebar.session.action`（`hoc`）与 `workspace.picker` Factory + `workspace.picker.directoryFlow`，本仓只注册 `settings.kit.item` / `settings.plugin.item` / `sidebar.right.pane.tab` 三条，两档逐字节相同）、`dsh-client-ui-directory-picker-browse` / `-native` 把选择器补进第三个 directoryFlow 洞、`dsh-cordis-client-runner` 的槽目录同步新增两条（仍 0 删 0 改名）、`dsh-official-bundles` 新增官方 bundle `@deepseek-ai/dsh-deepseek-chat-import`、`dsh-session-log-export` 让不可读附件不再整体失败、`dsh-tool-cordis` 的 API 目录补文档；其余约 36 个 `client-ui-*` 的 `lib/client.js` 差异**只有 CSS Module 类名前缀**（构建期哈希换了种子，归一化后为空）。主题令牌 **450 → 450**，快照**不需要重建**（`--check` 逐字一致）。第十六段 `^0.2.2-rc.4` 是**引用面零差异的显式声明**（`>=0.2.2-rc.3 <0.3.0-0` 本来就含它，预发布之间不比大小）：逐文件比对 rc.3（桌面版 `app.asar` 载荷）与本机 rc.4，本仓 import 的宿主包 `lib/`、槽目录（`dsh-cordis-client-runner`）、`dsh-client-ui-slots` 与官方 bundle 清单全部逐字节相同；真实改动只有三处且都在引用面外——`dsh-llm` 错误码表新增 `CONTENT_REFUSED`（纯增量）与 `dsh-llm-deepseek` 的 `refusal(details)` 分支、`dsh-experimental-liveshare` 多注入一个 `workerNodeModeEnv`、`dsh-experimental-inspector` 的 DevTools 分块换版；其余差异归一化后只剩 CSS Module 类名前缀与 commit 串。主题令牌仍是 **450**。第十七段 `^0.2.2-rc.5` 同样是**引用面零差异的显式声明**（`>=0.2.2-rc.4 <0.3.0-0` 本来就含它，预发布之间不比大小）：两边都用 npm 装（rc.4 装到一次性临时目录、rc.5 取本机全局），各 339 个宿主包且集合完全一致，17963 个文件逐一比对（先归一化版本串、CSS Module 类名哈希与 `dsh-client-modules` 的 commit 串），有实质差异的只有 55 个文件、全在 6 个包的 web 搜索面上：`dsh-web` 的 `WebSearchRequest` 多一个可选 `llmProvider`（未显式配置搜索 provider 时按模型请求的路由选——DeepSeek 路由用旧版 Messages 搜索、其余用 Search API），`dsh-tool-web` / `dsh-web-search-deepseek` / `dsh-web-deepseek-api` / `dsh-client-ui-settings-web-search` 随之改文案与 `searchAutoHint`，`dsh-base/cordis.patch.yml` 删掉写死的 `searchProvider: deepseek-search-api`；`dsh-api-remotes/lib/client.js` 只差一处内嵌的 `sourceLocation` 行号（`152` → `174`），`dsh-tool-cordis` 的 API 目录差的是同一条 `WebSearchRequest` 声明。这些**一处都不在本仓引用面上**：`ctx.web` / `searchProvider` / `fetchProvider` / `dsh-web` 的搜索接缝全仓零引用。
-- **codegraph CLI**：版本矩阵——`1.5.0`（macOS）与 `1.6.0`（Windows / macOS）实测过全链路；用到的子命令是 `status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index`，旗标逐个核对过。`codegraph serve --mcp` 仍可用（顶层 help 不列，`codegraph serve --help` 在），托管行无需改动。升级 CLI 后请重验：`-y` 这类旗标恰好是版本相关的（本插件刻意不带它，见下）。
-- **浏览器半体的 URL 形态**：当前 DSH 走 client-modules 的 combo 路由，单包直链 `/plugins/@hyzyn/dsh-codegraph/client.js` 已不再直接可用；浏览器只用 boot graph（`window.__DSH_BOOT__`）下发的 `/plugins/??<id>/client.js&rev=…`，插件侧无需改动。
-- **操作系统**：Windows / macOS / Linux 都按同一份代码走，CI 已是三平台矩阵（`pnpm build` + `typecheck` + `test`）。
-  - **Windows**：CLI 走 `%COMSPEC% /d /s /c` + cmd 转义（npm / pnpm 全局安装只给 `.cmd` shim，`execFile` 直连会 `ENOENT`）；超时用 `taskkill /pid <pid> /T /F` **连 shim 里的孙进程一起收**（只杀 cmd.exe 的话大仓库 `index` 会继续跑完）；补丁文件重写沿用原文件行尾（CRLF 文件不会被写成混合行尾，重写也不改变行数）。
-  - **`index` 不会替你初始化**：`codegraph index --help` 写着「same result as a fresh init」，但那说的是**全量重建的结果**等同于刚 init 完，不是「index 会初始化」。对没有 `.codegraph/` 的目录，`index` / `sync` 都会直接报 `CodeGraph not initialized in <path>` + `Run "codegraph init" first`。故卡片的「初始化索引」按钮走的是 `init`。
-    - 参数固定为 `init -- <path>`：**不带 `-y`**（那是 CLI 1.6.0 才有的旗标，1.5.0 会 `error: unknown option '-y'`；不带也不会挂起，运行器无 TTY，两版实测都自己取默认值跑完）。**也不带 `-f`**（CLI 用它兜住「家目录 / 文件系统根」这类误伤，不该由插件替用户绕过）。这是本插件**唯一往用户项目里写东西**的动作：只在 `.codegraph/` 下建 `codegraph.db` 与一个自忽略的 `.gitignore`（内容 `*` + `!.gitignore`），**不碰任何源文件、也不改项目根的 `.gitignore`**；`uninit` 可整体撤销。卡片上是两步确认，且**绝不会自动触发**。
-    - `init` / `index` 会触发 codegraph CLI 自己的匿名用量统计（`codegraph telemetry off` 或 `CODEGRAPH_TELEMETRY=0` 可关）。插件不改这个开关——那是用户的偏好。
-  - **PATH**：探测与调用都用插件配置的 `command`（默认 `codegraph`，走 PATH）。从 Dock / 开始菜单这类不继承 shell 环境的入口启动宿主时，PATH 里可能没有 CLI——此时 usage 段不注入（公告段照常）、卡片点不出可用命令。**PATH 在宿主进程启动时读取**，所以两条修法：把 `command` 写成绝对路径（改 profile 补丁触发热重载并重新探测），或从新开的终端重启宿主；改完点卡片上的**重新探测**（`POST /reprobe`）即可就地确认，卡片会把探测失败的**实测原文**（`spawn codegraph ENOENT`、非零退出的 stderr、超时）显示出来，用来区分「没装 / 装错 / 命令不在 PATH」。
-    - 中文（及其它非 UTF-8 代码页）Windows 上 stderr 按控制台代码页输出；插件用 `@hyzyn/dsh-kit` 的容错解码器（UTF-8 优先，遇非法字节整体回落代码页）解，卡片上的报错是中文原文而不是 `���`。
-    - **MCP 行**：`dsh-mcp-client` 用官方 SDK 的 `StdioClientTransport`（SDK 依赖 `cross-spawn`），Windows 上 `.cmd` shim 由它自己解析，托管行无需平台分支。上游 CLI 本身三平台 × x64/arm64 官方支持（自带 Node 运行时）；本插件侧的索引判定只看 `.codegraph/` 下的 `*.db`，不写死库文件名。
-
-## 开发
-
-```bash
-pnpm build
-pnpm typecheck
-pnpm test                                   # 全量 vitest（test/**/*.test.ts）
-node scripts/preview-card.mjs               # 卡片预览 HTML → .preview/（--png 需普通终端）
-node scripts/verify-codegraph-indexforce.mjs --profile test --port 3086    # 真机：indexForce 真的带 --force
-node scripts/verify-codegraph-host-contract.mjs --profile test --port 3087 # 真机：宿主契约全绿（项数以输出为准）
-#   旧宿主需加 --dsh-bin / --runtime-store；DSH 要写 ~/.dsh/profiles/…，沙箱只读时会被 EPERM 拦住
-```
-
-### per-agent 的三层验收
-
-三层各测一件事，**缺一层就有一个真问题测不到**：
-
-| 脚本 | 层次 | 测什么 |
-| --- | --- | --- |
-| `verify-codegraph-agent-scope.mjs` | 机制 | 最小 Cordis 根：scope 能挂 mcp-client、同名跨 scope 不冲突、全局层干净、释放只回收自己 |
-| `verify-codegraph-host-contract.mjs` | 路由/开关 | 起真宿主：全部路由、`mcpScope` 切换、全局托管行挂起/恢复、真实补丁逐字节未变 |
-| `verify-codegraph-per-workspace.mjs` | 共享挂载集成 | 真宿主 runtime + 真 agent 生命周期：同工作区的父/子 agent 共用一个 MCP 进程、不同工作区各自一个、工具定义与 server instructions 复制、引用计数回收 |
-| `verify-codegraph-agent-integration.mjs` | **集成** | 挂**真插件**，用真 `AgentRegistry` 驱动一次真 `agent/created` → 断言工具落到**那个 agent**、无索引的 agent 不挂、`agent/disposed` 回收 |
-
-第三层是补出来的：前两层全绿也**证明不了**「用户开会话时 MCP 真的挂上了」——机制脚本用假 agent，宿主脚本那个宿主里没有 agent 被创建。三个脚本都自造临时项目、自收子进程，并断言真实 `~/.dsh/cordis.patch.yml` 逐字节未变；后两个还给被测对象隔离 `DSH_HOME`（不隔离时插件当场去写用户真实配置，CG45）。
-
-浏览器半体的源码在 `client-src/index.js`；`build` 经 `scripts/build-client.mjs` 产出包根的 `client.js`——删掉 index.js 对 `client-src/pure.js` 的 import、把 pure.js（纯逻辑，可在 vitest 里直接测，见 `test/client-pure.test.ts`）剥掉 `export` 后内联进 factory，产物仍是单文件无 import。CI 的 artifact-diff 以逐字节一致为闸，改源码后忘了重新 build 会直接红。
-
-升级本机 DSH 之后，先重链再 typecheck——否则 `packages/*/node_modules/@deepseek-ai/*` 还是仓库
-`.pnpm` 里那份旧副本，插件与宿主各持一份不同版本的库，兼容性问题会被掩盖：
-
-```bash
-node scripts/link-dsh-runtime.mjs     # 把 node_modules 的 @deepseek-ai/* 链到 dsh 运行时（真机 smoke 前）
-```
-
-规划与缺陷记录（都不随包分发，只在仓库里，因此用绝对链接）：
-
-- [DEFECTS.md](./DEFECTS.md)：缺陷编号字典——`CG01`–`CG73` 的索引（症状 + 修复/设计意图）；逐条原文、验收记录与原始待办冻结在 git 历史里（见其 §4）。
-- [ROADMAP.md](./ROADMAP.md)：增强路线图——P0–P3 分档、代价、架构项（per-agent 挂载 / 采纳率仪表 / 诊断包）与开工顺序。
-- [docs/p0-plan.md](./docs/p0-plan.md)：per-agent scoped MCP 挂载的完整方案与实测（已完成项的设计文档）。
-- [docs/adoption-audit.md](./docs/adoption-audit.md)：采纳率实测——从 177 个真实历史会话算出的数字、两个口径的取舍、以及对路线图的影响。
+- **DSH**：`^0.3.0-rc.4`——`package.json` 的 `dsh.engines.dsh` 与 `peerDependencies` 的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-mcp-client` / `@deepseek-ai/dsh-scope` 均声明该范围。旧版本档位不再列为支持；兼容性声明以 `package.json` 为准。
+- **codegraph CLI**：`>=1.6.3`（实测 1.6.7）。自动与手动 init 统一使用 `init --yes --local-only -- <path>`；`--yes` / `--local-only` 等旗标与版本相关，升级 CLI 后请重验。用到的主要子命令：`status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index` / `init` / `uninit` / `explore` / `context` / `files` / `unlock` / `telemetry`；`codegraph serve --mcp` 仍可用（顶层 help 不列，`codegraph serve --help` 有）。
+- **真实宿主验证边界**：**真实 DSH 宿主行为未在本轮验证。** 阶段 4 按用户决定跳过真实宿主 smoke（未启动真实 DSH 宿主、未读写真实 `~/.dsh`、未新增 bridge 真机脚本）。因此以下真实宿主项仍未验证：root 代理工具对所有会话与子代理可见、root systemPrompt 含 `mcp:codegraph` instructions、上游断线后的真实自动重连与维护重开、真实 profile 升级与启动迁移时序、真实 `worktree/cleanup` 事件时序、卸载后无孤儿 codegraph MCP 子进程、3 秒同名工具冲突的真实行为，以及真实 `~/.dsh/cordis.patch.yml` 逐字节未变。核心行为由假 host / 假 CLI 单测、隔离临时 `DSH_HOME` 的迁移与生命周期测试覆盖；阶段 2/3 使用真实 codegraph CLI 1.6.7 与临时 Git 仓库 / linked worktree（隔离 HOME）验证了自动 init、过期重建、HEAD 变化同步与 worktree 清理，证据保存在工作区 Trellis 任务记录中（不随包分发）。
+- **操作系统**：Windows / macOS / Linux 按同一份代码走，CI 为三平台矩阵（`pnpm build` + `typecheck` + `test`）。
+  - **Windows**：CLI 走 `%COMSPEC% /d /s /c` + cmd 转义（全局 npm / pnpm 安装只给 `.cmd` shim，`execFile` 直连会 `ENOENT`）；超时用 `taskkill /pid <pid> /T /F` 连 shim 里的孙进程一起收；补丁文件重写沿用原文件行尾（CRLF 文件不会写成混合行尾）。`dsh-mcp-client` 用官方 SDK 的 `StdioClientTransport`（依赖 `cross-spawn`），Windows 上 `.cmd` shim 由它自己解析，插件侧无需平台分支；上游 CLI 本身三平台 × x64/arm64 官方支持。中文（及其它非 UTF-8 代码页）Windows 上 CLI stderr 按控制台代码页输出，插件用 `@hyzyn/dsh-kit` 的容错解码器（UTF-8 优先，遇非法字节整体回落代码页）解，卡片上的报错是中文原文而不是乱码。
+  - **PATH**：探测与调用都用插件配置的 `command`（默认 `codegraph`，走 PATH）。从 Dock / 开始菜单这类不继承 shell 环境的入口启动宿主时 PATH 里可能没有 CLI——此时 usage 段不注入（公告段照常）。**PATH 在宿主进程启动时读取**，所以两条修法：把 `command` 写成绝对路径（改 profile 补丁触发热重载并重新探测），或从新开的终端重启宿主；改完点卡片上的**重新探测**（`POST /reprobe`）即可就地确认，卡片会把探测失败的**实测原文**（`spawn codegraph ENOENT`、非零退出的 stderr、超时）显示出来。
+  - **浏览器半体的 URL 形态**：当前 DSH 走 client-modules 的 combo 路由，单包直链 `/plugins/@hyzyn/dsh-codegraph/client.js` 已不再直接可用；浏览器只用 boot graph（`window.__DSH_BOOT__`）下发的 `/plugins/??<id>/client.js&rev=…`，插件侧无需改动。
 
 ## 安装到 DSH
+
+需要 Node >= 22.19 与 pnpm 10（`.npmrc` 开启 `engine-strict`）。
 
 ```bash
 dsh plugin --profile web add link:$(pwd)
 ```
 
-## 配置
+## 开发
 
-设置面在宿主里的位置随 DSH 版本变，但**始终是同一份表单**——各代际的落点与四条注册契约的唯一归宿在
-[conventions.md § 客户端设置面](../../docs/conventions.md#客户端设置面内联优先)。
-
-```ts
-export interface Config {
-  /** 关闭整个插件。默认开。 */
-  enabled?: boolean
-  /** 是否向 agent 注入插件能力公告。默认开。 */
-  announceToAgent?: boolean
-  /** 是否向 systemPrompt 注入 CodeGraph 使用指引（CODEGRAPH_START 区块）。默认开。 */
-  usageGuidance?: boolean
-  /** codegraph CLI 命令，默认 `codegraph`。 */
-  command?: string
-  /** 默认项目路径，默认 `process.cwd()`。 */
-  defaultPath?: string
-  /** 是否托管 codegraph MCP 服务器行。默认开；关闭时撤销本插件写入的托管行。 */
-  mcpIntegration?: boolean
-  /** 托管行 cwd 是否跟随活动会话。默认开；「设为默认项目」会把它关掉。scoped 模式生效时本项无意义。 */
-  followSession?: boolean
-  /**
-   * MCP 挂载模式，默认 `'per-agent'`。
-   * - `'managed'`：一行托管 + 按会话热切换；那行建在根 scope 上，没有索引的会话也会继承它。
-   * - `'per-agent'`：每个 agent 在自己的 scope 里挂一份 dsh-mcp-client，cwd = 它会话的索引根；
-   *   **没有可用索引的会话不挂**（不回落）。
-   * - `'per-workspace'`：同一个索引根下的所有会话与子代理共享一份 dsh-mcp-client，cwd = 该索引根；
-   *   不同索引根各自连接，最后一个 agent 离开时释放。
-   * - `'bridge'`：插件宿主进程内的单例桥接——唯一一条没有默认项目的上游 + 宿主 root 稳定
-   *   代理工具；每次调用必须显式传绝对 projectPath，不按 agent / 工作区挂连接。
-   * 前提不成立时退回 managed 并在卡片上说明原因（无 agent 事件面 / 区块外手工 codegraph 行 /
-   * MCP 总开关关闭），不会静默退回。回滚就是显式写 `'managed'`。代价：每个已索引会话约 40MB。
-   */
-  mcpScope?: 'managed' | 'per-agent' | 'per-workspace' | 'bridge'
-  /** 查询类命令（status/query/callers/callees/impact/node）超时毫秒数，默认 60000；0 = 不限时。 */
-  cliTimeoutMs?: number
-  /** 索引类命令（sync/index）超时毫秒数，默认 600000；0 = 不限时。 */
-  indexTimeoutMs?: number
-  /** 给 `codegraph index` 追加 `--force`（CLI 拒绝索引家目录/文件系统根时会用到）。默认关。 */
-  indexForce?: boolean
-  /**
-   * 检测到索引过期时**自动重建**（`session/event` 首次 `user/message` 时检查，每项目每次宿主运行
-   * 最多一次）。默认关。语义是重建而不是同步：实测 `codegraph sync` 对「提取器版本落后」会返回
-   * `Already up to date` 且不清除信号。
-   */
-  autoReindex?: boolean
-}
+```bash
+pnpm install
+pnpm typecheck          # tsc --noEmit + scripts/client-lint.mjs
+pnpm lint:client        # 只跑客户端静态检查
+pnpm build              # 编译 src/ → lib/，并构建 client-src/ → client.js
+pnpm test               # vitest run（test/**/*.test.ts）
+pnpm indexforce-smoke   # package scripts 中唯一保留的真机脚本；本轮未运行
 ```
 
-settings 命名空间 `codegraph` 里保存过的 `defaultPath` / `mcpIntegration` / `followSession` / `mcpScope` / `announceToAgent` / `usageGuidance` 优先于插件配置：「设为默认项目」写 `defaultPath` 并把 `followSession` 关掉，其余复选框与模式开关写其余项（`POST /api/dsh-codegraph/settings`）。
+- **package scripts 中唯一保留的真机脚本**是 `pnpm indexforce-smoke`（`scripts/verify-codegraph-indexforce.mjs`）：需要本机安装 DSH，用隔离的临时 `DSH_HOME` 验证配置了 `indexForce` 时 `/index` 是否真的带 `--force` 起进程；**不要对真实 `~/.dsh` 直接运行**。旧模式的真机脚本已删除；本轮不新增 bridge 真机 smoke，阶段 4 未运行 `indexforce-smoke`，也不以真实宿主 smoke 作为验收门禁。另有一个未挂 package scripts 的手工 UI 巡检 helper `scripts/verify-client-ui.mjs`（需要真实宿主与 Chrome，仅手动运行；本轮未运行，不是验收门禁）。
+- **改源码后必须运行 `pnpm typecheck && pnpm build && pnpm test`**，并把 `lib/` 与 `client.js` 构建产物一起提交；CI 的 artifact-diff 以逐字节一致为闸。浏览器半体源码在 `client-src/index.js`，`build` 经 `scripts/build-client.mjs` 产出包根的单文件 `client.js`（内联 `client-src/pure.js`，剥离 export，产物无 import）；`pure.js` 的纯逻辑可在 vitest 中直接测（`test/client-pure.test.ts`）。
+- 单元测试使用假 host / 假 CLI 与临时目录，不启动真实 DSH、不碰真实 `~/.dsh`；迁移矩阵、bridge 状态与重试、自动索引维护、HEAD watcher、worktree 生命周期、提示词门禁与路由守卫均有测试覆盖。
+- 升级本机 DSH 之后，先重链再 typecheck——否则 `node_modules` 里的 `@deepseek-ai/*` 可能仍是旧副本，插件与宿主各持一份不同版本的库，兼容性问题会被掩盖（真机 smoke 前使用）：
 
-`command` / `cliTimeoutMs` / `indexTimeoutMs` / `indexForce` 是**安装级旋钮**，只读插件配置、不进 settings 命名空间。在 profile 的补丁里按 id 覆盖即可，例如：
-
-```yaml
-- id: codegraph
-  config:
-    indexTimeoutMs: 1800000
-    indexForce: true
+```bash
+node scripts/link-dsh-runtime.mjs     # 把 node_modules 的 @deepseek-ai/* 链到 dsh 运行时
 ```
 
-超时命中时卡片上的报错会直接点名对应配置项（`cliTimeoutMs` / `indexTimeoutMs`），不必去翻日志。
-
-## 系统提示词
-
-安装后自动向 systemPrompt 注入两段提示（合计最多约 220 token）：
-
-- `plugin:dsh-codegraph`（order 150）：插件能力公告（中文，≤70 字符），只说「本机有这个插件、用户提到代码图谱/索引/调用链就引导他打开卡片」；卡片内部有哪些按钮是 UI 细节，不占模型上下文。
-- `plugin:dsh-codegraph:usage`（order 151）：CodeGraph 使用指引（CODEGRAPH_START 区块，≤600 字符）。**DSH 的 MCP 客户端不读 `instructions`**，所以这块补的是上游 `CODEGRAPH_INSTRUCTIONS_BLOCK` 的定位，外加三条：**何时用它**（`.codegraph/` 里要有索引库）、**两个入口**（MCP 工具 + shell 兜底：命令名按 `command` 配置渲染、`--path` 换项目）、**失败怎么办**（没索引就用常规搜索，别替用户跑 `codegraph init`）。
-
-两段门禁**刻意不对等**：
-
-1. **开关**：卡片上的两个复选框写 settings 命名空间（`POST /api/dsh-codegraph/settings`），改完即时增删 section；也可以用安装级配置关掉（`announceToAgent: false` / `usageGuidance: false`）。两段都受它管。
-2. **CLI 探测（仅 usage 段）**：挂载时跑一次 `<command> --version`，未落地或失败时 usage 段不注入（并 `console.warn`，带上失败原文）。**公告段不跟它走**：卡片路由无条件注册，探测没落地时把公告也吞掉，等于「卡片明明能用，模型却不知道它存在」。探测结果不是锁死的：卡片「重新探测」或 `POST /reprobe` 会重跑一次并即时刷新两段 section。
-3. **索引门禁（仅 usage 段）**：生效路径（`effectivePath`）必须是**有效索引**才注入用法指引——判据与宿主 `indexState` 同口径，`.codegraph/` 目录存在不算。所以没有索引的仓库不会白白占掉那 600 字符，也不会诱导模型去调必然失败的工具；判据每次 `refreshGuidance` 现算。**公告段不设这道门禁**。
+- 中文为主，[README.en.md](README.en.md) 完整对应；**两版标题层级保持同步**（新增/调整标题时两边一起改）。
+- 规划与缺陷记录（不随包分发，只在仓库里）：
+  - [AGENTS.md](AGENTS.md)：开发约定与命令。
+  - [DEFECTS.md](DEFECTS.md)：缺陷编号字典（`CG01`–`CG73`）与阶段 4 历史说明。
+  - [ROADMAP.md](ROADMAP.md)：增强路线图与逐档实测证据。
+  - [docs/p0-plan.md](docs/p0-plan.md)：per-agent scoped MCP 挂载的历史设计（已由 bridge-only 取代）。
+  - [docs/adoption-audit.md](docs/adoption-audit.md)：采纳率实测与两个口径的取舍。

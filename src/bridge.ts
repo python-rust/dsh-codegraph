@@ -15,8 +15,34 @@
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, parse, resolve } from 'node:path'
-import type { PluginFiberLike } from './scope.js'
-import type { ScopeHandleLike, ScopeModuleLike, ToolDefinitionLike } from './shared-scope.js'
+import {
+  promptOfContext,
+  readServerInstructions,
+  registerCopiedInstructions,
+} from './mcp-instructions.js'
+
+/** Cordis 的 `ctx.plugin()` 返回值：thenable（可 await 到「启动完成」）+ 继承自 fiber 的 dispose。 */
+export interface PluginFiberLike {
+  dispose?: () => unknown
+}
+
+/** 宿主 tools 服务给出的定义（只用到 name，其余原样转发给 register）。 */
+export interface ToolDefinitionLike {
+  name: string
+  execute?: (args: unknown, exec: unknown) => unknown
+  [key: string]: unknown
+}
+
+/** `@deepseek-ai/dsh-scope` 的 createScope 返回值里本模块使用的部分。 */
+export interface ScopeHandleLike {
+  ctx: unknown
+  dispose?: () => unknown
+  rawDispose?: () => unknown
+}
+
+export interface ScopeModuleLike {
+  createScope?: (ctx: unknown, key: unknown) => ScopeHandleLike
+}
 
 /** 桥接层需要的宿主 tools 服务（既读私有 scope，也向 root scope 注册代理工具）。 */
 export interface BridgeToolRegistry {
@@ -48,10 +74,32 @@ export interface BridgeDeps {
   /** 每次合法调用都通知一次（用于 GUI 项目候选登记）；不参与路由、不改写参数。 */
   onProjectPath?: (projectPath: string) => void
   /**
-   * 宿主 root scope 里还有同名 codegraph 工具时（通常是从 managed 切过来，旧托管行
-   * 还没卸载完），最多等多久再尝试注册代理工具。默认 3000ms；0 = 不等。
+   * bridge 状态变化（starting / ready / restarting / stopping / failed / stopped）时通知。
+   * 插件用它即时刷新 systemPrompt 的使用指引段；回调抛错不影响 bridge 状态机。
+   */
+  onStateChange?: () => void
+  /**
+   * 阶段 2：在 projectPath 校验与 onProjectPath 之后、acquireCall 之前 awaited。
+   * 自动索引维护（auto init / 过期重建）从这里触发；抛错则本次调用直接失败，
+   * 不占用 gate、不影响 root 代理工具注册，也不会阻塞正在进行/排队的维护窗口。
+   */
+  beforeCall?: (call: {
+    name: string
+    args: Record<string, unknown>
+    projectPath: string
+  }) => Promise<void>
+  /**
+   * 宿主 root scope 里还有同名 codegraph 工具时（通常是旧配置 / 其它插件注册的同名工具），
+   * 最多等多久再尝试注册代理工具。默认 3000ms；0 = 不等。
    */
   conflictWaitMs?: number
+  /**
+   * 启动 / 维护重开上游失败后的重试等待（毫秒），最多 4 次尝试。
+   * 默认 [1000, 2000, 4000]；空数组 = 只尝试一次；超过 3 个只取前 3 个。
+   */
+  retryDelaysMs?: number[]
+  /** 测试用可注入等待；stop 会通过 epoch 取消等待，不依赖注入实现自行打断。 */
+  sleep?: (ms: number) => Promise<void>
   logger: BridgeLogger
 }
 
@@ -107,6 +155,41 @@ const PROJECT_PATH_DESCRIPTION =
 const PROJECT_PATH_ERROR =
   'CodeGraph requires "projectPath" to be a non-empty absolute path. '
   + 'The bridge has no default project and does not resolve relative paths against a session.'
+
+const DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000]
+const MAX_ATTEMPTS = 4
+
+/** 桥接代理定义 / 执行函数的显式标记：可随对象浅克隆（展开复制可枚举 symbol）一起复制。 */
+const BRIDGE_PROXY_MARKER = Symbol('dsh-codegraph.bridge-proxy')
+type BridgeProxyMarked = { [BRIDGE_PROXY_MARKER]?: unknown }
+
+function hasBridgeProxyMarker(value: unknown): boolean {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false
+  try {
+    return (value as BridgeProxyMarked)[BRIDGE_PROXY_MARKER] === true
+  } catch {
+    return false
+  }
+}
+
+function brandBridgeProxy<T extends object>(value: T): T {
+  try {
+    Object.defineProperty(value, BRIDGE_PROXY_MARKER, { value: true, enumerable: true })
+  } catch {
+    /* 冻结 / 不可扩展对象：仍由 execute 身份与 proxies 表识别 */
+  }
+  return value
+}
+
+/** 生命周期被 stop 取消（重试等待期间）时抛出；调用方不应把它当成启动失败写状态。 */
+class BridgeCancelledError extends Error {
+  constructor() {
+    super('CodeGraph bridge operation cancelled')
+    this.name = 'BridgeCancelledError'
+  }
+}
+
+const isBridgeCancelled = (error: unknown): boolean => error instanceof BridgeCancelledError
 
 /** 向上查找任何已经初始化的 CodeGraph 索引；命中就说明这个 cwd 不能被当作「无默认项目」。 */
 function upwardProjectDb(start: string): string | undefined {
@@ -171,6 +254,45 @@ export function createBridge(deps: BridgeDeps): BridgeService {
   let offToolsChange: (() => void) | undefined
   let internalToolMutation = 0
   const proxies = new Map<string, RegisteredProxy>()
+
+  const notifyStateChange = (): void => {
+    try {
+      deps.onStateChange?.()
+    } catch (error) {
+      deps.logger.warn('[dsh-codegraph] bridge 状态回调失败：' + messageOf(error))
+    }
+  }
+
+  /**
+   * 判断 definition 是否本 bridge 注册到 root 的代理。
+   *
+   * 上游重连的 dispose/register 窗口里，私有 scope 的 tools.getAll(key) 可能短暂看到
+   * root 上的桥接代理（同名 mcp__codegraph__*）。同对象、保留 execute 引用的克隆，
+   * 以及保留显式 marker 的克隆都要识别；否则代理会被写进 connection.definitions，
+   * 代理执行时调用自己形成无限递归。
+   */
+  const isBridgeProxyDefinition = (definition: unknown): boolean => {
+    if (definition === null || typeof definition !== 'object') return false
+    const candidate = definition as ToolDefinitionLike
+    if (hasBridgeProxyMarker(candidate)) return true
+    if (hasBridgeProxyMarker(candidate.execute)) return true
+    if (typeof candidate.name !== 'string') return false
+    const registered = proxies.get(candidate.name)
+    if (registered === undefined) return false
+    if (registered.definition === candidate) return true
+    return candidate.execute !== undefined && registered.definition.execute === candidate.execute
+  }
+  /** bridge 当前缓存的上游 server instructions（root section 的文本函数实时读它）。 */
+  let cachedInstructions: string | undefined
+  let rootInstructionsDispose: (() => void) | undefined
+  let rootInstructionsWarned = false
+  /** tools/change 宏任务补读 instructions 的 timer；stop / 换连接时清理。 */
+  let delayedInstructionsRefresh: ReturnType<typeof setTimeout> | undefined
+  /** 同连接上并发刷新时只采用最新一次结果，避免旧读取覆盖新文本。 */
+  let instructionsRefreshSeq = 0
+  /** 生命周期代数：stop / 新一轮 lifecycle 操作推进它，用来打断重试等待。 */
+  let lifecycleEpoch = 0
+  const waitAborters = new Set<() => void>()
   const gate = {
     paused: false,
     active: 0,
@@ -179,6 +301,52 @@ export function createBridge(deps: BridgeDeps): BridgeService {
   }
 
   const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+  const bumpEpoch = (): number => {
+    lifecycleEpoch += 1
+    for (const abort of [...waitAborters]) abort()
+    waitAborters.clear()
+    return lifecycleEpoch
+  }
+
+  /**
+   * 等一次重试间隔；返回 false 表示被新的生命周期操作（stop）取消。
+   * 注入 sleep 自身失败会向上拒绝（由启动/维护失败路径记状态），不误判成 stop 取消。
+   */
+  const waitForRetryDelay = (ms: number, epoch: number): Promise<boolean> => {
+    if (epoch !== lifecycleEpoch) return Promise.resolve(false)
+    return new Promise<boolean>((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (outcome: boolean | Error): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        waitAborters.delete(onAbort)
+        if (outcome instanceof Error) reject(outcome)
+        else resolve(outcome && epoch === lifecycleEpoch)
+      }
+      const onAbort = (): void => finish(false)
+      waitAborters.add(onAbort)
+      if (deps.sleep !== undefined) {
+        try {
+          void Promise.resolve(deps.sleep(ms)).then(
+            () => finish(true),
+            (error: unknown) => finish(error instanceof Error ? error : new Error(String(error))),
+          )
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)))
+        }
+        return
+      }
+      timer = setTimeout(() => finish(true), ms)
+    })
+  }
+
+  const retryDelays = (): number[] => {
+    const configured = deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS
+    return configured.slice(0, MAX_ATTEMPTS - 1).map((ms) => (Number.isFinite(ms) && ms > 0 ? ms : 0))
+  }
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
     const run = lifecycleTail.then(work)
@@ -266,7 +434,10 @@ export function createBridge(deps: BridgeDeps): BridgeService {
   }
 
   async function destroyConnection(entry: BridgeConnection): Promise<void> {
-    if (connection === entry) connection = undefined
+    if (connection === entry) {
+      connection = undefined
+      clearDelayedInstructionsRefresh()
+    }
     try {
       if (typeof entry.fiber.dispose === 'function') {
         const result = entry.fiber.dispose()
@@ -287,12 +458,109 @@ export function createBridge(deps: BridgeDeps): BridgeService {
     }
   }
 
+  /** 注销 root 的 mcp:<serverName> section 并清空缓存 / 告警标记。 */
+  function teardownRootInstructions(): void {
+    clearDelayedInstructionsRefresh()
+    instructionsRefreshSeq += 1
+    const dispose = rootInstructionsDispose
+    rootInstructionsDispose = undefined
+    cachedInstructions = undefined
+    rootInstructionsWarned = false
+    if (dispose === undefined) return
+    try {
+      dispose()
+    } catch (error) {
+      deps.logger.warn('[dsh-codegraph] 注销 bridge MCP 服务器说明失败：' + messageOf(error))
+    }
+  }
+
+  function warnRootInstructionsOnce(message: string): void {
+    if (rootInstructionsWarned) return
+    rootInstructionsWarned = true
+    deps.logger.warn(message)
+  }
+
+  /**
+   * 在宿主 root scope 复制上游 server instructions 的 section（整个 bridge 生命周期只注册一次）。
+   * 文本函数实时读 cachedInstructions，重连 / 刷新后无需重复注册；
+   * 找不到 root systemPrompt / MCP_SERVERS 顺序时只 warn 一次，不阻塞工具挂载。
+   */
+  function ensureRootInstructionsSection(): void {
+    if (rootInstructionsDispose !== undefined) return
+    if (cachedInstructions === undefined || cachedInstructions === '') return
+    const prompt = promptOfContext(deps.hostContext)
+    if (prompt === undefined) {
+      warnRootInstructionsOnce('[dsh-codegraph] 无法注入 bridge MCP 服务器说明：宿主 root systemPrompt 不可用')
+      return
+    }
+    const result = registerCopiedInstructions(prompt, {
+      serverName: deps.serverName,
+      text: () => cachedInstructions ?? '',
+    })
+    if (result.kind === 'registered') {
+      rootInstructionsDispose = result.dispose
+      return
+    }
+    if (result.kind === 'missing-order') {
+      warnRootInstructionsOnce('[dsh-codegraph] 无法注入 bridge MCP 服务器说明：宿主 root systemPrompt 没有可用的 MCP_SERVERS 顺序')
+      return
+    }
+    if (result.kind === 'unavailable') {
+      warnRootInstructionsOnce('[dsh-codegraph] 无法注入 bridge MCP 服务器说明：宿主 root systemPrompt 不可用')
+      return
+    }
+    deps.logger.warn('[dsh-codegraph] 注入 bridge MCP 服务器说明失败：' + messageOf(result.error))
+  }
+
+  function clearDelayedInstructionsRefresh(): void {
+    if (delayedInstructionsRefresh === undefined) return
+    clearTimeout(delayedInstructionsRefresh)
+    delayedInstructionsRefresh = undefined
+  }
+
+  /**
+   * 真实 mcp-client 在 syncTools 注册/注销工具的当下**同步**触发 tools/change，而新的
+   * serverInstructions 在 sync 完成后才赋值；立即读可能拿到旧值或空串，所以在下一个
+   * 宏任务再补读一次，覆盖真实赋值顺序。timer 不阻止宿主退出。
+   */
+  function scheduleDelayedInstructionsRefresh(): void {
+    clearDelayedInstructionsRefresh()
+    const timer = setTimeout(() => {
+      if (delayedInstructionsRefresh === timer) delayedInstructionsRefresh = undefined
+      void refreshConnectionInstructions()
+    }, 0)
+    delayedInstructionsRefresh = timer
+    const unref = (timer as unknown as { unref?: () => void }).unref
+    if (typeof unref === 'function') unref.call(timer)
+  }
+
+  /** 读取私有 scope 里上游渲染好的 server instructions；失败只 warn，不阻塞工具挂载。 */
+  async function refreshConnectionInstructions(current: BridgeConnection | undefined = connection): Promise<void> {
+    if (current === undefined) return
+    const prompt = promptOfContext(current.scope.ctx)
+    if (prompt === undefined || typeof prompt.assemble !== 'function') return
+    const requestSeq = ++instructionsRefreshSeq
+    try {
+      const text = await readServerInstructions(prompt, current.key, deps.serverName)
+      // 等待期间连接可能已被 stop / 维护替换，或又发起了更新的刷新：迟到的结果不能覆盖。
+      if (connection !== current || requestSeq !== instructionsRefreshSeq) return
+      // 重连窗口里可能读到空串 / 缺失；保留上次非空文本（stop 才清空），等延迟刷新拿新值。
+      if (text === undefined || text === '') return
+      cachedInstructions = text
+      ensureRootInstructionsSection()
+    } catch (error) {
+      deps.logger.warn('[dsh-codegraph] 读取 bridge MCP 服务器说明失败：' + messageOf(error))
+    }
+  }
+
   function readDefinitions(tools: BridgeToolRegistry, key: object): Map<string, ToolDefinitionLike> {
     const all = tools.getAll(key)
     if (!Array.isArray(all)) throw new Error('宿主 tools.getAll 没有返回工具数组')
     const result = new Map<string, ToolDefinitionLike>()
     for (const definition of all) {
       if (typeof definition?.name !== 'string' || !definition.name.startsWith(prefix)) continue
+      // 排除本 bridge 注册在 root 的代理：重连窗口里私有视图可能短暂回显它们。
+      if (isBridgeProxyDefinition(definition)) continue
       result.set(definition.name, definition)
     }
     return result
@@ -330,7 +598,11 @@ export function createBridge(deps: BridgeDeps): BridgeService {
         throw new Error('桥接上游没有暴露任何 mcp__' + deps.serverName + '__* 工具')
       }
       const entry: BridgeConnection = { key, scope, fiber, definitions }
+      // 新连接替换前清掉旧连接排队的延迟刷新，避免旧 timer 迟到一个宏任务再触发读取。
+      clearDelayedInstructionsRefresh()
       connection = entry
+      // 上游重连 / 维护重开后都从新连接的私有 scope 再读一次 instructions。
+      await refreshConnectionInstructions(entry)
       deps.logger.log(
         '[dsh-codegraph] bridge 上游连接已就绪：tools=' + definitions.size
         + ' neutralCwd=' + neutral,
@@ -375,27 +647,41 @@ export function createBridge(deps: BridgeDeps): BridgeService {
           deps.logger.warn('[dsh-codegraph] 跳过没有 projectPath 的桥接工具：' + name)
           continue
         }
-        const proxy: ToolDefinitionLike = {
-          ...prepared,
-          execute: async (args: unknown, exec: unknown) => {
-            validateBridgeProjectPath(args)
-            try {
-              deps.onProjectPath?.((args as { projectPath: string }).projectPath)
-            } catch (error) {
-              deps.logger.warn('[dsh-codegraph] bridge 登记 projectPath 失败：' + messageOf(error))
+        const execute = async (args: unknown, exec: unknown) => {
+          validateBridgeProjectPath(args)
+          try {
+            deps.onProjectPath?.((args as { projectPath: string }).projectPath)
+          } catch (error) {
+            deps.logger.warn('[dsh-codegraph] bridge 登记 projectPath 失败：' + messageOf(error))
+          }
+          if (deps.beforeCall !== undefined) {
+            const callArgs = args as Record<string, unknown>
+            await deps.beforeCall({
+              name,
+              args: callArgs,
+              projectPath: callArgs.projectPath as string,
+            })
+          }
+          await acquireCall()
+          try {
+            const current = connection?.definitions.get(name)
+            // 纵深防御：即使 connection.definitions 被异常污染成代理本身，也绝不递归调用。
+            if (
+              current === undefined
+              || typeof current.execute !== 'function'
+              || isBridgeProxyDefinition(current)
+            ) {
+              throw new Error('CodeGraph bridge is not ready for tool ' + name + '; retry after the upstream reconnect.')
             }
-            await acquireCall()
-            try {
-              const current = connection?.definitions.get(name)
-              if (current === undefined || typeof current.execute !== 'function') {
-                throw new Error('CodeGraph bridge is not ready for tool ' + name + '; retry after the upstream reconnect.')
-              }
-              return await current.execute(args, exec)
-            } finally {
-              releaseCall()
-            }
-          },
+            return await current.execute(args, exec)
+          } finally {
+            releaseCall()
+          }
         }
+        const proxy: ToolDefinitionLike = brandBridgeProxy<ToolDefinitionLike>({
+          ...prepared,
+          execute: brandBridgeProxy(execute),
+        })
         const dispose = tools.register(proxy)
         proxies.set(name, {
           definition: proxy,
@@ -442,6 +728,10 @@ export function createBridge(deps: BridgeDeps): BridgeService {
       const dispose = host.on('tools/change', () => {
         if (internalToolMutation > 0) return
         refreshDefinitionsFromHost()
+        // 测试 / 已提前更新 instructions 的宿主：立即读一次即可拿到新值。
+        void refreshConnectionInstructions()
+        // 真实 mcp-client：tools/change 先于新 instructions 赋值，宏任务再补读一次。
+        scheduleDelayedInstructionsRefresh()
       })
       offToolsChange = typeof dispose === 'function' ? dispose as () => void : undefined
     } catch (error) {
@@ -454,9 +744,9 @@ export function createBridge(deps: BridgeDeps): BridgeService {
   }
 
   /**
-   * 从 managed 切到 bridge 时，新托管行要先挂起、旧 mcp-client 再卸载；这段窗口里 root
-   * scope 仍是旧的 mcp__codegraph__* 工具。直接 register 会同名失败，所以先等它们消失。
-   * 只轮询 root 工具表，不启动额外子进程；工具表读不出来就交给 register 的原始错误。
+   * root scope 里已有同名 codegraph 工具时（旧配置 / 其它插件注册），直接 register 会
+   * 同名失败，所以先等它们消失。只轮询 root 工具表，不启动额外子进程；工具表读不出来
+   * 就交给 register 的原始错误。
    */
   async function waitForConflictingTools(tools: BridgeToolRegistry): Promise<void> {
     const timeoutMs = deps.conflictWaitMs ?? 3000
@@ -480,7 +770,7 @@ export function createBridge(deps: BridgeDeps): BridgeService {
       if (Date.now() >= deadline) {
         throw new Error(
           '宿主 root scope 仍存在同名 codegraph 工具（' + conflicting.join(', ')
-          + '）；旧托管行尚未卸载完，请稍后再切换或重载插件',
+          + '）；请移除冲突工具后重新加载插件',
         )
       }
       await new Promise<void>((resolveWait) => setTimeout(resolveWait, 100))
@@ -499,28 +789,83 @@ export function createBridge(deps: BridgeDeps): BridgeService {
     }
   }
 
+  /**
+   * 包住 openAndRegister 的有界重试：默认最多 4 次尝试，失败后等 1s/2s/4s。
+   * 每次 openAndRegister 失败都已清理半开连接 / scope / root 工具；等待可被 stop 取消。
+   */
+  async function openAndRegisterWithRetry(epoch: number): Promise<void> {
+    const delays = retryDelays()
+    const attempts = delays.length + 1
+    let lastFailure: unknown
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      if (epoch !== lifecycleEpoch) throw new BridgeCancelledError()
+      try {
+        await openAndRegister()
+        if (epoch !== lifecycleEpoch) {
+          const stale = connection
+          if (stale !== undefined) await destroyConnection(stale)
+          throw new BridgeCancelledError()
+        }
+        return
+      } catch (error) {
+        if (isBridgeCancelled(error)) throw error
+        lastFailure = error
+        if (epoch !== lifecycleEpoch) throw new BridgeCancelledError()
+        if (attempt === attempts) break
+        const delay = delays[attempt - 1] ?? 0
+        deps.logger.warn(
+          '[dsh-codegraph] bridge 上游启动失败（第 ' + attempt + '/' + attempts + ' 次尝试，'
+          + delay + 'ms 后重试）：' + messageOf(error),
+        )
+        let completed: boolean
+        try {
+          completed = await waitForRetryDelay(delay, epoch)
+        } catch (error) {
+          if (epoch !== lifecycleEpoch) throw new BridgeCancelledError()
+          // 注入的 sleep 自身 reject（测试路径）：不是 stop 取消，按启动失败收口并带尝试次数。
+          throw new Error('bridge 上游启动失败（已尝试 ' + attempt + ' 次）：' + messageOf(error))
+        }
+        if (!completed) throw new BridgeCancelledError()
+      }
+    }
+    throw new Error('bridge 上游启动失败（已尝试 ' + attempts + ' 次）：' + messageOf(lastFailure))
+  }
+
   const service: BridgeService = {
     start(): Promise<void> {
       return enqueue(async () => {
         if (state === 'ready') return
+        // 旧的未完成 retry 等待（若有）在这里失效；新启动从自己的 epoch 开始。
+        const epoch = bumpEpoch()
         clearError()
         state = 'starting'
+        notifyStateChange()
         await pauseAndWaitForIdle()
         try {
           const stale = connection
           if (stale !== undefined) await destroyConnection(stale)
           ensureHostTools()
           subscribeToolsChange()
-          // 从 managed 切过来时旧 root 工具可能还没卸载；先等它清掉，再注册同名代理。
+// root scope 里可能已有同名旧工具；先等它清掉，再注册同名代理。
           await waitForConflictingTools(ensureHostTools())
-          await openAndRegister()
+          await openAndRegisterWithRetry(epoch)
           state = 'ready'
           startedAt = Date.now()
+          notifyStateChange()
         } catch (error) {
+          if (isBridgeCancelled(error)) {
+            // stop 已在队列里：保留状态让它完整清理，不把取消写成 failed。
+            deps.logger.log('[dsh-codegraph] bridge 启动已被取消')
+            throw error
+          }
           lastError = messageOf(error)
           state = 'failed'
+          notifyStateChange()
           deps.logger.warn('[dsh-codegraph] bridge 启动失败：' + lastError)
-          if (proxies.size === 0 && connection === undefined) cleanupNeutralDirectory()
+          if (proxies.size === 0 && connection === undefined) {
+            cleanupNeutralDirectory()
+            teardownRootInstructions()
+          }
           throw error
         } finally {
           resumeCalls()
@@ -529,14 +874,27 @@ export function createBridge(deps: BridgeDeps): BridgeService {
     },
 
     stop(): Promise<void> {
+      // 取消信号先于入队：start / maintenance 正在重试等待时，stop 不必等满退避时间。
+      bumpEpoch()
+      clearDelayedInstructionsRefresh()
       return enqueue(async () => {
-        if (state === 'stopped' && connection === undefined && proxies.size === 0) return
+        bumpEpoch()
+        clearDelayedInstructionsRefresh()
+        if (
+          state === 'stopped'
+          && connection === undefined
+          && proxies.size === 0
+          && rootInstructionsDispose === undefined
+          && offToolsChange === undefined
+        ) return
         state = 'stopping'
+        notifyStateChange()
         gate.paused = true
         rejectWaitingCalls(new Error('CodeGraph bridge stopped'))
         offToolsChange?.()
         offToolsChange = undefined
         unregisterProxies()
+        teardownRootInstructions()
         const entry = connection
         connection = undefined
         if (entry !== undefined) await destroyConnection(entry)
@@ -544,6 +902,7 @@ export function createBridge(deps: BridgeDeps): BridgeService {
         lastError = undefined
         startedAt = undefined
         state = 'stopped'
+        notifyStateChange()
       })
     },
 
@@ -553,11 +912,13 @@ export function createBridge(deps: BridgeDeps): BridgeService {
 
     runMaintenance<T>(work: () => Promise<T>): Promise<T> {
       return enqueue(async () => {
+        const epoch = bumpEpoch()
         if (state !== 'ready' || connection === undefined) {
           throw new Error('CodeGraph bridge is not ready for maintenance (state=' + state + ')')
         }
         await pauseAndWaitForIdle()
         state = 'restarting'
+        notifyStateChange()
         const entry = connection
         if (entry !== undefined) await destroyConnection(entry)
         let result: T | undefined
@@ -570,12 +931,21 @@ export function createBridge(deps: BridgeDeps): BridgeService {
           workError = error
         }
         try {
-          await openAndRegister()
+          await openAndRegisterWithRetry(epoch)
           state = 'ready'
           startedAt = Date.now()
+          notifyStateChange()
         } catch (error) {
+          if (isBridgeCancelled(error)) {
+            // stop 已在队列里：保留 restarting/连接已关的中间态让 stop 完整清理，不写成 failed，
+            // 也不打「维护后重启失败」的误导日志。
+            deps.logger.log('[dsh-codegraph] bridge 维护后重启已被取消')
+            if (hasWorkError) throw workError
+            throw error
+          }
           lastError = messageOf(error)
           state = 'failed'
+          notifyStateChange()
           deps.logger.warn('[dsh-codegraph] bridge 维护后重启上游失败：' + lastError)
           resumeCalls()
           if (!hasWorkError) throw error

@@ -9,8 +9,10 @@
  * 用法：
  *   node scripts/preview-card.mjs            # 写 .preview/codegraph-card.html
  *   node scripts/preview-card.mjs --png      # 再调本机 Chrome 渲染成 PNG
- *   node scripts/preview-card.mjs --per-agent # 预览 P0 per-agent 生效态的卡片
- *   node scripts/preview-card.mjs --fallback  # 预览 P0「要 per-agent 但退回 managed」的卡片
+ *   node scripts/preview-card.mjs --bridge-failed  # 预览 bridge 启动失败（原因 + 下一步）
+ *   node scripts/preview-card.mjs --bridge-blocked # 预览旧配置迁移被阻断（blockedReason）
+ *   node scripts/preview-card.mjs --bridge-off     # 预览 mcpIntegration=false（桥接关闭）
+ *   node scripts/preview-card.mjs --bridge-migrated # 预览旧配置迁移已完成、bridge 就绪
  *   node scripts/preview-card.mjs --busy      # 预览忙碌态（/status 挂住 → 标题行指示器）
  *   node scripts/preview-card.mjs --png --tall # 截更高的图（860×1500），看折叠线以下的按钮分组
  *   node scripts/preview-card.mjs --result    # 点一次「文件」，看结果区（页签）带内容的样子
@@ -19,6 +21,7 @@
  *   node scripts/preview-card.mjs --adoption  # 给采纳率一份真实数据，看那行会不会被截断
  *   node scripts/preview-card.mjs --summary   # 「项目汇总」整页（默认功能页签）
  *   node scripts/preview-card.mjs --summary --tab structure --png  # 其它页签 + 截图
+ *   node scripts/preview-card.mjs --summary --settings # 「项目汇总」的全局设置页（bridge-only）
  *   DSH_PREVIEW_LOCALE=en node scripts/preview-card.mjs  # 预览英文界面（i18n）
  *
  * 注意：无头 Chrome 在 DSH 文件沙箱里起不来（它要初始化自己的 sandbox），--png 需要在
@@ -36,13 +39,14 @@ const clientPath = join(pkgRoot, 'client.js')
 const outDir = join(pkgRoot, '.preview')
 
 /**
- * 预览模式。**必须在 htmlPath 之前声明**（TDZ）：第一版把这两个 const 放在
- * htmlPath 之后，`--fallback` 直接 `ReferenceError: Cannot access 'perAgent' before
- * initialization` —— 与 `client-lint.mjs` 存在的理由（TS2448「块级变量先用后声明」）
- * 是同一类错误，只是这个脚本不在客户端半体的检查范围内，所以没被闸门拦住。
+ * 预览模式。**必须在 htmlPath 之前声明**（TDZ）：首版把模式 const 放在 htmlPath
+ * 之后，模式开关直接 `ReferenceError: Cannot access ... before initialization`
+ * —— 与 `client-lint.mjs` 存在的理由（TS2448「块级变量先用后声明」）是同一类错误。
  */
-const perAgent = process.argv.includes('--per-agent')
-const fallback = process.argv.includes('--fallback')
+const bridgeFailed = process.argv.includes('--bridge-failed')
+const bridgeBlocked = process.argv.includes('--bridge-blocked')
+const bridgeOff = process.argv.includes('--bridge-off')
+const bridgeMigrated = process.argv.includes('--bridge-migrated')
 /**
  * --busy：把 `/status` 的响应**永远挂住**，于是组件的 `loading` 保持为 true，
  * 好把标题行上的忙碌指示器（转圈 + 文案 + 取消）截出来看。
@@ -117,10 +121,16 @@ const drillLevel = drillFlag === -1 ? 0 : Math.max(0, Number(process.argv[drillF
 const summaryHost = process.argv.includes('--summary-host')
 /** `--unindexed`：把 /status 改成「未索引」，用来验「初始化索引」这个只在该状态下出现的按钮。 */
 const unindexed = process.argv.includes('--unindexed')
-const htmlName = (ext) => (perAgent
-  ? 'codegraph-card-per-agent.' + ext
-  : fallback
-    ? 'codegraph-card-fallback.' + ext
+/** `--settings`（配合 --summary）：直接打开「项目汇总」的全局设置页（bridge-only 开关与桥接状态）。 */
+const summarySettingsPage = process.argv.includes('--settings')
+const htmlName = (ext) => (bridgeFailed
+  ? 'codegraph-card-bridge-failed.' + ext
+  : bridgeBlocked
+    ? 'codegraph-card-bridge-blocked.' + ext
+    : bridgeOff
+      ? 'codegraph-card-bridge-off.' + ext
+      : bridgeMigrated
+        ? 'codegraph-card-bridge-migrated.' + ext
     : busy
       ? 'codegraph-card-busy.' + ext
       : result
@@ -134,11 +144,14 @@ const htmlName = (ext) => (perAgent
               : summaryHost
                 ? 'codegraph-card-summary-host.' + ext
                 : 'codegraph-card.' + ext)
+const summaryOutName = summarySettingsPage
+  ? 'codegraph-summary-settings'
+  : `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}${unindexed ? '-unindexed' : ''}`
 const htmlPath = join(outDir, summary
-  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}${unindexed ? '-unindexed' : ''}.html`
+  ? summaryOutName + '.html'
   : htmlName('html'))
 const pngPath = join(outDir, summary
-  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}${unindexed ? '-unindexed' : ''}.png`
+  ? summaryOutName + '.png'
   : htmlName('png'))
 
 /**
@@ -236,58 +249,98 @@ const DEMO_SYMBOLS = {
 }
 
 
-/** 预览用的假数据：跟随开启、会话目录与绑定路径不同，好让「跟随会话」这一行有内容。 */
+/** 预览用的假数据（bridge-only 真实字段）：GUI 当前项目为 /Users/zz/code/my-app，默认 bridge 就绪。 */
+const DEMO_PROJECT = '/Users/zz/code/my-app'
+const BRIDGE_ERROR = 'upstream exploded: spawn codegraph ENOENT'
+const BLOCKED_REASON = '补丁文件存在区块外的手工 codegraph 行：/Users/zz/.dsh/cordis.patch.yml（profile） id=codegraph cwd=/Users/zz/code/legacy；请移入 dsh-mcp 区块或删除该行'
+const bridgeTools = bridgeMigrated
+  ? ['codegraph_explore', 'codegraph_search']
+  : (bridgeFailed || bridgeBlocked || bridgeOff ? [] : ['codegraph_explore'])
+const bridgeState = bridgeFailed ? 'failed' : (bridgeBlocked || bridgeOff ? 'stopped' : 'ready')
+const bridgeFixture = {
+  state: bridgeState,
+  tools: bridgeTools,
+  registeredTools: bridgeState === 'ready' ? bridgeTools.length : 0,
+  ...(bridgeState === 'ready' ? { neutralCwd: '/tmp/codegraph-bridge', startedAt: 1789000000000 } : {}),
+  ...(bridgeFailed ? { error: BRIDGE_ERROR } : {}),
+}
+const mcpToolsFixture = bridgeOff
+  ? {
+      tools: 0,
+      reason: 'MCP 桥接已在设置中关闭（mcpIntegration=false），不会注册 root 代理工具',
+      nextStep: '在卡片中开启 MCP 集成并保存设置',
+    }
+  : bridgeBlocked
+    ? {
+        tools: 0,
+        reason: 'MCP 桥接被旧配置迁移阻断：' + BLOCKED_REASON,
+        nextStep: '按阻断原因处理补丁文件（区块外的手工 codegraph 行需移入 dsh-mcp 区块或删除；解析/写入失败先修复文件），然后重新保存设置以重试',
+      }
+    : bridgeFailed
+      ? {
+          tools: 0,
+          reason: 'MCP bridge 启动或重启上游失败（state=failed）：' + BRIDGE_ERROR,
+          nextStep: '检查宿主日志中的 bridge 错误；修复后重新保存设置或重载插件以重试启动',
+        }
+      : {
+          tools: bridgeTools.length,
+          reason: 'MCP bridge 已就绪：所有会话与子代理共享 1 条上游 MCP 连接，已注册 ' + String(bridgeTools.length) + ' 个稳定 root 代理工具；每次调用必须显式传绝对 projectPath',
+        }
+const migrationFixture = bridgeBlocked
+  ? {
+      status: 'external-row',
+      changed: false,
+      patchFile: '/Users/zz/.dsh/cordis.patch.yml',
+      homeLayerFile: '/Users/zz/.dsh/home/cordis.patch.yml',
+      files: [],
+      externalRow: { file: '/Users/zz/.dsh/cordis.patch.yml', role: 'profile', id: 'codegraph', cwd: '/Users/zz/code/legacy' },
+      warnings: [],
+    }
+  : bridgeMigrated
+    ? {
+        status: 'migrated',
+        changed: true,
+        patchFile: '/Users/zz/.dsh/cordis.patch.yml',
+        homeLayerFile: '/Users/zz/.dsh/home/cordis.patch.yml',
+        files: [{ file: '/Users/zz/.dsh/cordis.patch.yml', role: 'profile', exists: true, changed: true, ownBlocksRemoved: 1, ownBlockLinesRemoved: 12, dshMcpBlocks: 1, codegraphRows: 1, disabledRows: 1, alreadyDisabledRows: 0 }],
+        warnings: [],
+      }
+    : { status: 'clean', changed: false, patchFile: '/Users/zz/.dsh/cordis.patch.yml', files: [], warnings: [] }
+
 const RESPONSES = {
   '/api/dsh-codegraph/default-path': {
     ok: true,
-    defaultPath: '/Users/zz/code/pinned-app',
-    effectivePath: '/Users/zz/code/my-app',
-    sessionPath: '/Users/zz/code/my-app',
-    followSession: true,
-    manageEnabled: true,
+    defaultPath: DEMO_PROJECT,
+    effectivePath: DEMO_PROJECT,
+    indexed: alert ? false : true,
+    indexState: alert ? 'not-a-project' : 'indexed',
+    cliAvailable: alert ? false : true,
+    command: 'codegraph',
+    autoIndex: true,
+    indexMaintenance: { state: 'idle', autoIndex: true },
     announceToAgent: true,
     usageGuidance: true,
-    cliAvailable: true,
-    command: 'codegraph',
-    indexed: true,
-    indexState: 'indexed',
-    mcp: { mode: 'own', cwd: '/Users/zz/code/my-app', note: '' },
-    // --alert：CLI 探测失败（问题区第一条）+ 托管行指向非索引目录（第二条）
-    cliAvailable: alert ? false : true,
+    mcpIntegration: bridgeOff ? false : true,
+    bridge: bridgeFixture,
+    mcpTools: mcpToolsFixture,
+    migration: migrationFixture,
+    ...(bridgeBlocked ? { blockedReason: BLOCKED_REASON } : {}),
     ...(alert
       ? {
           cliProbeError: 'spawn codegraph ENOENT（宿主进程的 PATH 在启动时就固定了）',
           cliProbeAt: 1789000000000,
-          indexed: false,
-          indexState: 'not-a-project',
-          effectivePath: '/Users/zz',
         }
       : {}),
-    // 默认档画的是**显式回滚到 managed** 的形态（本插件默认已是 per-agent，见 src/scope.ts
-    // 的 DEFAULT_MCP_SCOPE）；--per-agent / --fallback 各画一档，好把状态文案与勾选态都看一遍
-    // （卡片上新增的 UI 必须有办法离线看）。
-    mcpScope: perAgent || fallback ? 'per-agent' : 'managed',
-    effectiveMcpScope: perAgent ? 'per-agent' : 'managed',
-    mcpScopeReason: fallback
-      ? '要 per-agent 但宿主没有 agent 事件面（拿不到 agent/created），已退回 managed'
-      : perAgent
-        ? 'per-agent（每个 agent 一个 scoped MCP 进程）'
-        : 'managed（托管行 + 按会话热切换）',
-    agentMounts: perAgent ? 2 : 0,
-    // T6：卡片要能离线看到「托管行在 ≠ 工具在」那句话。--fallback 画 0 工具那档
-    // （reason + nextStep 都渲染），其余两档画有工具那档（卡片上不出这一行）。
-    mcpTools: fallback
-      ? {
-          tools: 0,
-          reason: '没有已启用的托管行，mcp__codegraph__* 不会注册：目标路径不是有效索引，未托管',
-          nextStep: '先把一个项目设为默认项目（需已有 .codegraph/ 索引），托管行才会写出来',
-        }
-      : {
-          tools: 1,
-          reason: perAgent
-            ? 'per-agent 生效中：已为 2 个会话各挂一个 MCP 进程（没有 .codegraph/ 索引的会话按设计不挂）'
-            : '托管行已启用（own，cwd=/Users/zz/code/my-app），mcp__codegraph__codegraph_explore 可用',
-        },
+  },
+  '/api/dsh-codegraph/projects': {
+    ok: true,
+    effectivePath: DEMO_PROJECT,
+    defaultPath: DEMO_PROJECT,
+    indexedCount: 1,
+    projects: [
+      { path: DEMO_PROJECT, name: 'my-app', indexed: true, seenAgoMs: 60_000, via: 'GUI 当前项目', hidden: false },
+      { path: '/Users/zz/code/legacy', name: 'legacy', indexed: false, seenAgoMs: 86_400_000, via: '宿主工作区', hidden: false },
+    ],
   },
   // --result 用：点「文件」后结果区要有真实内容，否则只能看到「（无输出）」，
   // 而这一档正是要验证「结果看得见」。
@@ -314,7 +367,7 @@ const RESPONSES = {
   '/api/dsh-codegraph/reprobe': { ok: true, cliAvailable: true },
   '/api/dsh-codegraph/diagnose': {
     ok: true,
-    report: '@hyzyn/dsh-codegraph 0.4.2 · node v22.23.2 · darwin arm64\n时间：2026-09-22T13:00:00.000Z\n\ncommand：codegraph\nCLI 探测：可用\n\n托管行生效路径：/Users/zz/code/my-app\n  索引状态：indexed\n（预览夹具：真实诊断包会含补丁区块与 daemon 日志尾，此处截断）',
+    report: '@hyzyn/dsh-codegraph 0.4.2 · node v22.23.2 · darwin arm64\n时间：2026-09-22T13:00:00.000Z\n\ncommand：codegraph\nCLI 探测：可用\n\nGUI 当前项目：/Users/zz/code/my-app\n  索引状态：indexed\nMCP bridge：state=ready · registeredTools=1\n阻断原因：(无)\n迁移结果：status=clean · changed=false\n（预览夹具：真实诊断包会含补丁区块与 daemon 日志尾，此处截断）',
   },
   '/api/dsh-codegraph/status': {
     ok: true,
@@ -359,24 +412,24 @@ const RESPONSES = {
       }
     : {}),
 }
-const SESSION = { byId: { s1: { cwd: '/Users/zz/code/my-app' } }, current: 's1' }
-
 /*
  * 「项目汇总」页要的接口（`--summary`）。与真接口逐字段一致：`/summary/list` 给
- * `{ projects, effectivePath }`，`/files` 给 `{ files: [{ path, nodeCount, language }] }`。
+ * `{ projects, effectivePath, defaultPath, indexedCount }`（via 用服务端真实来源文案），
+ * `/files` 给 `{ files: [{ path, nodeCount, language }] }`。
  * 项目里放一个**已索引 + 有 AI 描述**的演示工程和一个次项目，左栏列表才不是只有一项。
  */
 Object.assign(RESPONSES, {
   '/api/dsh-codegraph/summary/list': {
     ok: true,
     effectivePath: DEMO_ROOT,
+    defaultPath: DEMO_ROOT,
     projects: [
       {
         path: DEMO_ROOT,
         name: 'smart-monitor',
         indexed: true,
         seenAgoMs: 120_000,
-        via: 'session',
+        via: 'GUI 当前项目',
         hidden: false,
         summary: {
           text: '这是一个多端监测工程：小程序前端画曲线、Java 服务端收数据、嵌入式固件读传感器，三者靠自定义帧协议通信。',
@@ -391,7 +444,7 @@ Object.assign(RESPONSES, {
         name: 'legacy-portal',
         indexed: false,
         seenAgoMs: 86_400_000,
-        via: 'session',
+        via: '宿主工作区',
         hidden: true,
         summary: { text: '', at: 0, source: 'manual' },
       },
@@ -400,7 +453,7 @@ Object.assign(RESPONSES, {
         name: 'eye-therapy',
         indexed: true,
         seenAgoMs: 3_600_000,
-        via: 'session',
+        via: '宿主工作区',
         hidden: false,
         summary: { text: '小程序 + 服务端 + 监测端三件套。', at: 1788900000000, source: 'manual' },
       },
@@ -411,7 +464,6 @@ Object.assign(RESPONSES, {
     path: DEMO_ROOT,
     files: DEMO_FILES.map(([path, nodeCount]) => ({ path, nodeCount, language: 'c' })),
   },
-  '/api/dsh-codegraph/summary/processes': { ok: true, path: DEMO_ROOT, agents: [] },
 })
 
 /**
@@ -686,7 +738,6 @@ async function renderCardHtml() {
     },
   }
   exports.apply({
-    sessions: { list: { subscribe: () => () => {}, getSnapshot: () => SESSION } },
     slots: {
       /*
        * 槽位注入：默认按**老宿主**预演——不触发 `main`，于是卡片的「汇总页是否挂上」
@@ -835,7 +886,6 @@ async function renderSummaryHtml() {
     },
   }
   exports.apply({
-    sessions: { list: { subscribe: () => () => {}, getSnapshot: () => SESSION } },
     slots: {
       inject: (_ns, cb) => cb(),
       register: (config, component) => {
@@ -872,29 +922,39 @@ async function renderSummaryHtml() {
   }
 
   let tree = await flush(5)
-  const labels = SUMMARY_TABS[summaryTab] ?? SUMMARY_TABS.features
-  const tabButtons = flatten(tree).filter((n) => n.type === 'button').map((n) => n.props?.children)
-  if (process.env.DSH_PREVIEW_DEBUG) console.log('buttons:', JSON.stringify(tabButtons))
-  const tabButton = flatten(tree).find((n) => n.type === 'button' && labels.includes(n.props?.children))
-  if (tabButton === undefined) throw new Error('预览：找不到「' + labels[0] + '」页签，--summary 失效')
-  tabButton.props.onClick()
-  tree = await flush(6)
-  if (process.env.DSH_PREVIEW_DEBUG) {
-    const html = toHtml(tree)
-    const active = flatten(tree).find((n) => n.type === 'button' && String(n.props?.className).includes('cgs_tabOn'))
-    console.log('after tab: active=', active?.props?.children, 'len=', html.length, 'featRoot:', html.includes('cgs_featRoot'), 'empty:', html.includes('cgs_empty'))
-    console.log('panel text:', html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 300))
-  }
+  if (summarySettingsPage) {
+    // 全局设置页（bridge-only）：点左下角「全局设置」入口，等 loadGlobal 落地后重渲染。
+    const nav = flatten(tree).find((n) => n.type === 'button'
+      && String(n.props?.className ?? '').includes('cgs_footNav')
+      && !String(n.props?.className ?? '').includes('cgs_footNavInline'))
+    if (nav === undefined) throw new Error('预览：找不到「全局设置」入口，--summary --settings 失效')
+    nav.props.onClick()
+    tree = await flush(6)
+  } else {
+    const labels = SUMMARY_TABS[summaryTab] ?? SUMMARY_TABS.features
+    const tabButtons = flatten(tree).filter((n) => n.type === 'button').map((n) => n.props?.children)
+    if (process.env.DSH_PREVIEW_DEBUG) console.log('buttons:', JSON.stringify(tabButtons))
+    const tabButton = flatten(tree).find((n) => n.type === 'button' && labels.includes(n.props?.children))
+    if (tabButton === undefined) throw new Error('预览：找不到「' + labels[0] + '」页签，--summary 失效')
+    tabButton.props.onClick()
+    tree = await flush(6)
+    if (process.env.DSH_PREVIEW_DEBUG) {
+      const html = toHtml(tree)
+      const active = flatten(tree).find((n) => n.type === 'button' && String(n.props?.className).includes('cgs_tabOn'))
+      console.log('after tab: active=', active?.props?.children, 'len=', html.length, 'featRoot:', html.includes('cgs_featRoot'), 'empty:', html.includes('cgs_empty'))
+      console.log('panel text:', html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 300))
+    }
 
-  // 功能页是**逐层下钻**的，一屏只画一层。`--drill <n>` 决定点进去几层：
-  // 0 = 模块列表，1 = 某模块的功能域，2 = 某功能域的子功能/文件。
-  if (summaryTab === 'features') {
-    for (let level = 0; level < drillLevel; level += 1) {
-      const cards = flatten(tree).filter((n) => n.type === 'button' && n.props?.className === 'cgs_treeCard')
-      const target = cards[0]
-      if (target === undefined) break
-      target.props.onClick()
-      tree = await flush(2)
+    // 功能页是**逐层下钻**的，一屏只画一层。`--drill <n>` 决定点进去几层：
+    // 0 = 模块列表，1 = 某模块的功能域，2 = 某功能域的子功能/文件。
+    if (summaryTab === 'features') {
+      for (let level = 0; level < drillLevel; level += 1) {
+        const cards = flatten(tree).filter((n) => n.type === 'button' && n.props?.className === 'cgs_treeCard')
+        const target = cards[0]
+        if (target === undefined) break
+        target.props.onClick()
+        tree = await flush(2)
+      }
     }
   }
 

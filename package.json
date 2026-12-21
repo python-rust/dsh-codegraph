@@ -1,7 +1,7 @@
 {
   "name": "@hyzyn/dsh-codegraph",
   "version": "0.8.5-local.0",
-  "description": "DSH Web GUI 的 Codegraph 集成插件：提供 Codegraph 状态、符号搜索、callers/callees/impact 查看与一键 sync/index，托管 codegraph MCP 服务器项目目录并向 agent 注入能力提示。",
+  "description": "DSH Web GUI 的 Codegraph 集成插件：提供 Codegraph 状态、符号搜索、callers/callees/impact 查看与一键 sync/index，并通过单例 MCP bridge 向 root 暴露带显式 projectPath 的 codegraph MCP 工具、向 agent 注入能力提示。",
   "type": "module",
   "engines": {
     "node": ">=22.19.0",
@@ -23,7 +23,7 @@
       "patch": "./cordis.patch.yml"
     },
     "engines": {
-      "dsh": ">=0.1.7-rc.2"
+      "dsh": "^0.3.0-rc.4"
     },
     "client": {
       "platform": "web",
@@ -36,9 +36,9 @@
     "js-yaml": "^4.1.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4",
-    "@deepseek-ai/dsh-mcp-client": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4",
-    "@deepseek-ai/dsh-scope": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4",
+    "@deepseek-ai/dsh": "^0.3.0-rc.4",
+    "@deepseek-ai/dsh-mcp-client": "^0.3.0-rc.4",
+    "@deepseek-ai/dsh-scope": "^0.3.0-rc.4",
     "react": "^18.2.0"
   },
   "peerDependenciesMeta": {
@@ -53,9 +53,9 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.4",
-    "@deepseek-ai/dsh-mcp-client": "^0.1.7-rc.2",
-    "@deepseek-ai/dsh-scope": "0.1.7-rc.2",
+    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/dsh-mcp-client": "^0.3.0-rc.4",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.4",
     "@types/node": "^22.20.0",
     "react": "^18.2.0",
     "typescript": "~5.9.3",
@@ -67,13 +67,7 @@
     "lint:client": "node scripts/client-lint.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "agent-scope-smoke": "node scripts/verify-codegraph-agent-scope.mjs",
-    "agent-integration-smoke": "node scripts/verify-codegraph-agent-integration.mjs",
-    "per-workspace-smoke": "node scripts/verify-codegraph-per-workspace.mjs",
-    "indexforce-smoke": "node scripts/verify-codegraph-indexforce.mjs",
-    "host-contract-smoke": "node scripts/verify-codegraph-host-contract.mjs",
-    "client-ui-smoke": "node scripts/verify-codegraph-client-ui.mjs",
-    "cg69-real-cordis-smoke": "node scripts/verify-cg69-real-cordis.mjs"
+    "indexforce-smoke": "node scripts/verify-codegraph-indexforce.mjs"
   },
   "files": [
     "lib",

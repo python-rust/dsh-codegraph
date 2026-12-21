@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import {
   REL_LIMIT,
   adoptionText,
+  bridgeStatusView,
   buildFunctionTree,
   buildQuery,
   featureRuleOf,
@@ -15,9 +16,7 @@ import {
   moduleAnchorOf,
   moduleKindEvidence,
   moduleKindOf,
-  nextRetryDelayMs,
   positiveIntText,
-  processSectionCopy,
   queryOutputEmpty,
   seenAgoText,
   shortPath,
@@ -31,7 +30,7 @@ import {
  *
  * 为什么只有这几个函数：client-src/index.js 剩下的部分都要 React / DOM 才能跑，而仓库的
  * 测试底座（vitest.config.ts）刻意只收宿主半体、也没装 react / jsdom。纯判定抽到
- * client-src/pure.js 后可以在这里直接测——CG11 / CG15 / CG17 三条修复的判定核心从此有了
+ * client-src/pure.js 后可以在这里直接测——CG11 / bridge 状态 / CG17 三条的判定核心从此有了
  * 自动化防线，不再只靠「人工点卡片」。
  *
  * 注意：本文件 import 的是**源码** pure.js，不是构建产物 client.js。产物那一侧由 CI 的
@@ -98,8 +97,30 @@ describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
     expect(staleReasons('boom')).toEqual([])
   })
 
-  it('真值不是布尔 true 时不算信号（CLI 给字符串 "true" 不该误报）', () => {
+  it('真值不是布尔 true 或 mismatch 对象时不算信号（CLI 给字符串 "true" 不该误报）', () => {
     expect(staleReasons({ reindexRecommended: 'true', worktreeMismatch: 1 })).toEqual([])
+    expect(staleReasons({ worktreeMismatch: 'true' })).toEqual([])
+    expect(staleReasons({ worktreeMismatch: [] })).toEqual([])
+  })
+
+  it('CLI 1.6.7 的 worktreeMismatch 对象（顶层或 index.* 下）也识别为过期信号', () => {
+    const mismatch = { worktreeRoot: '/wt', indexRoot: '/main' }
+    expect(staleReasons({ worktreeMismatch: mismatch }, t)).toEqual(['status.reasonWorktree'])
+    expect(staleReasons({ version: '1.6.7', index: { worktreeMismatch: mismatch } }, t)).toEqual([
+      'status.reasonWorktree',
+    ])
+    expect(staleReasons({ worktreeMismatch: null })).toEqual([])
+    expect(staleReasons({ index: { worktreeMismatch: null } })).toEqual([])
+    expect(staleReasons({ worktreeMismatch: false })).toEqual([])
+    // 对象与其它信号同时存在时不重复、不丢失其它信号
+    expect(staleReasons({ reindexRecommended: true, worktreeMismatch: mismatch }, t)).toEqual([
+      'status.reasonReindex',
+      'status.reasonWorktree',
+    ])
+    // 顶层 true + index.* 对象只报一条
+    expect(staleReasons({ worktreeMismatch: true, index: { worktreeMismatch: mismatch } }, t)).toEqual([
+      'status.reasonWorktree',
+    ])
   })
 
   it('index 字段不是对象时退回顶层读，不抛错', () => {
@@ -109,28 +130,56 @@ describe('CG11：staleReasons 汇总 CLI 的过期信号', () => {
   })
 })
 
-describe('CG15：nextRetryDelayMs 的退避阶梯', () => {
-  it('从 1s 起步', () => {
-    expect(nextRetryDelayMs(0)).toBe(1_000)
+describe('bridge-only 只读状态：bridgeStatusView 的状态行与问题说明', () => {
+  const readyBridge = { state: 'ready', tools: ['codegraph_explore'], registeredTools: 1 }
+
+  it('ready：状态行读真实计数，有工具时不给问题', () => {
+    const view = bridgeStatusView(readyBridge, { tools: 1, reason: '已就绪' }, '', t)
+    expect(view).toEqual({
+      state: 'ready',
+      tools: 1,
+      upstream: 1,
+      ready: true,
+      statusLine: 'bridge.statusLine(state=ready,tools=1,upstream=1)',
+      problem: '',
+    })
   })
 
-  it('逐次翻倍', () => {
-    expect(nextRetryDelayMs(1_000)).toBe(2_000)
-    expect(nextRetryDelayMs(2_000)).toBe(4_000)
-    expect(nextRetryDelayMs(8_000)).toBe(16_000)
+  it('mcpIntegration=false：tools=0 时把 reason 与 nextStep 一起透出', () => {
+    const view = bridgeStatusView(
+      { state: 'stopped', tools: [], registeredTools: 0 },
+      { tools: 0, reason: 'MCP 桥接已关闭', nextStep: '在卡片中开启' },
+      '',
+      t,
+    )
+    expect(view.ready).toBe(false)
+    expect(view.statusLine).toBe('bridge.statusLine(state=stopped,tools=0,upstream=0)')
+    expect(view.problem).toBe('MCP 桥接已关闭list.separator在卡片中开启')
   })
 
-  it('封顶 30s，且到顶后稳定不再增长', () => {
-    expect(nextRetryDelayMs(16_000)).toBe(30_000)
-    expect(nextRetryDelayMs(30_000)).toBe(30_000)
-    expect(nextRetryDelayMs(60_000)).toBe(30_000)
+  it('迁移阻断：缺 mcpTools 时回落到 blockedReason', () => {
+    const view = bridgeStatusView({ state: 'stopped', tools: [], registeredTools: 0 }, null, '外部手工行', t)
+    expect(view.problem).toBe('bridge.blocked(reason=外部手工行)')
   })
 
-  it('走满整条阶梯：0 → 1s → 2s → 4s → 8s → 16s → 30s → 30s', () => {
-    const ladder = [0]
-    // 起始 0（首次失败）之上要走 7 步才到「封顶后再一次」：1s→2s→4s→8s→16s→30s→30s
-    for (let index = 0; index < 7; index++) ladder.push(nextRetryDelayMs(ladder[index]))
-    expect(ladder).toEqual([0, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+  it('bridge failed：缺 mcpTools 时回落到 bridge.error', () => {
+    const view = bridgeStatusView({ state: 'failed', tools: [], registeredTools: 0, error: 'boom' }, undefined, '', t)
+    expect(view.problem).toBe('bridge.failedDetail(error=boom)')
+  })
+
+  it('bridge 缺失：状态行明确说未知，仍按 mcpTools 给出下一步', () => {
+    const view = bridgeStatusView(null, { tools: 0, reason: '插件已停用', nextStep: '启用插件' }, '', t)
+    expect(view.state).toBe('unknown')
+    expect(view.upstream).toBe(0)
+    expect(view.ready).toBe(false)
+    expect(view.statusLine).toBe('bridge.unknown')
+    expect(view.problem).toBe('插件已停用list.separator启用插件')
+  })
+
+  it('有工具时不显示迁移/错误说明（旧态不能压过 ready）', () => {
+    const view = bridgeStatusView({ ...readyBridge, error: 'stale' }, { tools: 1, reason: 'ok' }, '旧的阻断原因', t)
+    expect(view.ready).toBe(true)
+    expect(view.problem).toBe('')
   })
 })
 
@@ -440,8 +489,8 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
    *      破坏性的撤销索引完全同样式混在一行。
    *   3. 查询区混了两个工作流：符号查询（搜索/探索/上下文）和「改动文件 → 影响面」
    *      是两种不同心智，却共享一行参数。
-   *   4. Agent 集成四个开关视觉同权：轻量开关（跟随/公告/指引）与改 MCP 拓扑的
-   *      per-agent 隔离长得一样。
+   *   4. Agent 集成三个开关视觉同权：公告 / 使用指引是 prompt 注入，MCP 桥接是
+   *      进程与工具拓扑——前者轻量、后者改运行形态，不该混成一行。
    *
    * 修法是**重排 + 分层**而不是删功能。下面钉的是这次重构的核心性质，
    * 免得下次「顺手调一下」又把状态塞回底部、把按钮拍平。
@@ -574,13 +623,54 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
     expect(details, '诊断包应默认折叠').not.toContain('open: true')
   })
 
-  it('Agent 集成拆两行：「跟随与提示词」与「MCP 挂载」分开', () => {
-    expect(src).toContain("t('panel.rowFollow')")
+  it('Agent 集成只保留三个开关：公告 / 使用指引 / MCP 桥接（旧模式控件已删除）', () => {
+    expect(src).toContain("t('panel.rowPrompts')")
     expect(src).toContain("t('panel.rowMcp')")
-    expect(pos("t('panel.rowFollow')")).toBeLessThan(pos("t('panel.rowMcp')"))
-    // per-agent 开关必须在 MCP 挂载子行里（不能在提示词那行）
-    expect(pos("t('panel.rowMcp')")).toBeLessThan(pos("t('check.perAgent')"))
+    expect(src).toContain("t('check.mcpIntegration')")
+    expect(pos("t('panel.rowPrompts')")).toBeLessThan(pos("t('panel.rowMcp')"))
+    // 公告 / 指引在提示词行，MCP 桥接开关在 MCP 行
     expect(pos("t('check.guidance')")).toBeLessThan(pos("t('panel.rowMcp')"))
+    expect(pos("t('panel.rowMcp')")).toBeLessThan(pos("t('check.mcpIntegration')"))
+    // 三个开关都写真实 settings key
+    expect(src).toContain("toggleSetting('announceToAgent'")
+    expect(src).toContain("toggleSetting('usageGuidance'")
+    expect(src).toContain("toggleSetting('mcpIntegration'")
+    for (const legacy of [
+      "toggleSetting('mcpScope'",
+      "toggleSetting('followSession'",
+      "t('check.perAgent')",
+      "t('check.shared')",
+      "t('check.bridge')",
+      "t('check.followSession')",
+      'SummaryMaxProcs',
+      'SummaryIdleRecycle',
+      '/summary/processes',
+      'installSessionReporter',
+      '/api/dsh-codegraph/follow',
+    ]) {
+      expect(src, `旧模式残留：${legacy}`).not.toContain(legacy)
+    }
+    // 不再读旧 API 字段；bridge 状态用新合同的 bridge / mcpTools / blockedReason
+    for (const legacy of [
+      'data.mcpScope',
+      'data.effectiveMcpScope',
+      'data.mcpScopeReason',
+      'data.followSession',
+      'data.sessionPath',
+      'data.mcpOnDemand',
+      'data.maxMcpProcesses',
+      'data.idleRecycleMinutes',
+      'data.recommendedMaxMcpProcesses',
+      'data.agentMounts',
+      'data.mcp ',
+      'data.host',
+    ]) {
+      expect(src, `仍在读旧 API 字段：${legacy}`).not.toContain(legacy)
+    }
+    expect(src).toContain('data.mcpTools')
+    expect(src).toContain('data.bridge')
+    expect(src).toContain('data.blockedReason')
+    expect(src).toContain('bridgeStatusView(')
   })
 })
 
@@ -676,7 +766,9 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
     // Agent 集成里不该再有它们
     const agent = src.slice(pos("group(t('panel.groupAgent')"))
     expect(agent, 'Agent 集成里不该再有 CLI 警告').not.toContain('cliWarning ?')
-    expect(agent, 'Agent 集成里不该再有托管行警告').not.toContain('defaultWarning ?')
+    expect(agent, 'Agent 集成里不该再有桥接问题警告').not.toContain('bridgeIssue ?')
+    // 桥接问题来自新字段（mcpTools.reason/nextStep、blockedReason、bridge.error）
+    expect(src).toContain('bridgeView.problem')
   })
 
   it('三个查询按钮有就地说明（信息不能只藏在 title 悬停里）', () => {
@@ -1399,55 +1491,6 @@ describe('功能树：审查回归', () => {
   })
 })
 
-describe('项目汇总：per-workspace 的「进程情况」按连接与会话计数', () => {
-  it('per-workspace：连接数用 processes，挂载行按 agents（会话）计，不把会话说成进程', () => {
-    const view = processSectionCopy('per-workspace', 1, 2, t)
-    expect(view.title).toBe('summary.processesSharedTitle')
-    expect(view.count).toBe('summary.processesSharedCount(n=1,m=2)')
-    expect(view.meta).toBe('summary.processesSharedMeta(n=1)')
-    expect(view.hint).toBe('summary.processesSharedHint')
-    expect(view.closeOne).toBe('summary.closeOneShared')
-    expect(view.closeOneConfirm).toBe('summary.closeOneSharedConfirm')
-    expect(view.closeOneYes).toBe('summary.confirmRelease')
-    expect(view.closeAll).toBe('summary.closeShared')
-    expect(view.closeAllConfirm).toBe('summary.closeSharedConfirm(m=2)')
-    expect(view.closeOneDone(1)).toBe('summary.closeOneSharedDone(n=1)')
-    expect(view.closeAllDone(2)).toBe('summary.closeSharedDone(n=2)')
-  })
-
-  it('per-workspace：连接还在但会话数为 0 时不用「0 个会话」的句子', () => {
-    const view = processSectionCopy('per-workspace', 1, 0, t)
-    expect(view.count).toBe('summary.processesSharedCountBare(n=1)')
-    expect(view.closeAllConfirm).toBe('summary.closeSharedConfirmBare')
-  })
-
-  it('per-workspace：没有连接时明确说没有共享连接，而不是列出会话', () => {
-    const view = processSectionCopy('per-workspace', 0, 0, t)
-    expect(view.count).toBe('summary.processesSharedNone')
-    expect(view.meta).toBe('summary.processesSharedMeta(n=0)')
-  })
-
-  it('per-agent：保持原来的进程文案与计数', () => {
-    const view = processSectionCopy('per-agent', 2, 2, t)
-    expect(view.title).toBe('summary.processes')
-    expect(view.count).toBe('summary.processesCount(n=2)')
-    expect(view.meta).toBe('summary.processesMeta(n=2)')
-    expect(view.hint).toBe('summary.processesHint')
-    expect(view.closeOne).toBe('summary.closeOne')
-    expect(view.closeOneConfirm).toBe('summary.closeOneConfirm')
-    expect(view.closeOneYes).toBe('summary.confirm')
-    expect(view.closeAll).toBe('summary.closeProcesses')
-    expect(view.closeAllConfirm).toBe('summary.closeConfirm(n=2)')
-    expect(view.closeOneDone(1)).toBe('summary.closeDone(n=1)')
-    expect(view.closeAllDone(2)).toBe('summary.closeDone(n=2)')
-  })
-
-  it('per-agent：没有进程时仍是原来的「没有常驻进程」', () => {
-    expect(processSectionCopy('per-agent', 0, 0, t).count).toBe('summary.processesNone')
-  })
-})
-
-
 /*
  * 评审回归（2026-12-07）：跨项目临时态必须随「选中的项目」复位。
  *
@@ -1465,11 +1508,10 @@ describe('项目汇总：跨项目临时态必须复位（2026-12-07 评审回�
     expect(src, '确认文案没说清是哪个项目').toContain("t('summary.maintenance.confirmUninit', {")
   })
 
-  it('页面级的编辑草稿 / 进程确认随选中项目复位', () => {
+  it('页面级的编辑草稿随选中项目复位（旧进程确认态已删除）', () => {
     expect(src, '切项目时没清编辑草稿：A 的描述会被存到 B')
       .toMatch(/setEditingSummary\(false\)[\s\S]{0,500}\[selectedPath\]\)/)
-    expect(src, '切项目时没清进程确认：A 的确认会作用在 B 的进程上')
-      .toMatch(/setPendingAgentId\(''\)[\s\S]{0,300}\[selectedPath\]\)/)
+    expect(src, '旧进程确认态不该再回来').not.toContain('pendingAgentId')
   })
 
   it('查询页的结果随项目复位，并带请求序号防止旧响应覆盖新结果', () => {
@@ -1481,5 +1523,39 @@ describe('项目汇总：跨项目临时态必须复位（2026-12-07 评审回�
   it('删除索引的确认按钮走宿主 danger 配方（client-lint 按类名识别，改名即盲区）', () => {
     expect(src, '确认按钮不是 danger 类').toContain("className: 'cgs_btnDanger'")
     expect(src, '缺少 danger 配方的样式规则').toContain('.cgs_btnDanger:hover:not(:disabled)')
+  })
+})
+
+describe('项目汇总：bridge-only 设置与概览', () => {
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'client-src', 'index.js'), 'utf8')
+
+  it('全局设置只保留三个开关，并展示桥接状态与阻断原因', () => {
+    for (const key of ['summary.checkAnnounce', 'summary.checkGuidance', 'summary.checkMcpIntegration']) {
+      expect(src, `缺少开关：${key}`).toContain(`t('${key}')`)
+    }
+    expect(src).toContain('bridgeStatusView(data.bridge, data.mcpTools, data.blockedReason, t)')
+    expect(src).toContain("handlers.patch({ mcpIntegration: value })")
+    expect(src).not.toContain('summary.checkPerAgent')
+    expect(src).not.toContain('summary.checkShared')
+    expect(src).not.toContain('summary.checkBridge')
+    expect(src).not.toContain('summary.checkFollow')
+    expect(src).not.toContain('handlers.patch({ followSession:')
+    expect(src).not.toContain("handlers.patch({ mcpScope:")
+  })
+
+  it('概览不再渲染每会话/每项目进程表', () => {
+    expect(src).not.toContain('summary.processes')
+    expect(src).not.toContain('summary/processes')
+    expect(src).not.toContain('cgs_agentRow')
+    expect(src).not.toContain('summary.closeProcesses')
+  })
+
+  it('当前项目语义改为 GUI 当前项目：按钮文案与提示不涉及 MCP 热切换', () => {
+    expect(src).toContain("t('summary.currentProject')")
+    expect(src).toContain("t('summary.setCurrent')")
+    expect(src).toContain("t('panel.setCurrentTitle')")
+    expect(src).toContain("t('btn.setCurrent')")
+    expect(src).not.toContain("t('panel.setDefaultTitle')")
+    expect(src).not.toContain("t('btn.setDefault')")
   })
 })

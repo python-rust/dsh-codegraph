@@ -12,7 +12,7 @@
  * >   ⑤ UI12 不再假设设置面板是文档里第一个 `[role=dialog]`（引导弹窗会抢），并在开设置前
  * >      关掉「添加一个 API Key」引导弹窗。
  * > UI11 现在是 **WARN 而不是 FAIL**：沙箱里 `posix_openpt` 被拒（见
- * > [docs/agent-real-test.md § 三条硬约束 ②](../docs/agent-real-test.md)），而 xterm 本身已初始化
+ * > `dsh-plugin-kit` monorepo 的 `docs/agent-real-test.md` § 三条硬约束 ②），而 xterm 本身已初始化
  * > ——环境限制不该记成代码回归，原文照抄进详情。
  *
  * 为什么不需要 Windows 真机：客户端半体是纯浏览器 JS，与宿主平台无关；它消费的

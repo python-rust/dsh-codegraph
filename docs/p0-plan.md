@@ -1,9 +1,18 @@
 # P0：agent 侧改 per-agent scoped MCP 挂载
 
-> **2026-12 本地 fork 补注**：新增 `mcpScope: 'per-workspace'`（同一索引根下的会话/子代理共享一个
-> `dsh-mcp-client` 连接，工具定义与 server instructions 复制进各 agent scope）。默认值仍为
-> `'per-agent'`；设计、边界与本机验证见包 README 的「按工作区共享 MCP（per-workspace）」一节与
-> `scripts/verify-codegraph-per-workspace.mjs`。下文是 per-agent 的原始设计记录。
+> **阶段 4（2026-12-21）历史标注：本文已由 bridge-only 唯一模式取代，仅作历史设计记录。**
+> 旧 `managed` / `per-agent` / `per-workspace` 三模式及 `mcpScope` / `followSession` /
+> `maxMcpProcesses` / `idleRecycleMinutes` 已删除；MCP 只保留 `src/bridge.ts`（root 工具 + 显式
+> `projectPath`）。文中提到的 `scripts/verify-codegraph-agent-scope.mjs` /
+> `verify-codegraph-per-workspace.mjs` / `verify-codegraph-host-contract.mjs` 等旧真机脚本已删除；
+> 用户决定跳过真实宿主 smoke（不新增 bridge 真机 smoke），当前仅保留 `scripts/verify-codegraph-indexforce.mjs`
+> （本轮未运行）。
+
+> **2026-12 本地 fork 补注（历史）**：曾新增 `mcpScope: 'per-workspace'`（同一索引根下的会话/子代理共享一个
+> `dsh-mcp-client` 连接，工具定义与 server instructions 复制进各 agent scope），当时默认值为
+> `'per-agent'`。**阶段 4 已删除 per-workspace 模式、README 中的对应章节与
+> `scripts/verify-codegraph-per-workspace.mjs`**；本条仅作历史记录，不再有现行设计/验证入口。
+> 下文是 per-agent 的原始设计记录。
 
 > 2026-09-22。状态：**已实现**（默认 `managed`，`mcpScope: 'per-agent'` 显式开启）。
 >
@@ -23,8 +32,8 @@
 
 方案原先只靠**读源码**推断机制。开工前先做了一个可复跑的实验，用最小 Cordis 根 + 两个
 `createScope` 造的假 agent，各自挂一份真 `dsh-mcp-client`，实测 A–E 五个问题。
-脚本已固化为 [`scripts/verify-codegraph-agent-scope.mjs`](../../../scripts/verify-codegraph-agent-scope.mjs)
-（**10/10 通过**，`node scripts/verify-codegraph-agent-scope.mjs` 可复跑）。
+脚本曾固化为 `scripts/verify-codegraph-agent-scope.mjs`（该脚本已在阶段 4 随旧模式删除，此处仅存历史记录）
+（**10/10 通过**，当时可用 `node scripts/verify-codegraph-agent-scope.mjs` 复跑）。
 
 | 问题 | 结论 |
 | --- | --- |

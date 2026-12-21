@@ -22,10 +22,10 @@
 > 漏两处）。条目编号保持不变，各处「维护规则 N」的引用继续有效；**包特有的东西不在上收范围**
 > ——本文件开头的「本包不拆索引 / 字典两张表」自述、下面的 ⚠️ 标注都留在原地。
 
-1. **新缺陷只做两件事** → [conventions.md § 编号规范 硬规矩 7](../../docs/conventions.md#编号规范)。
-2. **索引表的归档判据** → [同上，硬规矩 8](../../docs/conventions.md#编号规范)。
-3. **索引表的写入纪律** → [同上，硬规矩 4](../../docs/conventions.md#编号规范)。
-4. **阈值 / 口径 / 基线数字只增不改** → [conventions.md § 文档分档 三条纪律第 3 条](../../docs/conventions.md#文档分档)。
+1. **新缺陷只做两件事** → 见 dsh-plugin-kit monorepo 的 `docs/conventions.md` § 编号规范 硬规矩 7（本独立仓库未随附该文件）。
+2. **索引表的归档判据** → 同上，硬规矩 8（dsh-plugin-kit monorepo 的 `docs/conventions.md`，本独立仓库未随附）。
+3. **索引表的写入纪律** → 同上，硬规矩 4（dsh-plugin-kit monorepo 的 `docs/conventions.md`，本独立仓库未随附）。
+4. **阈值 / 口径 / 基线数字只增不改** → 见 dsh-plugin-kit monorepo 的 `docs/conventions.md` § 文档分档 三条纪律第 3 条（本独立仓库未随附）。
 
 > ⚠️ **标注（本次未擅改）——本次改动涉及的四处口径问题：**
 >
@@ -40,6 +40,16 @@
 > 4. **待办与 ROADMAP 的口径不一致**：本文原「待办 / 路线图」一节的 8 项已迁入
 >    [ROADMAP.md](./ROADMAP.md)，而 ROADMAP 的「已完成」一节把其中多数标为 ✅。
 >    **两边原文都保留**，不替任何一边下结论。
+
+> **阶段 4（2026-12-21）历史说明：旧 MCP 模式已下线。** MCP 挂载已收口为 bridge-only
+> （`src/bridge.ts` 唯一模式：单上游、中性 cwd、root 工具要求显式绝对 `projectPath`）；旧 `managed` /
+> `per-agent` / `per-workspace` 三模式、共享连接池、idle 回收、按需原生工具、`followSession` /
+> `maxMcpProcesses` 及托管行写入链路均已删除。下表中涉及旧模式的条目（如 CG12 / CG14 / CG50 /
+> CG57 / CG62 / CG69 / CG70 / CG71 等）**保留原编号与原文**，仅作代码考古，不代表现行代码路径。
+> 阶段 4 未新增 CG 编号，编号与计数规则不变。文内提到的旧真机脚本（`verify-codegraph-agent-scope.mjs`、
+> `verify-codegraph-agent-integration.mjs`、`verify-codegraph-per-workspace.mjs`、`verify-cg69-real-cordis.mjs`、
+> `check-codegraph-per-agent.mjs`、`verify-codegraph-host-contract.mjs`、`verify-codegraph-client-ui.mjs`）已删除；
+> 用户决定跳过真实宿主 smoke，不新增 bridge 真机 smoke，仅保留 `scripts/verify-codegraph-indexforce.mjs`（本轮未运行）。
 
 ## 现状
 
@@ -123,7 +133,7 @@ CG32–CG34 **因原文从未随附而关闭**，不再挂账）。索引表的�
 | CG36 | kit `killProcessTree` POSIX 分支无条件先打 `-pid`，而 dsh-mcp 的连接测试子进程不是组长（mcp:646 无 detached）——正常 ESRCH 被吞，窄窗口是「子进程已退出且 pid 被复用为组长」；这是另一个包的行为改变 | kit 加 `{ group }` 选项且**默认关**：只有 codegraph 运行器（自己 detached 启动）显式 opt-in，dsh-mcp 经默认路径回到「只单杀」的原语义 |
 | CG37 | CG08 的引用计数在闭包里、节点却文档级共享：同一份 client.js 被再次执行（HMR / 重载不换 document）时，新一代 `ensureStyle` 命中旧节点早退、`styleEl` 恒 undefined 摘不掉；反向旧代卸载摘掉新代在用的节点 | 计数改挂在**元素 dataset** 上（`cgRefs`）：ensure/release 都按 id 找节点、增减 dataset——跨代共享的节点配跨代共享的计数 |
 | CG38 | `build-client.mjs` 用**字符串** replace 内联 pure.js：内容里一旦出现 `$&` / `$'` / `$1` 会被当替换模式吃掉，且确定性、CI 照绿（当前 pure.js 零 `$`，潜伏） | 改函数替换 `replace(markerPattern, () => inlined)`；用含 `$& $1` 的探针实测穿透，pure.js 已还原 |
-| CG39 | **「init 只走 `init -- <path>`」偶发失败（两个独立成因，第二个才是主因）**：① 共享夹具 `emptyDir` 被 stub 写过 `.codegraph/`，复用即 409；② **断言本身写错**——`expect(argvToString).not.toContain('-y')` 会在整串输出上做子串匹配，而 `mkdtempSync` 的后缀是随机的，实测路径 `…/dsh-cg-route-yoKvfJ/…` 里就带 `-y`，于是「十次里红一次」且每次红在不同机器/运行上，看起来像产品 bug（全仓并行运行时更易命中） | ① 该用例与 409 用例各自 `mkdtempSync` 现造目录，删掉共享夹具；② 改为**解析 argv 后逐项比对**：`argv.filter(a => a.startsWith('-') && a !== '--')` 必须为空 + 完整 argv 相等（`--` 是位置参数终止符不是选项）。两个成因都已验证：前者同进程连续两次 init → 200 后 409；后者用含 `-y` 的路径直接复现旧断言判红、新断言通过 |
+| CG39 | **「init 只走 `init -- <path>`」偶发失败（两个独立成因，第二个才是主因）**：① 共享夹具 `emptyDir` 被 stub 写过 `.codegraph/`，复用即 409；② **断言本身写错**——`expect(argvToString).not.toContain('-y')` 会在整串输出上做子串匹配，而 `mkdtempSync` 的后缀是随机的，实测路径 `…/dsh-cg-route-yoKvfJ/…` 里就带 `-y`，于是「十次里红一次」且每次红在不同机器/运行上，看起来像产品 bug（全仓并行运行时更易命中） | ① 该用例与 409 用例各自 `mkdtempSync` 现造目录，删掉共享夹具；② 改为**解析 argv 后逐项比对**：`argv.filter(a => a.startsWith('-') && a !== '--')` 必须为空 + 完整 argv 相等（`--` 是位置参数终止符不是选项）。两个成因都已验证：前者同进程连续两次 init → 200 后 409；后者用含 `-y` 的路径直接复现旧断言判红、新断言通过（注：阶段 2 起 init 参数统一为 `init --yes --local-only -- <path>`，本条记录的是当时旧口径用例的修复） |
 | CG40 | **采纳率分类器错收**：第一版只匹配「read / search」词根，于是 `read_image`（真实历史 248 次）、`read_pdf`、`web_search`（19 次）被算成「代码探索」——读截图、搜网页跟 codegraph 毫无关系，单这一个错误把分母灌了 11%（2344 → 2077 次），采纳率 2.2% 被压到 2.0%；反向问题是宽口径把 `read` 全算进分母，而 `read` 真实占 1956 次（grep 只有 100 次），导致「2.2%」这种会误导人的数字 | 加 `NON_EXPLORATORY_PATTERNS`（媒体 / 网络 / 文档类先判 other，先于文件探索匹配）；新增窄口径 `discovery`（grep/glob/search/find/list，排除 read），`/metrics` 与卡片同时报两个口径并标注主口径。实测数据与结论见 [docs/adoption-audit.md](./docs/adoption-audit.md) |
 | CG41 | **自动重建与 CLI 探测的竞态**：门禁写成 `cliProbeState.available !== true` 时，探测（挂载后异步跑，实测 200–300ms）尚未落地的窗口里，会话的第一条 `user/message` 会被静默跳过——表现为「自动重建时好时坏」。这是写用例时才暴露的：同一份代码三次断言里有一次不查 status | 判据改为只在**已确认不可用**（`=== false`）时跳过；代价是 CLI 真缺失时每项目多起一次注定失败的子进程，可接受。用例「每项目每次运行最多一次」与「索引新鲜」正是钉这个竞态的 |
 | CG42 | **文档里的宿主版本基线自相矛盾**：README 称「已在 `0.1.5-rc.2` 上实测全链路」，DEFECTS 记的审计基线却是 `0.1.0-rc.7`，而本机实际在跑的是 **`0.1.6-alpha.2`**（`dsh.engines.dsh` 声明的下限 `>=0.1.2-rc.1` 又是第四个数）。三个版本号并存，谁也没说清「哪一档是验证过的」；且 `0.1.5-rc.2` 那句「实测」没有任何可复跑的脚本，而单测的 fake req/res 覆盖不到浏览器半体的供给面 | README 兼容性一节改为**版本矩阵**：每一档注明**验证方式**，`0.1.6-alpha.2` 挂 `scripts/verify-codegraph-host-contract.mjs`（真宿主 25/25），`0.1.5-rc.2` 如实标注「当时无脚本、覆盖不到供给面」，`0.1.0-rc.7` 说明它是审计当时的包版本、与本机安装的不是同一个；`0.1.2-rc.1` 明确为**声明下限 ≠ 已实测下限**。新增的真机脚本同时补上了长期缺失的「宿主契约」端到端（此前只有 indexForce 那一条） |

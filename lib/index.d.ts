@@ -5,91 +5,34 @@
  * 调用链、影响面等能力暴露成 /api/dsh-codegraph/* 路由；浏览器半体
  * （./client）把这些路由渲染成插件配置里的「Codegraph」卡片。
  *
- * 与 MCP 的关系：MCP 让模型直接调用 codegraph_explore（**本机 codegraph 1.6.0 实测
- * `tools/list` 只返回这一个工具**——历史注释里写的 `codegraph_node` 并不存在，见
- * `mcp__codegraph__codegraph_explore` 的工具表）；本插件补上 Web GUI、人工操作
- * （sync/index）和 systemPrompt 自动提示。
- * 此外本插件托管 codegraph MCP 服务器行（~/.dsh/cordis.patch.yml）：把
- * `codegraph serve --mcp` 子进程的 cwd 与默认项目路径对齐——dsh-mcp-client
- * 不声明 MCP roots 能力，服务器只能从 cwd 向上找 .codegraph/，宿主从家
- * 目录启动时所有工具都会拿到 "No CodeGraph project is loaded"。默认项目
- * 路径变化（卡片一键切换 / 配置修改）即同步重写该行，watchUserPatches
- * 热加载后 MCP 服务器自动挂载到新项目。
+ * 与 MCP 的关系：MCP 让模型直接调用 codegraph_explore；本插件补上 Web GUI、人工操作
+ * （sync/index）和 systemPrompt 自动提示。MCP 只有唯一模式：单例 bridge（一条中性 cwd
+ * 上游 + root scope 稳定代理工具，调用必须显式传绝对 projectPath）。旧托管行/挂载模式
+ * 已删除；启动时只迁移并停用旧托管行，不再向 profile 写 MCP 行。
  */
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
-import type { McpScopeMode } from './scope.js';
-import type { BridgeStatus } from './bridge.js';
-export type { McpScopeMode } from './scope.js';
+import type { BridgeService, BridgeStatus } from './bridge.js';
+import type { ExternalCodegraphRowInfo, FileMigrationSummary, MigrationStatus } from './managed-mcp-migrate.js';
+import { findGitWorktreeRoot, indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs } from './index-maintenance.js';
+export { findGitWorktreeRoot, indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs, };
 export interface Config {
-    /** 关闭整个插件（不注册路由、不发布提示）。默认开。 */
+    /** 关闭整个插件（不注册路由、不发布提示、不迁移也不写 profile）。默认开。 */
     enabled?: boolean;
+    /** bridge MCP 总开关。默认开；关闭时停止 bridge、不注册 root 代理，但旧行迁移仍执行。 */
+    mcpIntegration?: boolean;
+    /** GUI/API 当前项目路径（项目列表 / 汇总选择）；MCP 任何路径都不读取它。默认 `process.cwd()`。 */
+    defaultPath?: string;
     /** 是否向 agent 注入插件能力公告。默认开。 */
     announceToAgent?: boolean;
     /** 是否向 systemPrompt 注入 CodeGraph 使用指引（CODEGRAPH_START 区块）。默认开。 */
     usageGuidance?: boolean;
     /** codegraph CLI 命令，默认 `codegraph`。 */
     command?: string;
-    /** 默认项目路径，默认 `process.cwd()`。 */
-    defaultPath?: string;
-    /**
-     * 是否托管 codegraph MCP 服务器行（cwd 对齐默认项目路径，变更即热切换）。
-     * 默认开。关闭时撤销本插件写入的托管行，不碰 MCP 卡片的托管区块。
-     */
-    mcpIntegration?: boolean;
-    /**
-     * 是否让托管行的 cwd 跟随当前活动会话的项目（默认开）。
-     *
-     * 开：会话切到某个**已索引**项目时，托管行 cwd 自动对齐它；会话目录没有索引时
-     * 回落到 defaultPath。关：始终用 defaultPath（「设为默认项目」会把这一项关掉，
-     * 因为那是一次显式指定）。
-     *
-     * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` / `'bridge'` 时本项无意义——
-     * 这些模式下 MCP 连接不按会话跟随，没有「跟谁走」这回事（预设值仍原样保留，切回
-     * managed 即恢复）。
-     */
-    followSession?: boolean;
-    /**
-     * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'` / `'bridge'`）。
-     *
-     * - `'managed'`：在 `~/.dsh/cordis.patch.yml` 里维护**一行**托管，cwd 按会话热切换。
-     *   时分复用：一台 MCP 服务器同一时刻只服务一个项目，且这行建在**根 scope** 上——
-     *   家目录 / 没有 `.codegraph/` 的仓库里开的会话也会继承它（工具名相同、语义随全局
-     *   cwd 漂移，见 src/scope.ts 文件头）。
-     * - `'per-agent'`（默认）：在每个 agent **自己的 scope** 里挂一份 `dsh-mcp-client`
-     *   （`cwd` = 该 agent 会话目录解析出的索引根），并用 `agent/disposed` 回收。
-     *   语义不再随全局 cwd 漂移、也不再写盘热重载；且**会话目录没有可用索引时该 agent
-     *   不挂**（不回落）——于是「没有索引的会话拿不到 codegraph 工具」成了默认行为。
-     *   代价是每个已索引会话一个子进程（实测空 Node 基线 ~40MB，见 docs/p0-plan.md）。
-     * - `'per-workspace'`（本地 fork 新增）：按**索引根**共享一个 `dsh-mcp-client` 连接——
-     *   同一工作区的所有会话和子代理（同 cwd 继承）复用同一个 MCP 服务器，不同工作区各自
-     *   一个。没有 `.codegraph/` 索引的会话仍不挂。连接由插件在私有 scope 中持有，工具按
-     *   agent scope 注册，因此工具名仍是 `mcp__codegraph__*`，也不会出现在无关会话里。
-     *   常驻上限在这个模式下按「同时存在的工作区连接数」计，`0` 仍表示按需；未设置（自动）
-     *   不再按推荐值的一半设限，避免会话数/工作区数被默认值悄悄截断。
-     * - `'bridge'`（本地 fork 新增，第一阶段实验模式）：插件宿主内单例 MCP 桥接——唯一
-     *   一条没有默认项目的上游 + 宿主 root scope 稳定代理工具；每次调用必须显式传绝对
-     *   `projectPath`。它不依赖 agent 事件面，工具对所有会话/子代理可见；`maxMcpProcesses`
-     *   不作用于它。维护（全量 index / uninit）走桥接的暂停/重启窗口。
-     *
-     * 前提不成立时（宿主没有 agent 事件面 / 存在区块外手工 codegraph 行 / MCP 总开关关闭）
-     * 会**退回 managed 并在卡片上说明原因**，不会静默降级——退回后行为与旧版一致（全局
-     * 那行照常服务所有会话）。bridge 不需要 agent 事件面，但仍受手工行与总开关约束。
-     * 回滚就是显式写 `'managed'`。
-     */
-    mcpScope?: McpScopeMode;
-    /**
-     * scoped 模式下允许常驻的 MCP 连接上限：未设置 / `-1` = 自动（per-agent 用本机推荐值
-     * 的一半；per-workspace 不设默认上限）、`0` = 按需（不常驻）、`N > 0` = 上限
-     * （per-workspace 按工作区连接数计）。
-     */
-    maxMcpProcesses?: number;
     /** 是否让 AI 写项目描述（默认开）。 */
     summaryAi?: boolean;
     /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
     summaryIntervalHours?: number;
-    /** 空闲回收分钟数（默认 60，最低 5，0 = 关闭回收；按 agent 是否在工作计时）。volatile：改完立即生效。 */
-    idleRecycleMinutes?: number;
     /**
      * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。
      * 默认 60000。超大仓库上 `status` 的首次数也会变慢，可按需调大。
@@ -108,15 +51,13 @@ export interface Config {
      */
     indexForce?: boolean;
     /**
-     * 是否在检测到索引过期（CLI 的 `reindexRecommended` 等信号）时**自动重建**。
-     * 默认**关**——重建在大仓库上是分钟级操作，不经用户同意就起进程不合适。
-     *
-     * 注意语义是「重建」而不是「增量同步」：实测（codegraph 1.6.0）
-     * `codegraph sync` 对「提取器版本落后」这种过期**返回 "Already up to date" 且不清除
-     * 信号**——`sync` 只处理文件改动，版本/提取器不匹配只有 `index` 能修。
-     * 详见 docs/adoption-audit.md 同一轮的实测记录。
+     * bridge 自动索引维护（阶段 2，安装级非 volatile 配置）。默认**开**：
+     *   - 显式 projectPath 指向未索引的 Git 仓库 / linked worktree 时自动执行
+     *     `codegraph init --yes --local-only -- <root>`；
+     *   - 已索引 root 出现过期信号时自动全量 `codegraph index -- <root>`（不带 --force）。
+     * 关闭后自动 init/rebuild 不写盘（手动 /init、/index 等入口照常）。
      */
-    autoReindex?: boolean;
+    autoIndex?: boolean;
 }
 /**
  * 运行时 Config schema——DSH ≥0.1.7 起它**同时就是本插件的 settings 存储**：
@@ -126,12 +67,11 @@ export interface Config {
  * 标 `.volatile()` 的字段是「卡片可改、且要求不重挂插件即生效」的那些：settings
  * 只允许写 volatile 路径，而 loader 对 volatile-only 变更会原地更新配置引用并发
  * `loader/volatile-update`（插件自己订阅重读，见 @hyzyn/dsh-kit 的 settingsEntryScope）。
- * 安装级旋钮（command / 超时 / indexForce / autoReindex / enabled）刻意保持非 volatile：
+ * 安装级旋钮（command / 超时 / indexForce / summaryAi / summaryIntervalHours / autoIndex / enabled）刻意保持非 volatile：
  * 它们只在挂载时生效，改动应走一次正常重挂。
- *
- * `mcpScope` 用 `z.string()` 而不是 `z.union([...])`：合法性由 `normalizeMcpScope`
- * 在读取处收口（非法值回落到默认模式，见 `DEFAULT_MCP_SCOPE`），与「配置面不让插件
- * 起不来」的约定一致。
+ * 旧字段（`mcpScope` / `followSession` / `maxMcpProcesses` / `idleRecycleMinutes` /
+ * `autoReindex`）已从 schema 删除；Schemastery 对未知键保持宽松，profile 里的旧键会被
+ * 忽略而不阻断加载。
  */
 export declare const Config: z;
 /** 一次 tool/call 的归类结果：codegraph / 文件探索 / 其它（不计入分母）。 */
@@ -172,7 +112,7 @@ export declare const emptyCounts: () => AdoptionCounts;
  * 为什么按键为「项目根」而不是会话 id：采纳率要回答的是「**这个仓库**里模型用不用
  * codegraph」，而同一个仓库可以有很多会话（换会话、开子 agent、重启宿主）。按会话
  * 分会把数据打散成一堆都不到 10 次的小样本，没有统计意义。项目根的解析口径与
- * 托管行 cwd、注入门禁完全一致（`resolveIndexedRoot` 命中祖先索引），所以
+ * 注入门禁、项目列表与采纳率完全一致（`resolveIndexedRoot` 命中祖先索引），所以
  * 「仪表说这个项目已索引」与「提示词确实注入了」永远同步。
  */
 export declare function foldToolCall(table: AdoptionTable, name: unknown, projectKey: string): AdoptionTable;
@@ -233,12 +173,11 @@ export interface IndexLookup {
  *
  * 1. **向上解析**：CLI 自己从 `--path` 向上找 `.codegraph/`（`codegraph status --json
  *    -- packages/codegraph` 实测返回 `projectPath=<仓库根>`、`initialized:true`）。旧的
- *    只看本目录实现让 monorepo 子目录里的会话永远判定「未索引」：followSession 永久回落、
+ *    只看本目录实现让 monorepo 子目录里的会话永远判定「未索引」：旧版本会永久回落、
  *    「设为默认项目」回 400 还诱导用户在子目录里再 init 一份嵌套索引、卡片同一屏先说
  *    「已索引」又说「不是有效索引」。现在与 CLI 同口径：从 path 向上走到**git 根为止**
  *    （没有 .git 就走到文件系统根），命中第一个带索引库的 `.codegraph/` 即 indexed，
- *    根就是那个目录。monorepo 里托管行的 cwd 因此钉在**仓库根**上——CLI 从那里向上
- *    找得到，从子目录向上也找得到，两边等价，但根才是「项目」。
+ *    根就是那个目录。CLI 从项目根向上找得到，从子目录向上也找得到，两边等价。
  * 2. **不能把家目录算成项目**：codegraph CLI 的安装目录就是 `~/.codegraph`（`current ->
  *    versions/<v>`、`bundles/`、`codegraph.lock`，没有任何 .db）。按目录存在判会把
  *    MCP 的 cwd 钉在家目录上并报告一切正常，而 `codegraph status --json -- ~` 实际
@@ -252,85 +191,20 @@ export declare function locateIndex(path: string): IndexLookup;
 export declare function indexState(path: string): IndexState;
 /**
  * 命中已索引时返回项目根（可能向上跳了几级），否则 undefined。
- * 「设为默认项目」与托管行 cwd 都用根：绑定子目录会把索引钉在半山腰（CG02）。
+ * 「设为默认项目」的祖先判定与 init/index 路由都用根：在子目录里操作不会把索引钉在半山腰（CG02）。
  */
 export declare function resolveIndexedRoot(path: string): string | undefined;
-export interface McpSyncDecision {
-    /** 期望的 MCP 服务器名（固定 codegraph）。 */
-    serverName: string;
-    /** 托管行使用的 CLI 命令。 */
-    command: string;
-    /** 期望的工作目录（= 默认项目路径）。 */
-    targetCwd: string;
-    /** 联动开关：false 时撤销本插件自己的托管行。 */
-    manageEnabled: boolean;
-    /**
-     * 只读快照：不落盘、也不要「如果写会写成什么」的推测状态。
-     *
-     * 卡片的状态行问的是「盘上现在是什么」，不是「下次同步会变成什么」。带上这个标志
-     * 后，本该新建托管行的分支返回 mode=none（文件里确实还没有行），避免出现「什么都没
-     * 写，卡片却显示已自动托管」的幻影状态。
-     */
-    dryRun?: boolean;
-    /**
-     * P0：把**全局** codegraph 行挂起（per-agent 模式生效时必用）。
-     *
-     * 为什么必须挂起而不能「都留着」：per-agent 模式下每个 agent 在自己的 scope 里注册
-     * `mcp__codegraph__codegraph_explore`，而全局那行会让**根 scope** 也注册同名工具。
-     * `dsh-tools` 的 `view(scope)` 先铺全局层、再用 scope 自己的层覆盖——覆盖是允许的
-     * （不报错），于是**没有索引的 agent 会继承到全局那份**，把「全局 cwd 指向的那个
-     * 项目」当成自己的上下文。那正是本方案要消除的语义漂移，所以两者只能留一个。
-     *
-     * 挂起手段是 `disabled: true` 而不是删行：loader 认这个字段
-     * （`cordis-plugin-loader:391` 直接跳过 disabled 条目），所以服务器不再挂载，但用户的
-     * 配置与注释一行不动——切回 managed 时只要把键改回去，是可逆的。本插件自己区块里的行
-     * 是自动生成的，直接删（与 `manageEnabled:false` 同路）。
-     */
-    suspendGlobal?: boolean;
-}
-export interface McpSyncStatus {
-    /** own=本插件区块托管；dsh-mcp=复用 MCP 卡片区块的行；external=区块外有手工行，跳过；none=无托管行。 */
-    mode: 'own' | 'dsh-mcp' | 'external' | 'none';
-    id?: string;
-    cwd?: string;
-    disabled?: boolean;
-    /** 目标路径是否已有真实索引库（等价于 indexState === 'indexed'）。 */
-    indexed: boolean;
-    /** 目标路径的索引状态（区分「没有 .codegraph/」与「有但不是项目索引」）。 */
-    indexState: IndexState;
-    /**
-     * 托管行现有 cwd 的目录是否还存在（没有 cwd 或检测失败时缺省）（CG12）。
-     * 项目被删 / uninit 后坏行会一直留在文件里——没有 fs.watch，至少让卡片看得见。
-     */
-    cwdExists?: boolean;
-    note?: string;
-}
-export interface McpSyncOutcome {
-    lines: string[];
+/** 旧托管行迁移结果摘要（/default-path、/diagnose 对外 DTO）。 */
+export interface MigrationSummary {
+    status: MigrationStatus;
     changed: boolean;
-    status: McpSyncStatus;
+    patchFile: string;
+    homeLayerFile?: string;
+    files: FileMigrationSummary[];
+    externalRow?: ExternalCodegraphRowInfo;
+    error?: string;
+    warnings: string[];
 }
-/**
- * 纯函数：在 home 补丁文本（按 \n 切成的行数组）上执行一次托管行同步。
- * 无变化时返回原数组引用（changed=false）。文件不存在时传入 ['']。
- */
-export declare function syncManagedMcpRow(lines: string[], decision: McpSyncDecision): McpSyncOutcome;
-/**
- * 纯函数（CG04 / CG47）：写盘前是否该重读重做。
- *
- * 被别的进程写过就重读重做（≤{@link PATCH_RECHECK_LIMIT} 次，之后强写以免活锁）。
- *
- * **两个方向的比较都必须成立**：
- *   - 存在 → 被改 / 被删：一直有的；
- *   - **不存在 → 被创建**：CG47 修的就是这一向。原先条件是
- *     `before !== undefined && stamp(after) !== stamp(before)`，前半个守卫把
- *     「首次运行（补丁还没建）时另一个进程恰好创建了它」短路掉了——那正是 CG04
- *     要治的「交叠即丢行」，只是漏在文件从无到有这一侧。而 `patchStamp` 特意为
- *     「不存在」准备了 `'absent'`，说明本意就是要双向比较，那个守卫与它自相矛盾。
- *
- * 抽成纯函数是为了能直接测：真机上「恰好并发创建」极难复现，但**判定逻辑**可以穷举。
- */
-export declare function shouldRecheckPatchWrite(beforeStamp: string, afterStamp: string, attempt: number): boolean;
 /** 解析后的 CLI 旋钮：超时 / 命令 / index 的 --force。 */
 export interface CliResolved {
     command: string;
@@ -345,22 +219,24 @@ export interface CliResolved {
  */
 export declare function resolveCliConfig(config?: Config): CliResolved;
 /**
- * `codegraph sync` 参数。`--` 之后的路径位在 commander 里按位置参数解析，
- * 因此路径带 `-` 开头也安全。
+ * worktree 清理订阅与 bridge 生命周期（scheduled 释放上游 / removed 清理残留 / final 后
+ * 恢复 bridge）是否允许装配。bridge 是唯一 MCP 模式，只跟两个总开关有关；
+ * autoIndex 只约束自动初始化/重建与 HEAD 自动写盘，不约束 worktree removed 的残留索引清理。
  */
-export declare function syncArgs(cwd: string): string[];
+export declare function bridgeLifecycleAllowed(input: {
+    enabled?: boolean;
+    mcpIntegration?: boolean;
+}): boolean;
 /**
- * `codegraph index` 参数。`--force` 必须排在 `--` 之前（`--` 之后一律按位置参数
- * 处理）；顶层 help 把它藏起来了，但 `codegraph index --help` 里在。
+ * 阶段 3：checkout HEAD watcher 与 HEAD 变化后的自动 index/sync 是否允许运行。
+ * 在 bridgeLifecycleAllowed 基础上额外要求 autoIndex !== false（autoIndex=false 时绝不
+ * 自动 index / sync）。worktree removed 的残留索引清理属于清理动作，不受此门禁影响。
  */
-export declare function indexArgs(cwd: string, force: boolean): string[];
-/**
- * `codegraph unlock` 参数：清掉挡住索引的陈旧锁文件。
- *
- * CLI 语义（1.6.0 实测）：没有锁时 exit 0 + "No stale lock files found"，有锁时删除
- * `codegraph.lock` 一类产物。**幂等**，所以卡片可以放心地把它当成一个普通按钮。
- */
-export declare function unlockArgs(cwd: string): string[];
+export declare function checkoutWatcherAllowed(input: {
+    enabled?: boolean;
+    mcpIntegration?: boolean;
+    autoIndex?: boolean;
+}): boolean;
 /**
  * `codegraph files` 参数（P2）。只读：列索引里的文件结构。
  * `--json` 走结构化输出，卡片按行渲染；`--filter` / `--pattern` / `--max-depth`
@@ -397,49 +273,6 @@ export declare function contextArgs(cwd: string, task: string, options?: {
 export declare function exploreArgs(cwd: string, query: string, options?: {
     maxFiles?: number;
 }): string[];
-/**
- * `codegraph uninit` 参数（P2）：删除 `.codegraph/`，是本插件第二个往用户项目里**写**
- * 的动作（第一个是 init，方向相反）。
- *
- * **必须带 `-f`**：实测不带 `-f` 时 CLI 会问 `Continue? (y/N)`，运行器没有 TTY、读到
- * EOF 就**中止且不删除**（安全但无效）。所以确认这一步由卡片负责（两步确认），
- * CLI 侧一律 `-f`。
- */
-export declare function uninitArgs(cwd: string): string[];
-/**
- * 读 `status --json` 输出里的过期信号（宿主侧版本）。
- *
- * 为什么要在宿主侧也实现一遍：卡片那侧（`client-src/pure.js` 的 `staleReasons`）只负责
- * **显示**，而自动重建要在宿主里**决策**。两处必须同口径，否则会出现「卡片说还没过期、
- * 宿主偷偷重建」或者反过来。判定刻意保持极简：只看 CLI 自己给的字段。
- *
- * 实测（1.6.0）：`sync` 对「提取器版本落后」这类过期**返回 "Already up to date" 且
- * 不清除信号**——所以过期只能靠 `index` 重建修，不能靠 sync。这正是本函数存在的理由。
- */
-export declare function staleReasonsFromStatus(status: unknown): string[];
-/**
- * `codegraph init` 参数——在项目里建 `.codegraph/` 并建好首次索引。
- *
- * **刻意不带 `-y`**：那个「Non-interactive: skip every prompt」旗标是 CLI **1.6.0 才有**的，
- * 1.5.0（README 的实测基线，也是不少用户装着的版本）会直接
- * `error: unknown option '-y'` ——无条件带上它，等于把 init 按钮在旧版 CLI 上做废。
- *
- * 而不带它**也不会挂起**：我们的运行器永远是管道、没有 TTY，两个版本实测都自己取默认值跑完：
- *   - 1.5.0（macOS，`codegraph init -- <tmp>`）→ `Done`，建出 `.codegraph/{codegraph.db,.gitignore}`；
- *   - 1.6.0（Windows，`init -- <tmp>`，stdin 开着但不喂任何东西）→ `exited-ok`，同样建好索引。
- * 万一将来某版在无 TTY 下也坚持提问，失败形状是**超时并点名 `indexTimeoutMs`**——看得见，
- * 不会静默卡死。
- *
- * **也不带 `-f`**：CLI 用它兜住「家目录 / 文件系统根」这类误伤，插件不该替用户绕过——
- * 真要强制是用户自己在终端里的事。
- *
- * 与 `index` 的关系（真机实测，别被 help 文案误导）：`index --help` 写着「same result as a
- * fresh init」，但那说的是「全量重建的结果等同于刚 init 完」，**不是**「index 会替你初始化」：
- * 对没有 `.codegraph/` 的目录，`codegraph index` 直接报
- * `CodeGraph not initialized in <path>` + `Run "codegraph init" first`。所以「建立索引」在
- * 未初始化项目上必须走 init，这也是本插件此前唯一还得让用户回终端的一步。
- */
-export declare function initArgs(cwd: string): string[];
 export { escapeArgument, escapeCommand, taskkillArgs, windowsCommandLine } from '@hyzyn/dsh-kit';
 /** 一次调用的结局：成功带 stdout，失败带错误。 */
 export type CliRunOutcome = {
@@ -623,52 +456,15 @@ export interface MetricsAccess {
         since: number;
     };
 }
-/**
- * 空态自证：托管行为空时，把「为什么空 / 下一步」写进 `note`（2026-10-24）。
- *
- * 为什么要这一层：`syncManagedMcpRow` 的 note 答的是「文件里是什么」（未索引 / 联动关闭 /
- * 区块解析失败…），而托管行为空的两种**已知空态**还会被读成「这插件坏了」：
- *
- *   1. 本插件托管区块渲染出来是空占位 `- insert: []`（没有可写的真行）：默认项目没有索引，
- *      写不出真行。空占位是**合法状态**、不是坏文件（见 `renderBlockBody`），卡片上那句
- *      「未托管」要配上「下一步点哪个按钮」才可执行；
- *   2. per-agent 生效：全局托管行被挂起（自有区块直接撤销 / MCP 卡片里的行 `disabled: true`），
- *      工具是按 agent 挂的——「没有托管行」**不等于**没有工具，这句得由状态面自己说清，
- *      否则用户会照着「未托管」去修一条本来就不该存在的行。
- *
- * 不写 note 的三种情况（都是有意的，别按「能补就补」改回去）：
- *
- *   - `mode` 不是 `none`：真有行在托管，卡片上的 cwd / disabled 已经把状态说全了，
- *     这里再补一句就是每次刷新都重复一遍的噪声；
- *   - 联动关闭 / 区块解析失败：同步侧那句是**具体诊断**，盖掉会让卡片给出错误的下一步
- *     （例如把一个坏区块解释成「去设默认项目」）；
- *   - 已索引却还空着：那不是「没有已索引的默认项目」，同步侧那句「下次同步会写入」才是实话。
- */
-export declare function withEmptyStateNote(status: McpSyncStatus, input: {
-    perAgent: boolean;
-    perWorkspace?: boolean;
-    perBridge?: boolean;
-    manageEnabled: boolean;
-    lines: readonly string[];
-}): McpSyncStatus;
-/**
- * 「这个会话到底有没有 codegraph 工具」的**如实回答**（CG69 现场 / 披露面收口）。
- *
- * 为什么要单独一件：托管行的状态（`McpSyncStatus`）只回答「文件里有什么」，而用户 /
- * 模型关心的是「我有没有 `mcp__codegraph__*`」。两者会合法地分叉——最典型的就是
- * CG69 事故：per-agent 模式下托管行是**空占位**（`- insert: []`），于是快照如实报
- * `mode=none`，卡片却仍可能显示成「已托管」，而工具表里一个 `mcp__codegraph__*` 都没有。
- * 「文件里有行」≠「工具注册上了」，这一句必须由状态接口自己说清，不能让用户从两份
- * 各自正确的字段里去推。
- *
- * 判据刻意保守（只说**确定**的结论）：
- *   - managed：行不存在 / 被停用（`disabled: true`）→ 确定 0 个工具；
- *   - per-agent：工具是**按 agent** 挂的，所以只报「当前挂了几份 + 没有索引的会话
- *     按设计没有」；挂载数为 0 时给下一步，而不是说「已托管」。
- *
- * 工具数按本机实测写死 1（codegraph 1.6.0 的 `tools/list` 只有 `codegraph_explore`）；
- * 真变多时这个数字要跟着改——它是**对外承诺**，不是估算。
- */
+/** 路由读取 bridge / 迁移状态的最小访问口（由 apply 闭包提供）。 */
+export interface BridgeRuntimeInfo {
+    bridge: BridgeService;
+    migration?: MigrationSummary;
+    blockedReason?: string;
+    /** 首次迁移完成（成功/阻断/跳过）后 resolve；GET 状态接口可等待它。 */
+    waitForMigration: () => Promise<void>;
+}
+/** 「这个会话能拿到几个 codegraph 工具」的如实回答（bridge-only）。 */
 export interface McpToolState {
     /** 一个会话能拿到的 `mcp__codegraph__*` 工具数。 */
     tools: number;
@@ -677,15 +473,15 @@ export interface McpToolState {
     /** 拿不到工具时的下一步（有工具时缺省）。 */
     nextStep?: string;
 }
-export declare function describeMcpToolState(input: {
-    status: McpSyncStatus;
-    /** **生效**的挂载模式（`scopeDecision.mode`，不是用户想要的那个）。 */
-    mode: McpScopeMode;
-    /** per-agent 已挂载的 agent 数。 */
-    mounts: number;
-    /** per-workspace 模式下的活跃连接数（每个索引根一个）。 */
-    connections?: number;
-    /** bridge 模式的状态；非 bridge 模式可省略。 */
+export interface DescribeMcpToolStateInput {
+    /** bridge 状态快照（state / registeredTools / error）。 */
     bridge?: BridgeStatus;
-}): McpToolState;
+    /** 旧托管行迁移阻断原因（external-row / parse-error / write-error）。 */
+    blockedReason?: string;
+    /** bridge 总开关（settings: mcpIntegration）。 */
+    mcpIntegration?: boolean;
+    /** 插件总开关（config: enabled）。 */
+    enabled?: boolean;
+}
+export declare function describeMcpToolState(input: DescribeMcpToolStateInput): McpToolState;
 export declare const name: string, inject: string[] | undefined, apply: (ctx: Context, config?: Config | undefined) => void;

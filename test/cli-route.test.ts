@@ -20,13 +20,79 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 // 只取 rmStubDir：本文件**自己**有 writeStubCli（带按名缓存与 writeStubCliAt），
 // 从 helper 再导一个同名函数会把它覆盖掉（实测：52 条用例全红）。
 import { rmStubDir } from './stub-cli.js'
 import { apply, describeMcpToolState, isWeakEdge, staleReasonsFromStatus } from '../src/index.js'
-import type { McpSyncStatus, ProbeTuning } from '../src/index.js'
+import type { ProbeTuning } from '../src/index.js'
+
+// 路由集成测试用可控的 bridge 假实现：真实 bridge 依赖宿主 mcp-client/scope，测试里
+// 永远起不来；假实现暴露 status/onStateChange，让 prompt 门禁与 /default-path 可断言。
+const bridgeMock = vi.hoisted(() => {
+  interface MockStatus { state: string; tools: string[]; registeredTools: number; error?: string }
+  const state: {
+    status: MockStatus
+    starts: number
+    stops: number
+    startError: Error | undefined
+    onStateChange: (() => void) | undefined
+    beforeCall: ((call: unknown) => Promise<void>) | undefined
+    onProjectPath: ((projectPath: string) => void) | undefined
+  } = {
+    status: { state: 'ready', tools: ['codegraph_explore'], registeredTools: 1 },
+    starts: 0,
+    stops: 0,
+    startError: undefined,
+    onStateChange: undefined,
+    beforeCall: undefined,
+    onProjectPath: undefined,
+  }
+  return state
+})
+
+vi.mock('../src/bridge.js', () => ({
+  createBridge: (deps: {
+    onStateChange?: () => void
+    beforeCall?: (call: unknown) => Promise<void>
+    onProjectPath?: (projectPath: string) => void
+  }) => {
+    bridgeMock.status = { state: 'ready', tools: ['codegraph_explore'], registeredTools: 1 }
+    bridgeMock.starts = 0
+    bridgeMock.stops = 0
+    bridgeMock.startError = undefined
+    bridgeMock.onStateChange = deps.onStateChange
+    bridgeMock.beforeCall = deps.beforeCall
+    bridgeMock.onProjectPath = deps.onProjectPath
+    return {
+      async start(): Promise<void> {
+        bridgeMock.starts += 1
+        if (bridgeMock.startError !== undefined) {
+          bridgeMock.status = { state: 'failed', tools: [], registeredTools: 0, error: bridgeMock.startError.message }
+          bridgeMock.onStateChange?.()
+          throw bridgeMock.startError
+        }
+        bridgeMock.status = { ...bridgeMock.status, state: 'ready' }
+        bridgeMock.onStateChange?.()
+      },
+      async stop(): Promise<void> {
+        bridgeMock.stops += 1
+        bridgeMock.status = { state: 'stopped', tools: [], registeredTools: 0 }
+        bridgeMock.onStateChange?.()
+      },
+      async restart(): Promise<void> {},
+      async runMaintenance<T>(work: () => Promise<T>): Promise<T> { return work() },
+      status: () => bridgeMock.status,
+    }
+  },
+}))
+
+/** 直接改假 bridge 状态并触发 onStateChange（模拟 ready / failed / starting 等）。 */
+function setBridgeState(partial: { state?: string; tools?: string[]; registeredTools?: number; error?: string }): void {
+  bridgeMock.status = { ...bridgeMock.status, ...partial }
+  bridgeMock.onStateChange?.()
+}
 
 const POSIX = process.platform !== 'win32'
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-cg-route-'))
@@ -36,7 +102,7 @@ const originalDshHome = process.env.DSH_HOME
 
 // init 路由的夹具只剩一个普通文件（用来撞「路径不是目录」）：init 的目标目录一律
 // 由用例自己现造——stub init 会真的写 `.codegraph/`，共享目录会让用例之间互相污染
-// （详见「init：只走 init -- <path>」那条的注释）。sandbox 随 afterAll 一起回收。
+// （详见「init：走 init --yes --local-only -- <path>」那条的注释）。sandbox 随 afterAll 一起回收。
 const someFile = join(sandbox, 'a-file.txt')
 
 /**
@@ -316,11 +382,11 @@ describe('宿主路由（stub CLI）', () => {
     expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', project]))
   })
 
-  it('init：只走 `init -- <path>`，既不带 -y 也不带 -f', async () => {
-    // `-y` 是 CLI **1.6.0 才有的**旗标，1.5.0 上会 `error: unknown option '-y'` ——
-    // 无条件带上它，等于把 init 按钮在旧版 CLI 上做废（本机 Mac 装的正是 1.5.0）。
-    // 不带也不会挂起：运行器没有 TTY，两版实测都会自己取默认值跑完。
-    // `-f` 不能加：它绕开 CLI 对「家目录 / 文件系统根」的误伤保护，那是用户自己的事。
+  it('init：走 `init --yes --local-only -- <path>`，不带 -f / --force', async () => {
+    // 阶段 2 起统一带 `--yes --local-only`（CLI >= 1.6.3）：非交互、只写
+    // `.codegraph/{codegraph.db,.gitignore}` 且工作树保持干净；旧 CLI 会直接报
+    // unknown option 并把原始 stderr 带回来，不静默回退旧参数。
+    // `-f` / `--force` 不能加：它们绕开 CLI 对「家目录 / 文件系统根」的误伤保护。
     //
     // 目标目录**每次现造**，不用共享的 emptyDir：stub init 会真的写下
     // `.codegraph/codegraph.db`（那条副作用正是「init 之后托管行该出现」用例要的），
@@ -331,7 +397,7 @@ describe('宿主路由（stub CLI）', () => {
     const routes = mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: fresh } })
     expect(capture.status).toBe(200)
-    expect(String(capture.body?.output)).toContain(JSON.stringify(['init', '--', fresh]))
+    expect(String(capture.body?.output)).toContain(JSON.stringify(['init', '--yes', '--local-only', '--', fresh]))
     // 断言要**解析 argv 再逐项比对**，不能在整串输出上做子串否定：
     // `mkdtempSync` 的后缀是随机的，`argv.not.toContain('-y')` 会被路径里偶然出现的
     // `-y`（实测撞到 `…/dsh-cg-route-yoKvfJ/…`）判红——一个「十次里红一次」的假失败，
@@ -339,9 +405,9 @@ describe('宿主路由（stub CLI）', () => {
     const argv = JSON.parse(String(capture.body?.output)) as string[]
     expect(argv[0]).toBe('init')
     expect(argv.at(-1)).toBe(fresh)
-    // `--` 是位置参数终止符，不是选项；要排除的是 `-y` / `-f` / `--force` 这类真选项
-    expect(argv.filter((a) => a.startsWith('-') && a !== '--')).toEqual([])
-    expect(argv).toEqual(['init', '--', fresh])
+    // `--` 是位置参数终止符，不是选项；要排除的是 `-f` / `--force` 这类真选项
+    expect(argv.filter((a) => a === '-f' || a === '--force')).toEqual([])
+    expect(argv).toEqual(['init', '--yes', '--local-only', '--', fresh])
   })
 
   it('init：已初始化过的目录不重复 init（409），提示改用重建索引', async () => {
@@ -373,32 +439,18 @@ describe('宿主路由（stub CLI）', () => {
     expect((await call(routes, '/api/dsh-codegraph/init', { method: 'POST', remoteAddress: '10.0.0.9' })).status).toBe(403)
   })
 
-  it('init 成功后重算 MCP 托管行：新项目从「未托管」变成「已托管」', async () => {
-    // 这是最容易漏掉的那一半：托管行决策读的是 indexState，未索引的目录**不写行**。
-    // 如果 init 路由不主动重算，用户初始化完仍然看不到 codegraph MCP 行，得再去动一次
-    // 设置才生效——缺口只补了一半。这里用一个「真的会建 .codegraph/codegraph.db」的
-    // stub 冒充 CLI，把这条链路整个跑一遍。
+  it('init 成功后不再重算/写入 MCP 托管行（bridge-only：profile 不出现 codegraph 行）', async () => {
     const target = join(sandbox, 'fresh-project')
     mkdirSync(target, { recursive: true })
-    const patchFile = join(dshHome, 'cordis.patch.yml')
-    try {
-      rmSync(patchFile, { force: true })
-    } catch {
-      /* 不存在就算了 */
-    }
-
     const mount = mountFull(initCli(), { defaultPath: target })
-    // 挂载时目录还没索引 → 托管行不该出现
-    expect(existsSync(patchFile) ? readFileSync(patchFile, 'utf8') : '').not.toContain('serverName: codegraph')
-
+    const patchFile = join(dshHome, 'cordis.patch.yml')
+    rmSync(patchFile, { force: true })
     const capture = await call(mount.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: target } })
     expect(capture.status).toBe(200)
     expect(capture.body?.indexed).toBe(true)
-
-    // 重算之后托管行应当落盘（stub 已把 .codegraph/codegraph.db 建出来）
-    const written = readFileSync(patchFile, 'utf8')
-    expect(written).toContain('serverName: codegraph')
-    expect(written).toContain('serve')
+    const written = existsSync(patchFile) ? readFileSync(patchFile, 'utf8') : ''
+    expect(written).not.toContain('serverName: codegraph')
+    expect(written).not.toContain('dsh-codegraph mcp managed')
   })
 
   it('查询类超时：报错点名 cliTimeoutMs', async () => {
@@ -578,52 +630,34 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     expect(usage).not.toContain('(always works)')
   })
 
-  it('P1-a 索引门禁：未索引目录只注入公告段，usage 段不注入', async () => {
-    // 判据是「生效路径真是有效索引」：project（harness 的 defaultPath）刻意没有
-    // `.codegraph/`。以前只判 CLI 探测 + 开关，于是在没有索引的仓库里也照注入约
-    // 300 token 的用法指引——而那段话讲的正是「这个仓库有索引时该怎么做」。
-    const mount = mountFull(echoCli())
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
-    // 公告段讲的是「有这张卡片」，与索引无关，不该跟着一起消失
+  it('bridge ready 且 CLI 可用：注入公告与使用指引两段（不再看默认路径索引）', async () => {
+    const mount = mountFull(echoCli(), { defaultPath: mkdtempSync(join(sandbox, 'gate-unindexed-')) })
+    await waitFor(() => mount.sections.size === 2)
+    expect(mount.errors).toEqual([])
+    expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
     expect(mount.sections.get('plugin:dsh-codegraph')?.order).toBe(150)
+    expect(mount.sections.get('plugin:dsh-codegraph:usage')?.order).toBe(151)
   })
 
-  it('P1-a 索引门禁：init 之后门禁立刻打开（同一实例，无需重启宿主）', async () => {
-    const target = mkdtempSync(join(sandbox, 'gate-init-'))
-    const mount = mountFull(initCli(), { defaultPath: target })
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
-
-    const created = await call(mount.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: target } })
-    expect(created.status).toBe(200)
-
-    // init 路由里那次 rt.sync() 会带上 refreshGuidance，门禁应当立刻打开
+  it('bridge failed / starting / restarting / stopped：usage 段撤销，ready 后恢复', async () => {
+    const mount = mountFull(echoCli(), { defaultPath: indexedProject('gate-bridge-') })
+    await waitFor(() => mount.sections.size === 2)
+    for (const state of ['failed', 'starting', 'restarting', 'stopped'] as const) {
+      setBridgeState({ state, tools: [], registeredTools: 0, error: state === 'failed' ? 'upstream down' : undefined })
+      await waitFor(() => mount.sections.size === 1)
+      expect([...mount.sections.keys()], state + ' 应只保留公告段').toEqual(['plugin:dsh-codegraph'])
+    }
+    setBridgeState({ state: 'ready', tools: ['codegraph_explore'], registeredTools: 1 })
     await waitFor(() => mount.sections.size === 2)
     expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
   })
 
-  it('P1-a 索引门禁：跟随会话切进/切出已索引项目时 usage 段跟着增删', async () => {
-    // 判据是**生效路径**（effectiveProjectPath）：这里默认项目刻意未索引，
-    // 于是「跟随到一个已索引的会话目录」= 生效路径变已索引 → usage 出现；
-    // 会话切回未索引目录 → 生效路径回落 → usage 撤回。
-    const plainDefault = mkdtempSync(join(sandbox, 'gate-follow-plain-'))
-    const indexed = indexedProject('gate-follow-indexed-')
-    const mount = mountFull(echoCli(), { defaultPath: plainDefault })
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
-
-    const followed = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: indexed } })
-    expect(followed.body?.effectivePath).toBe(indexed)
-    await waitFor(() => mount.sections.size === 2)
-    expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
-
-    // 切回未索引目录：生效路径回落到未索引的默认项目 → usage 段撤回
-    const back = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plainDefault } })
-    expect(back.body?.effectivePath).toBe(plainDefault)
+  it('bridge ready 但 usageGuidance=false：只注入公告段', async () => {
+    const mount = mountFull(echoCli(), { defaultPath: indexedProject('gate-usage-off-'), usageGuidance: false })
     await waitFor(() => mount.sections.size === 1)
     expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
   })
+
 
   it('CLI 不可用：公告段照常注入（它讲的是卡片），usage 段不注入', async () => {
     const mount = mountFull(missingCli())
@@ -747,11 +781,11 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true, 15_000)
     // 计数 = 3：证明前两次真的超时了、是梯子补探成功的，而不是首探就过
     expect(readFileSync(join(sandbox, 'flaky-recover-cli.attempts'), 'utf8')).toBe('3')
-    // 成功后 error 清空、公告段注入（默认路径未索引 → 只有公告段，usage 被索引门禁挡住）
+    // 成功后 error 清空；bridge ready + CLI 可用 → 两段都注入
     const done = await call(mount.routes, '/api/dsh-codegraph/default-path')
     expect(done.body?.cliProbeError).toBeUndefined()
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(() => mount.sections.size === 2)
+    expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
   })
 
   it('CG65：确定性失败（命令不存在）不进梯子——判死后不再起子进程', async () => {
@@ -865,197 +899,138 @@ describe('披露面守卫：公告段 ≤70 / 使用指引段 ≤600，且不背
   })
 })
 
-describe('T6：状态接口如实回答「有没有工具」（托管行在 ≠ 工具在）', () => {
-  const rowStatus = (over: Partial<McpSyncStatus> = {}): McpSyncStatus => ({
-    mode: 'own',
-    cwd: '/tmp/some-project',
-    indexed: true,
-    indexState: 'indexed',
-    ...over,
-  })
-
-  it('空占位 `- insert: []` + 未索引默认项目：mcp.mode=none 且 mcpTools 给出原因与下一步', async () => {
-    // CG69 现场的形状：文件里有本插件的区块，但区块体是空占位 → 一个 codegraph MCP
-    // 行都没有 → `mcp__codegraph__*` 一个都不注册。字段各自正确、合起来读成「已托管」
-    // 正是这条缺陷的要害，所以状态接口必须自己给结论。
-    writeFileSync(join(dshHome, 'cordis.patch.yml'), [
-      '# --- dsh-codegraph mcp managed (auto-generated; do not edit) ---',
-      '- insert: []',
-      '# --- end dsh-codegraph mcp managed ---',
-      '',
-    ].join('\n'))
-    const mount = mountFull(echoCli()) // 默认项目刻意未索引
-    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+describe('T6：状态接口如实回答「有没有工具」（bridge-only）', () => {
+  it('bridge ready：/default-path 返回完整 bridge/mcpTools/migration，不再有旧托管字段', async () => {
+    const mount = mountFull(echoCli())
     const capture = await call(mount.routes, '/api/dsh-codegraph/default-path')
-    expect((capture.body?.mcp as { mode?: string })?.mode).toBe('none')
-    const tools = capture.body?.mcpTools as { tools?: number; reason?: string; nextStep?: string } | undefined
-    expect(tools?.tools).toBe(0)
-    // 原因与下一步都要能独立读懂（卡片直接渲染这两句，不再自己拼）
-    expect(String(tools?.reason)).toContain('托管行')
-    expect(String(tools?.nextStep)).toContain('默认项目')
-  })
-
-  it('空占位 + 未索引默认项目：`mcp.note` 自证「设为默认项目」（空态自证走真出口）', async () => {
-    // 与上一条同一个现场，但断言的是**卡片直接渲染的那句 note**：`snapshotMcpStatus`
-    // 必须把空态自证接上（判据在 `withEmptyStateNote`，这条钉的是「真出口有没有接线」）。
-    writeFileSync(join(dshHome, 'cordis.patch.yml'), [
-      '# --- dsh-codegraph mcp managed (auto-generated; do not edit) ---',
-      '- insert: []',
-      '# --- end dsh-codegraph mcp managed ---',
-      '',
-    ].join('\n'))
-    const mount = mountFull(echoCli()) // 默认项目刻意未索引
-    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
-    const capture = await call(mount.routes, '/api/dsh-codegraph/default-path')
-    const mcp = capture.body?.mcp as { mode?: string; note?: string } | undefined
-    expect(mcp?.mode).toBe('none')
-    expect(String(mcp?.note)).toContain('设为默认项目')
-  })
-
-  it('已索引默认项目 + 已托管：tools=1，不给多余的 nextStep', async () => {
-    writeFileSync(join(dshHome, 'cordis.patch.yml'), '\n')
-    const mount = mountFull(echoCli(), { defaultPath: indexedProject('t6-indexed-') })
-    await waitFor(() => mount.sections.size === 2)
-    const capture = await call(mount.routes, '/api/dsh-codegraph/default-path')
+    expect(capture.status).toBe(200)
+    expect(capture.body?.bridge).toMatchObject({ state: 'ready', registeredTools: 1 })
     const tools = capture.body?.mcpTools as { tools?: number; reason?: string; nextStep?: string } | undefined
     expect(tools?.tools).toBe(1)
     expect(tools?.nextStep).toBeUndefined()
-    expect(String(tools?.reason)).toContain('codegraph_explore')
+    expect(String(tools?.reason)).toContain('MCP bridge')
+    expect(capture.body?.migration).toMatchObject({ status: expect.any(String), changed: expect.any(Boolean) })
+    for (const key of ['mcpScope', 'effectiveMcpScope', 'mcpScopeReason', 'followSession', 'sessionPath', 'mcpOnDemand', 'maxMcpProcesses', 'idleRecycleMinutes', 'recommendedMaxMcpProcesses', 'agentMounts', 'sharedConnections', 'mcp', 'manageEnabled']) {
+      expect(capture.body, key + ' 不应再出现').not.toHaveProperty(key)
+    }
   })
 
-  it('行被停用（disabled: true）：tools=0，下一步点明「切回 managed / 重新启用」', () => {
-    const state = describeMcpToolState({ status: rowStatus({ mode: 'dsh-mcp', disabled: true, cwd: '/tmp/p' }), mode: 'managed', mounts: 0 })
-    expect(state.tools).toBe(0)
-    expect(state.reason).toContain('disabled')
-    expect(String(state.nextStep)).toContain('managed')
+  it('bridge failed：mcpTools.tools=0，reason 带错误、nextStep 指向日志/重试', async () => {
+    const mount = mountFull(echoCli())
+    setBridgeState({ state: 'failed', tools: [], registeredTools: 0, error: 'upstream down' })
+    const capture = await call(mount.routes, '/api/dsh-codegraph/default-path')
+    expect(capture.body?.bridge).toMatchObject({ state: 'failed', registeredTools: 0, error: 'upstream down' })
+    const tools = capture.body?.mcpTools as { tools?: number; reason?: string; nextStep?: string } | undefined
+    expect(tools?.tools).toBe(0)
+    expect(String(tools?.reason)).toContain('upstream down')
+    expect(String(tools?.nextStep)).toContain('日志')
   })
 
-  it('per-agent：已挂载数进原因；0 个挂载时给下一步而不是说「已托管」', () => {
-    const mounted = describeMcpToolState({ status: rowStatus({ mode: 'none' }), mode: 'per-agent', mounts: 2 })
-    expect(mounted.tools).toBe(1)
-    expect(mounted.reason).toContain('2 个会话')
-    const idle = describeMcpToolState({ status: rowStatus({ mode: 'none' }), mode: 'per-agent', mounts: 0 })
-    expect(idle.tools).toBe(0)
-    expect(String(idle.nextStep)).toContain('已索引')
+  it('mcpIntegration=false：POST /settings 停止 bridge，mcpTools 说明已关闭', async () => {
+    const mount = mountFull(echoCli())
+    await waitFor(() => bridgeMock.starts >= 1)
+    const capture = await call(mount.routes, '/api/dsh-codegraph/settings', { method: 'POST', body: { mcpIntegration: false } })
+    expect(capture.status).toBe(200)
+    expect(capture.body?.mcpIntegration).toBe(false)
+    expect(bridgeMock.stops).toBeGreaterThan(0)
+    const tools = capture.body?.mcpTools as { tools?: number; reason?: string } | undefined
+    expect(tools?.tools).toBe(0)
+    expect(String(tools?.reason)).toContain('mcpIntegration=false')
   })
 })
 
-describe('跟随活动会话（POST /follow）', () => {
-  /** harness 里的默认项目路径（插件配置 defaultPath）。 */
-  const project_original = project
-
-  it('会话切到已索引项目：托管行 cwd 对齐它，默认项目保持不变', async () => {
-    const project = indexedProject('follow-a')
-    const mount = mountFull(echoCli())
-    const capture = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: project } })
+describe('GUI 当前项目（/default-path）与旧 /follow 删除', () => {
+  it('GET 只回 GUI 当前项目与 bridge 状态字段，旧字段缺席', async () => {
+    const mount = mountFull(echoCli(), { defaultPath: project })
+    const capture = await call(mount.routes, '/api/dsh-codegraph/default-path')
     expect(capture.status).toBe(200)
-    expect(capture.body?.sessionPath).toBe(project)
-    expect(capture.body?.effectivePath).toBe(project)
-    expect(capture.body?.followSession).toBe(true)
-    expect(capture.body?.indexed).toBe(true)
-    // defaultPath 仍是插件配置里那个（未被跟随改写）
-    expect(capture.body?.defaultPath).toBe(project_original)
+    expect(capture.body).toMatchObject({
+      ok: true,
+      defaultPath: project,
+      effectivePath: project,
+      mcpIntegration: true,
+      autoIndex: true,
+      announceToAgent: true,
+      usageGuidance: true,
+    })
+    expect(capture.body).toHaveProperty('bridge')
+    expect(capture.body).toHaveProperty('mcpTools')
+    expect(capture.body).toHaveProperty('migration')
+    for (const key of ['followSession', 'sessionPath', 'effectiveMcpScope', 'mcpScope', 'agentMounts', 'sharedConnections']) {
+      expect(capture.body).not.toHaveProperty(key)
+    }
   })
 
-  it('会话目录没有索引：回落到默认项目并给出 note', async () => {
-    const plain = mkdtempSync(join(sandbox, 'follow-plain-'))
+  it('POST 接受未索引目录且不触发 bridge 启停/迁移', async () => {
     const mount = mountFull(echoCli())
-    const capture = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plain } })
+    const initial = await call(mount.routes, '/api/dsh-codegraph/default-path')
+    expect(initial.status).toBe(200)
+    await waitFor(() => bridgeMock.starts >= 1)
+    const startsBefore = bridgeMock.starts
+    const stopsBefore = bridgeMock.stops
+    const fresh = mkdtempSync(join(sandbox, 'default-path-fresh-'))
+    const capture = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: fresh } })
     expect(capture.status).toBe(200)
-    expect(capture.body?.effectivePath).toBe(project_original)
-    expect(capture.body?.sessionPath).toBe(plain)
-    expect(capture.body?.sessionPathState).toBe('missing')
-    expect(String(capture.body?.note)).toContain('回落到默认项目')
+    expect(capture.body?.defaultPath).toBe(fresh)
+    expect(capture.body?.effectivePath).toBe(fresh)
+    expect(capture.body?.indexed).toBe(false)
+    expect(capture.body?.persisted).toBe(true)
+    expect(mount.updates.at(-1)).toMatchObject({ defaultPath: fresh })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(bridgeMock.starts).toBe(startsBefore)
+    expect(bridgeMock.stops).toBe(stopsBefore)
   })
 
-  it('默认路径已索引、会话目录未索引：仍然要给回落提示（判定看上报路径，不是生效路径）', async () => {
-    const indexed = indexedProject('follow-default-indexed')
-    const plain = mkdtempSync(join(sandbox, 'follow-session-plain-'))
-    const mount = mountFull(echoCli(), { defaultPath: indexed })
-    const capture = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plain } })
-    // 生效路径回落到已索引的默认项目 → indexed=true，但这次上报确实被回落了，必须说清楚
-    expect(capture.body?.effectivePath).toBe(indexed)
-    expect(capture.body?.indexed).toBe(true)
-    expect(capture.body?.sessionPathState).toBe('missing')
-    expect(String(capture.body?.note)).toContain('回落到默认项目')
-  })
-
-  it('跟随关闭时：/follow 只记录，不改生效路径', async () => {
-    const project = indexedProject('follow-off')
-    const mount = mountFull(echoCli(), { followSession: false })
-    const capture = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: project } })
-    expect(capture.body?.followSession).toBe(false)
-    expect(capture.body?.effectivePath).toBe(project_original)
-    expect(String(capture.body?.note)).toContain('跟随已关闭')
-  })
-
-  it('空 path（无活动会话）：清掉上报值并回落', async () => {
-    const project = indexedProject('follow-clear')
+  it('POST 目录不存在/不是目录 400，空 path 400', async () => {
     const mount = mountFull(echoCli())
-    await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: project } })
-    const cleared = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: '' } })
-    expect(cleared.body?.sessionPath).toBeNull()
-    expect(cleared.body?.effectivePath).toBe(project_original)
+    const missing = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: join(sandbox, 'no-such-default-') } })
+    expect(missing.status).toBe(400)
+    expect(String(missing.body?.error)).toContain('路径不存在')
+    const notDir = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: someFile } })
+    expect(notDir.status).toBe(400)
+    expect(String(notDir.body?.error)).toContain('路径不是目录')
+    const empty = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: '  ' } })
+    expect(empty.status).toBe(400)
   })
 
-  it('「设为默认项目」会关掉跟随（显式指定不被会话顶掉）', async () => {
-    const project = indexedProject('follow-pin')
+  it('POST 只更新 defaultPath，不重置其他 settings 键', async () => {
     const mount = mountFull(echoCli())
-    await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: project } })
-    const pinned = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: project } })
-    expect(pinned.status).toBe(200)
-    expect(pinned.body?.followSession).toBe(false)
-    expect(mount.updates.at(-1)).toMatchObject({ defaultPath: project, followSession: false })
-  })
-
-  it('settings 里可以开关 followSession', async () => {
-    const mount = mountFull(echoCli())
-    const capture = await call(mount.routes, '/api/dsh-codegraph/settings', { method: 'POST', body: { followSession: false } })
-    expect(capture.status).toBe(200)
-    expect(capture.body?.followSession).toBe(false)
-    expect(mount.settingsStore).toMatchObject({ followSession: false })
-  })
-
-  it('CG62：/default-path 只改 defaultPath 与跟随，不重置其它 settings 键', async () => {
-    // 旧实现把 `{ defaultPath, followSession:false }` 这个**部分对象**喂给 sync()，
-    // 而 resolveStored 的语义是「传进来的对象里没有的键 → 回落插件配置默认值」——
-    // 于是 mcpScope / mcpIntegration / announceToAgent / usageGuidance 四个键会在内存里
-    // 被静默重置（文件没丢 → 重启又「好了」，表现为时好时坏）。
-    // 实测复现：勾上 per-agent 后点一次项目胶囊，mcpScope 当场退回 managed 并把全局托管行写回。
-    const indexed = indexedProject('cg62-')
-    const mount = mountFull(echoCli())
+    await waitFor(() => mount.sections.size === 2)
     const set = await call(mount.routes, '/api/dsh-codegraph/settings', {
       method: 'POST',
-      body: { mcpScope: 'per-agent', mcpIntegration: false, announceToAgent: false, usageGuidance: false },
+      body: { mcpIntegration: true, announceToAgent: false, usageGuidance: false },
     })
     expect(set.status).toBe(200)
-    expect(set.body?.mcpScope).toBe('per-agent')
-
-    // 点一次「设为默认项目」/ 项目胶囊
-    const pinned = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: indexed } })
+    const fresh = indexedProject('default-path-preserve-')
+    const pinned = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: fresh } })
     expect(pinned.status).toBe(200)
-    expect(pinned.body?.defaultPath).toBe(indexed)
-    expect(pinned.body?.followSession).toBe(false)
+    expect(pinned.body?.defaultPath).toBe(fresh)
+    expect(pinned.body?.announceToAgent).toBe(false)
+    expect(pinned.body?.usageGuidance).toBe(false)
+    expect(pinned.body?.mcpIntegration).toBe(true)
+    const after = await call(mount.routes, '/api/dsh-codegraph/default-path')
+    expect(after.body?.announceToAgent).toBe(false)
+    expect(after.body?.usageGuidance).toBe(false)
+    expect(after.body?.mcpIntegration).toBe(true)
+  })
 
-    // 四个键都必须还在（旧实现全被打回插件配置默认值：managed / true / true / true）
-    const after = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'GET' })
-    expect(after.body?.mcpScope, 'mcpScope 不该被 /default-path 重置').toBe('per-agent')
-    expect(after.body?.manageEnabled, 'mcpIntegration 不该被重置').toBe(false)
-    expect(after.body?.announceToAgent, 'announceToAgent 不该被重置').toBe(false)
-    expect(after.body?.usageGuidance, 'usageGuidance 不该被重置').toBe(false)
-    // 生效路径仍然按本次绑定走
-    expect(after.body?.defaultPath).toBe(indexed)
+  it('旧路由 /follow、/agents、/summary/processes、/summary/processes/close 已删除', () => {
+    const routes = mountRoutes(echoCli())
+    for (const path of ['/api/dsh-codegraph/follow', '/api/dsh-codegraph/agents', '/api/dsh-codegraph/summary/processes', '/api/dsh-codegraph/summary/processes/close']) {
+      expect(routes.get(path), path + ' 应已删除').toBeUndefined()
+    }
   })
 })
+
 
 /* ------------------------------------------------------------------ *
  * 0.4.2 修复回归（CG01 / CG02 / CG05 / CG07 / CG09 / CG10 / CG25 / CG27）
  * ------------------------------------------------------------------ */
 
 describe('CG01：POST body 畸形/非对象一律 400，不再静默改用默认项目', () => {
-  it('sync / index / init / follow / default-path / settings 都拒收', async () => {
+  it('sync / index / init / default-path / settings 都拒收', async () => {
     const routes = mountRoutes(echoCli())
-    for (const route of ['sync', 'index', 'init', 'follow', 'default-path', 'settings']) {
+    for (const route of ['sync', 'index', 'init', 'default-path', 'settings']) {
       const malformed = await call(routes, `/api/dsh-codegraph/${route}`, { method: 'POST', rawBody: '{oops' })
       expect(malformed.status, route).toBe(400)
       expect(String(malformed.body?.error)).toContain('invalid JSON body')
@@ -1083,23 +1058,28 @@ describe('CG02：路由层的祖先口径', () => {
     return { root, sub }
   }
 
-  it('「设为默认项目」绑定的是索引所在的仓库根', async () => {
+  it('「设为默认项目」只按传入路径保存 GUI 当前项目，不做索引根归一化', async () => {
     const { root, sub } = repoWithSub()
     const mount = mountFull(echoCli(), { defaultPath: project })
     const capture = await call(mount.routes, '/api/dsh-codegraph/default-path', { method: 'POST', body: { path: sub } })
     expect(capture.status).toBe(200)
-    expect(capture.body?.defaultPath).toBe(root)
-    expect(mount.updates.at(-1)).toMatchObject({ defaultPath: root, followSession: false })
+    expect(capture.body?.defaultPath).toBe(sub)
+    expect(capture.body?.effectivePath).toBe(sub)
+    expect(capture.body?.indexed).toBe(true)
+    expect(mount.updates.at(-1)).toMatchObject({ defaultPath: sub })
+    expect(root).not.toBe(sub)
   })
 
-  it('跟随命中子目录时托管行 cwd 对齐仓库根，且不再误报回落', async () => {
+  it('/default-path 的 GET 只把 GUI 当前项目当查询/汇总目标，不触发 MCP 或跟随', async () => {
     const { root, sub } = repoWithSub()
-    const mount = mountFull(echoCli())
-    const capture = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: sub } })
+    const mount = mountFull(echoCli(), { defaultPath: sub })
+    const capture = await call(mount.routes, '/api/dsh-codegraph/default-path')
     expect(capture.status).toBe(200)
-    expect(capture.body?.effectivePath).toBe(root)
-    expect(capture.body?.sessionPathState).toBe('indexed')
-    expect(capture.body?.note).toBeUndefined()
+    expect(capture.body?.defaultPath).toBe(sub)
+    expect(capture.body?.effectivePath).toBe(sub)
+    expect(capture.body?.indexed).toBe(true)
+    expect(capture.body?.sessionPath).toBeUndefined()
+    expect(root).not.toBe(sub)
   })
 
   it('子目录里点「初始化索引」→ 409（祖先已有索引，不再诱导嵌套 init）', async () => {
@@ -1217,19 +1197,6 @@ describe('CG05：超时/取消的兜底', () => {
   })
 })
 
-describe('CG07：/follow 不再零校验落盘', () => {
-  it('路径不存在 → 400，sessionPath 不被污染', async () => {
-    const mount = mountFull(echoCli())
-    const missing = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: join(sandbox, 'no-such-dir-cg07') } })
-    expect(missing.status).toBe(400)
-    expect(String(missing.body?.error)).toContain('路径不存在')
-    // 合法但未索引的目录仍然接受（回落语义在 effectiveProjectPath 里）
-    const plain = mkdtempSync(join(sandbox, 'cg07-plain-'))
-    const ok = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plain } })
-    expect(ok.status).toBe(200)
-  })
-})
-
 describe('CG09/CG10：查询族路由的 argv 与参数校验', () => {
   it('位置参数前带 -- 终止符；node 刻意不带 --json（CG27 钉住）', async () => {
     const routes = mountRoutes(echoCli())
@@ -1326,7 +1293,7 @@ describe('CG27：query/callers/callees/impact/node 的三态覆盖', () => {
  * ------------------------------------------------------------------ */
 
 describe('P1-b：诊断包（GET /diagnose）', () => {
-  it('汇总各段落：版本/平台、探测原文、索引状态、托管行、daemon、最近失败', async () => {
+  it('汇总各段落：版本/平台、探测原文、索引状态、MCP bridge、迁移、daemon、最近失败', async () => {
     const indexed = indexedProject('diagnose-indexed-')
     const mount = mountFull(echoCli(), { defaultPath: indexed })
     await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
@@ -1344,9 +1311,15 @@ describe('P1-b：诊断包（GET /diagnose）', () => {
     expect(report).toContain('CLI 探测：可用')
     expect(report).toContain(echoCli())
     expect(report).toContain(`索引状态：indexed`)
-    // 托管行段落与补丁区块
-    expect(report).toContain('托管行')
+    // bridge / 迁移 / 补丁区块（不再有旧托管行报告）
+    expect(report).toContain('MCP bridge')
+    expect(report).toContain('迁移：status=')
+    expect(report).toContain('阻断原因：')
+    expect(report).not.toContain('托管行')
     expect(report).toContain('cordis.patch.yml')
+    expect(capture.body?.bridge).toMatchObject({ state: 'ready', registeredTools: 1 })
+    expect(capture.body?.migration).toMatchObject({ status: expect.any(String) })
+    expect(capture.body).not.toHaveProperty('blockedReason')
     // daemon 段落：本机 sandbox 里没有 ~/.codegraph，要如实说「不存在」而不是省略
     expect(report).toContain('daemon')
     // 没有失败记录时也要给出这句，而不是空着（空着会被读成「没这一项」）

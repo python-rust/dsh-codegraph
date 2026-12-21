@@ -1,67 +1,79 @@
 /**
- * bridge 模式的状态文案回归：root 代理工具在、上游失败/启动中、托管行空态自证。
+ * bridge 状态文案回归（bridge-only）：describeMcpToolState 的 state / registeredTools / error
+ * 映射与 nextStep 文案。托管行 / 多模式字段已删除，这里只测唯一 bridge 模式。
  */
 import { describe, expect, it } from 'vitest'
-import { describeMcpToolState, withEmptyStateNote } from '../src/index.js'
-import type { McpSyncStatus } from '../src/index.js'
+import { describeMcpToolState } from '../src/index.js'
 import type { BridgeStatus } from '../src/bridge.js'
-
-const status = (over: Partial<McpSyncStatus> = {}): McpSyncStatus => ({
-  mode: 'none',
-  indexed: false,
-  indexState: 'none',
-  ...over,
-})
 
 const bridge = (over: Partial<BridgeStatus> = {}): BridgeStatus => ({
   state: 'ready',
-  tools: ['mcp__codegraph__codegraph_explore'],
+  tools: ['codegraph_explore'],
   registeredTools: 1,
   ...over,
 })
 
-describe('bridge 模式状态文案', () => {
-  it('稳定代理工具在时报告工具数并说明必须显式传 projectPath', () => {
-    const state = describeMcpToolState({ status: status(), mode: 'bridge', mounts: 0, bridge: bridge() })
+describe('bridge 状态文案', () => {
+  it('ready 且有稳定代理工具：报告工具数并说明必须显式传 projectPath', () => {
+    const state = describeMcpToolState({ bridge: bridge() })
     expect(state.tools).toBe(1)
     expect(state.reason).toContain('projectPath')
-    expect(state.reason).toContain('bridge')
+    expect(state.reason).toContain('MCP bridge')
     expect(state.nextStep).toBeUndefined()
   })
 
-  it('上游启动中但没有代理工具时给出等待提示', () => {
-    const state = describeMcpToolState({
-      status: status(),
-      mode: 'bridge',
-      mounts: 0,
-      bridge: bridge({ state: 'starting', tools: [], registeredTools: 0 }),
-    })
-    expect(state.tools).toBe(0)
-    expect(state.reason).toContain('正在启动')
-    expect(state.nextStep).toBeDefined()
+  it('starting / restarting / stopping 都没有工具并给出等待提示', () => {
+    for (const [stateName, verb] of [['starting', '正在启动'], ['restarting', '正在重启'], ['stopping', '正在停止']] as const) {
+      const state = describeMcpToolState({ bridge: bridge({ state: stateName, tools: [], registeredTools: 0 }) })
+      expect(state.tools, stateName).toBe(0)
+      expect(state.reason, stateName).toContain(verb)
+      expect(state.nextStep, stateName).toBeDefined()
+    }
   })
 
-  it('bridge 失败时把真实错误和下一步暴露出来', () => {
+  it('failed 时把真实错误和下一步暴露出来', () => {
     const state = describeMcpToolState({
-      status: status(),
-      mode: 'bridge',
-      mounts: 0,
       bridge: bridge({ state: 'failed', tools: [], registeredTools: 0, error: 'upstream exploded' }),
     })
     expect(state.tools).toBe(0)
     expect(state.reason).toContain('upstream exploded')
+    expect(state.reason).toContain('state=failed')
     expect(state.nextStep).toBeDefined()
   })
 
-  it('实战行被 bridge 挂起时，空托管行 note 说明原因而不是误导用户去修行', () => {
-    const note = withEmptyStateNote(status(), {
-      perAgent: false,
-      perWorkspace: false,
-      perBridge: true,
-      manageEnabled: true,
-      lines: [],
-    })
-    expect(note.note).toContain('bridge')
-    expect(note.note).toContain('projectPath')
+  it('ready 但上游 0 个工具：tools=0 并提示检查上游，而不是说工具可用', () => {
+    const state = describeMcpToolState({ bridge: bridge({ registeredTools: 0 }) })
+    expect(state.tools).toBe(0)
+    expect(state.reason).toContain('没有暴露任何代理工具')
+    expect(state.nextStep).toBeDefined()
+  })
+
+  it('stopped（或缺少 bridge 快照）：tools=0，下一步提示开启 MCP 集成或重载', () => {
+    const stopped = describeMcpToolState({ bridge: bridge({ state: 'stopped', tools: [], registeredTools: 0 }) })
+    expect(stopped.tools).toBe(0)
+    expect(stopped.reason).toContain('未启动')
+    expect(stopped.nextStep).toContain('重载')
+    const missing = describeMcpToolState({})
+    expect(missing.tools).toBe(0)
+    expect(missing.nextStep).toBeDefined()
+  })
+
+  it('所有状态的文案都不再提旧托管行 / 多模式切换', () => {
+    const states: Array<Partial<BridgeStatus>> = [
+      {},
+      { state: 'starting', tools: [], registeredTools: 0 },
+      { state: 'restarting', tools: [], registeredTools: 0 },
+      { state: 'stopping', tools: [], registeredTools: 0 },
+      { state: 'failed', tools: [], registeredTools: 0, error: 'boom' },
+      { state: 'stopped', tools: [], registeredTools: 0 },
+      { registeredTools: 0 },
+    ]
+    for (const over of states) {
+      const result = describeMcpToolState({ bridge: bridge(over) })
+      expect(result.reason, JSON.stringify(over)).not.toContain('托管行')
+      expect(result.reason, JSON.stringify(over)).not.toContain('managed')
+      expect(result.reason, JSON.stringify(over)).not.toContain('per-agent')
+      expect(String(result.nextStep ?? ''), JSON.stringify(over)).not.toContain('切回')
+    }
   })
 })

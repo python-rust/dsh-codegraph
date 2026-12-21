@@ -5,16 +5,10 @@
  * 调用链、影响面等能力暴露成 /api/dsh-codegraph/* 路由；浏览器半体
  * （./client）把这些路由渲染成插件配置里的「Codegraph」卡片。
  *
- * 与 MCP 的关系：MCP 让模型直接调用 codegraph_explore（**本机 codegraph 1.6.0 实测
- * `tools/list` 只返回这一个工具**——历史注释里写的 `codegraph_node` 并不存在，见
- * `mcp__codegraph__codegraph_explore` 的工具表）；本插件补上 Web GUI、人工操作
- * （sync/index）和 systemPrompt 自动提示。
- * 此外本插件托管 codegraph MCP 服务器行（~/.dsh/cordis.patch.yml）：把
- * `codegraph serve --mcp` 子进程的 cwd 与默认项目路径对齐——dsh-mcp-client
- * 不声明 MCP roots 能力，服务器只能从 cwd 向上找 .codegraph/，宿主从家
- * 目录启动时所有工具都会拿到 "No CodeGraph project is loaded"。默认项目
- * 路径变化（卡片一键切换 / 配置修改）即同步重写该行，watchUserPatches
- * 热加载后 MCP 服务器自动挂载到新项目。
+ * 与 MCP 的关系：MCP 让模型直接调用 codegraph_explore；本插件补上 Web GUI、人工操作
+ * （sync/index）和 systemPrompt 自动提示。MCP 只有唯一模式：单例 bridge（一条中性 cwd
+ * 上游 + root scope 稳定代理工具，调用必须显式传绝对 projectPath）。旧托管行/挂载模式
+ * 已删除；启动时只迁移并停用旧托管行，不再向 profile 写 MCP 行。
  */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -23,7 +17,6 @@ import {
   definePlugin,
   dshHome,
   admitRoute,
-  jsYamlSchema,
   killProcessTree,
   plainConfig,
   readJsonBody,
@@ -44,145 +37,64 @@ import { promisify } from 'node:util'
 /** 异步执行系统命令：**不能用 execFileSync**——它会阻塞事件循环 1~2 秒，
  *  把宿主里其它定时器（探测超时、测试超时）的节奏全打乱。 */
 const execFileAsync = promisify(execFile)
-import { cpus, freemem, homedir } from 'node:os'
+import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import yaml from 'js-yaml'
-import {
-  DEFAULT_MCP_SCOPE,
-  MCP_SCOPE_MODES,
-  agentIdOf,
-  createAgentMounter,
-  defaultMaxMcpProcesses,
-  normalizeMcpScope,
-  recommendMaxMcpProcesses,
-  resolveScopeMode,
-} from './scope.js'
-import type { AgentLike, AgentMounter, AgentMounterDeps, McpScopeMode, ScopeModeDecision } from './scope.js'
-import { combineMounters, createWorkspaceMounter } from './shared-scope.js'
-import type { ToolRegistryLike } from './shared-scope.js'
 import { createBridge } from './bridge.js'
 import type { BridgeService, BridgeStatus, BridgeToolRegistry } from './bridge.js'
+import { migrateLegacyManagedMcp } from './managed-mcp-migrate.js'
+import type {
+  ExternalCodegraphRowInfo,
+  FileMigrationSummary,
+  MigrationStatus,
+} from './managed-mcp-migrate.js'
+import { createCheckoutWatcher, resolveCheckoutGitDirs } from './checkout-watcher.js'
+import type { CheckoutWatcher } from './checkout-watcher.js'
+import { createWorktreeLifecycle } from './worktree-lifecycle.js'
+import type { WorktreeLifecycle } from './worktree-lifecycle.js'
+import {
+  createIndexMaintenance,
+  findGitWorktreeRoot,
+  indexArgs,
+  initArgs,
+  pendingChangeCount,
+  staleReasonsFromStatus,
+  syncArgs,
+  unlockArgs,
+  uninitArgs,
+} from './index-maintenance.js'
+import type { IndexMaintenance, IndexMaintenanceState } from './index-maintenance.js'
+export {
+  findGitWorktreeRoot,
+  indexArgs,
+  initArgs,
+  pendingChangeCount,
+  staleReasonsFromStatus,
+  syncArgs,
+  unlockArgs,
+  uninitArgs,
+}
 import { whenEnvReady } from './env-gate.js'
 import type { EnvGateContext } from './env-gate.js'
-import {
-  IDLE_RECYCLE_DEFAULT_MINUTES,
-  IDLE_RECYCLE_MIN_MINUTES,
-  effectiveIdleRecycleMinutes,
-  idleReclaimDetail,
-  isAgentWorking,
-  scanIdleAgent,
-} from './idle-policy.js'
-import type { IdleReclaimResult } from './idle-policy.js'
 import { shouldKillOrphanMcp } from './process-cleanup.js'
 import { loadHostModule } from './host-deps.js'
 
-export type { McpScopeMode } from './scope.js'
-
-/**
- * 当前生效的「常驻 MCP 子进程数」。
- *
- * 三档语义（界面上都表现为一个具体数字，用户不需要知道负数这回事）：
- *   · `undefined` / `< 0` → **自动**：本机推荐值的一半（`defaultMaxMcpProcesses`）；
- *   · `0` → **按需**：不常驻任何进程，工具改走「每次调用临时起 CLI、用完退出」；
- *   · `> 0` → 常驻上限。
- *
- * 机器信息每次现读——`os.cpus()`/`os.freemem()` 很便宜，而内存是流动的（别的程序
- * 一退出可用内存就变），缓存它会让推荐值永久停在启动那一刻。
- */
-function effectiveMaxMcpProcesses(configured: number | undefined): number {
-  if (typeof configured !== 'number' || !Number.isFinite(configured) || configured < 0) {
-    return defaultMaxMcpProcesses(cpus().length, freemem())
-  }
-  return Math.floor(configured)
-}
-
-/** 是不是「按需」档（0 = 不常驻，每次调用临时起进程）。 */
-function isOnDemandMcp(configured: number | undefined): boolean {
-  return typeof configured === 'number' && configured === 0
-}
-
-/**
- * per-workspace 模式的连接上限。
- *
- * 自动（未设置 / 负数）不设上限：这个模式下每个**工作区**至多一个连接，工作区数由用户
- * 自己开出来的项目和 CodeGraph daemon 按需承担，不该沿用 per-agent 的「推荐值一半」把
- * 第三个工作区静默挡在门外。显式 `0` 保持按需语义，显式正数仍按工作区连接数限制。
- */
-function sharedMaxMcpProcesses(configured: number | undefined): number {
-  if (isOnDemandMcp(configured)) return 0
-  if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) return Math.floor(configured)
-  return Number.POSITIVE_INFINITY
-}
-
 export interface Config {
-  /** 关闭整个插件（不注册路由、不发布提示）。默认开。 */
+  /** 关闭整个插件（不注册路由、不发布提示、不迁移也不写 profile）。默认开。 */
   enabled?: boolean
+  /** bridge MCP 总开关。默认开；关闭时停止 bridge、不注册 root 代理，但旧行迁移仍执行。 */
+  mcpIntegration?: boolean
+  /** GUI/API 当前项目路径（项目列表 / 汇总选择）；MCP 任何路径都不读取它。默认 `process.cwd()`。 */
+  defaultPath?: string
   /** 是否向 agent 注入插件能力公告。默认开。 */
   announceToAgent?: boolean
   /** 是否向 systemPrompt 注入 CodeGraph 使用指引（CODEGRAPH_START 区块）。默认开。 */
   usageGuidance?: boolean
   /** codegraph CLI 命令，默认 `codegraph`。 */
   command?: string
-  /** 默认项目路径，默认 `process.cwd()`。 */
-  defaultPath?: string
-  /**
-   * 是否托管 codegraph MCP 服务器行（cwd 对齐默认项目路径，变更即热切换）。
-   * 默认开。关闭时撤销本插件写入的托管行，不碰 MCP 卡片的托管区块。
-   */
-  mcpIntegration?: boolean
-  /**
-   * 是否让托管行的 cwd 跟随当前活动会话的项目（默认开）。
-   *
-   * 开：会话切到某个**已索引**项目时，托管行 cwd 自动对齐它；会话目录没有索引时
-   * 回落到 defaultPath。关：始终用 defaultPath（「设为默认项目」会把这一项关掉，
-   * 因为那是一次显式指定）。
-   *
-   * 注意：`mcpScope` 为 `'per-agent'` / `'per-workspace'` / `'bridge'` 时本项无意义——
-   * 这些模式下 MCP 连接不按会话跟随，没有「跟谁走」这回事（预设值仍原样保留，切回
-   * managed 即恢复）。
-   */
-  followSession?: boolean
-  /**
-   * MCP 挂载模式（ROADMAP P0，**默认 `'per-agent'`**；本 fork 新增 `'per-workspace'` / `'bridge'`）。
-   *
-   * - `'managed'`：在 `~/.dsh/cordis.patch.yml` 里维护**一行**托管，cwd 按会话热切换。
-   *   时分复用：一台 MCP 服务器同一时刻只服务一个项目，且这行建在**根 scope** 上——
-   *   家目录 / 没有 `.codegraph/` 的仓库里开的会话也会继承它（工具名相同、语义随全局
-   *   cwd 漂移，见 src/scope.ts 文件头）。
-   * - `'per-agent'`（默认）：在每个 agent **自己的 scope** 里挂一份 `dsh-mcp-client`
-   *   （`cwd` = 该 agent 会话目录解析出的索引根），并用 `agent/disposed` 回收。
-   *   语义不再随全局 cwd 漂移、也不再写盘热重载；且**会话目录没有可用索引时该 agent
-   *   不挂**（不回落）——于是「没有索引的会话拿不到 codegraph 工具」成了默认行为。
-   *   代价是每个已索引会话一个子进程（实测空 Node 基线 ~40MB，见 docs/p0-plan.md）。
-   * - `'per-workspace'`（本地 fork 新增）：按**索引根**共享一个 `dsh-mcp-client` 连接——
-   *   同一工作区的所有会话和子代理（同 cwd 继承）复用同一个 MCP 服务器，不同工作区各自
-   *   一个。没有 `.codegraph/` 索引的会话仍不挂。连接由插件在私有 scope 中持有，工具按
-   *   agent scope 注册，因此工具名仍是 `mcp__codegraph__*`，也不会出现在无关会话里。
-   *   常驻上限在这个模式下按「同时存在的工作区连接数」计，`0` 仍表示按需；未设置（自动）
-   *   不再按推荐值的一半设限，避免会话数/工作区数被默认值悄悄截断。
-   * - `'bridge'`（本地 fork 新增，第一阶段实验模式）：插件宿主内单例 MCP 桥接——唯一
-   *   一条没有默认项目的上游 + 宿主 root scope 稳定代理工具；每次调用必须显式传绝对
-   *   `projectPath`。它不依赖 agent 事件面，工具对所有会话/子代理可见；`maxMcpProcesses`
-   *   不作用于它。维护（全量 index / uninit）走桥接的暂停/重启窗口。
-   *
-   * 前提不成立时（宿主没有 agent 事件面 / 存在区块外手工 codegraph 行 / MCP 总开关关闭）
-   * 会**退回 managed 并在卡片上说明原因**，不会静默降级——退回后行为与旧版一致（全局
-   * 那行照常服务所有会话）。bridge 不需要 agent 事件面，但仍受手工行与总开关约束。
-   * 回滚就是显式写 `'managed'`。
-   */
-  mcpScope?: McpScopeMode
-  /**
-   * scoped 模式下允许常驻的 MCP 连接上限：未设置 / `-1` = 自动（per-agent 用本机推荐值
-   * 的一半；per-workspace 不设默认上限）、`0` = 按需（不常驻）、`N > 0` = 上限
-   * （per-workspace 按工作区连接数计）。
-   */
-  maxMcpProcesses?: number
   /** 是否让 AI 写项目描述（默认开）。 */
   summaryAi?: boolean
   /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
   summaryIntervalHours?: number
-  /** 空闲回收分钟数（默认 60，最低 5，0 = 关闭回收；按 agent 是否在工作计时）。volatile：改完立即生效。 */
-  idleRecycleMinutes?: number
   /**
    * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。
    * 默认 60000。超大仓库上 `status` 的首次数也会变慢，可按需调大。
@@ -201,15 +113,13 @@ export interface Config {
    */
   indexForce?: boolean
   /**
-   * 是否在检测到索引过期（CLI 的 `reindexRecommended` 等信号）时**自动重建**。
-   * 默认**关**——重建在大仓库上是分钟级操作，不经用户同意就起进程不合适。
-   *
-   * 注意语义是「重建」而不是「增量同步」：实测（codegraph 1.6.0）
-   * `codegraph sync` 对「提取器版本落后」这种过期**返回 "Already up to date" 且不清除
-   * 信号**——`sync` 只处理文件改动，版本/提取器不匹配只有 `index` 能修。
-   * 详见 docs/adoption-audit.md 同一轮的实测记录。
+   * bridge 自动索引维护（阶段 2，安装级非 volatile 配置）。默认**开**：
+   *   - 显式 projectPath 指向未索引的 Git 仓库 / linked worktree 时自动执行
+   *     `codegraph init --yes --local-only -- <root>`；
+   *   - 已索引 root 出现过期信号时自动全量 `codegraph index -- <root>`（不带 --force）。
+   * 关闭后自动 init/rebuild 不写盘（手动 /init、/index 等入口照常）。
    */
-  autoReindex?: boolean
+  autoIndex?: boolean
 }
 
 /* ------------------------------------------------------------------ *
@@ -251,41 +161,23 @@ const PROBE_RETRY_DELAYS_MS = [10_000, 30_000]
  * 标 `.volatile()` 的字段是「卡片可改、且要求不重挂插件即生效」的那些：settings
  * 只允许写 volatile 路径，而 loader 对 volatile-only 变更会原地更新配置引用并发
  * `loader/volatile-update`（插件自己订阅重读，见 @hyzyn/dsh-kit 的 settingsEntryScope）。
- * 安装级旋钮（command / 超时 / indexForce / autoReindex / enabled）刻意保持非 volatile：
+ * 安装级旋钮（command / 超时 / indexForce / summaryAi / summaryIntervalHours / autoIndex / enabled）刻意保持非 volatile：
  * 它们只在挂载时生效，改动应走一次正常重挂。
- *
- * `mcpScope` 用 `z.string()` 而不是 `z.union([...])`：合法性由 `normalizeMcpScope`
- * 在读取处收口（非法值回落到默认模式，见 `DEFAULT_MCP_SCOPE`），与「配置面不让插件
- * 起不来」的约定一致。
+ * 旧字段（`mcpScope` / `followSession` / `maxMcpProcesses` / `idleRecycleMinutes` /
+ * `autoReindex`）已从 schema 删除；Schemastery 对未知键保持宽松，profile 里的旧键会被
+ * 忽略而不阻断加载。
  */
 export const Config: z = z.object({
-  /** 关闭整个插件（不注册路由、不发布提示）。默认开。 */
+  /** 关闭整个插件（不注册路由、不发布提示、不迁移也不写 profile）。默认开。 */
   enabled: z.boolean().default(true),
+  /** bridge MCP 总开关。默认开；关闭时停止 bridge、不注册 root 代理，但旧行迁移仍执行。 */
+  mcpIntegration: z.boolean().default(true).volatile(),
+  /** GUI/API 当前项目路径；MCP 任何路径都不读取它。 */
+  defaultPath: z.string().default('').volatile(),
   /** 是否向 agent 注入插件能力公告。默认开。 */
   announceToAgent: z.boolean().default(true).volatile(),
   /** 是否向 systemPrompt 注入 CodeGraph 使用指引。默认开。 */
   usageGuidance: z.boolean().default(true).volatile(),
-  /** 绑定/回落的默认项目路径，默认 `process.cwd()`。 */
-  defaultPath: z.string().default('').volatile(),
-  /** MCP 托管联动开关（托管行 cwd 对齐默认项目路径）。默认开。 */
-  mcpIntegration: z.boolean().default(true).volatile(),
-  /** 托管行 cwd 是否跟随活动会话。默认开。 */
-  followSession: z.boolean().default(true).volatile(),
-  /** MCP 挂载模式（`managed` / `per-agent` / `per-workspace` / `bridge`）。默认 `per-agent`（见 DEFAULT_MCP_SCOPE）。 */
-  mcpScope: z.string().default(DEFAULT_MCP_SCOPE).volatile(),
-  /**
-   * 常驻 MCP 连接上限。三档语义（per-agent 见 `effectiveMaxMcpProcesses`；
-   * per-workspace 见 `sharedMaxMcpProcesses`）：
-   *   · 未设置 / `-1` → 自动，本机推荐值的一半（界面上直接显示这个数字）；
-   *   · `0` → 按需：不常驻，工具每次调用临时起 `codegraph` CLI、用完退出；
-   *   · `N > 0` → 常驻 N 个上限。
-   *
-   * bridge 模式不使用这个上限：它永远只维护一个上游连接（按需工具也会让位）。
-   *
-   * volatile：改完立即生效，不需要重挂插件——但只约束**之后**的挂载，已在跑的进程
-   * 不强杀（强杀会让正用着它的会话当场失去 mcp__codegraph__*）。
-   */
-  maxMcpProcesses: z.number().default(-1).volatile(),
   /**
    * 是否让 AI 给每个项目写一句「这个项目在做什么」（默认开）。
    *
@@ -295,13 +187,6 @@ export const Config: z = z.object({
   summaryAi: z.boolean().default(true),
   /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
   summaryIntervalHours: z.natural().default(24),
-  /**
-   * 空闲回收：agent 停止工作（idle）且空闲 N 分钟后，释放该会话的 codegraph 挂载；
-   * 仍在工作（running）的会话不回收。默认 60 分钟，最低 5 分钟（有工作态检测后，
-   * 不再需要用长 TTL 兜住「长时间在工作但没再用工具」的会话）。
-   * `0` = 关闭回收，挂载常驻到会话结束。
-   */
-  idleRecycleMinutes: z.natural().default(IDLE_RECYCLE_DEFAULT_MINUTES).volatile(),
   /** codegraph CLI 命令，默认 `codegraph`。 */
   command: z.string().default('codegraph'),
   /** 查询类命令超时毫秒数，默认 60000。 */
@@ -310,8 +195,8 @@ export const Config: z = z.object({
   indexTimeoutMs: z.natural().default(DEFAULT_INDEX_TIMEOUT_MS),
   /** 是否给 `codegraph index` 追加 `--force`。默认关。 */
   indexForce: z.boolean().default(false),
-  /** 索引过期时是否自动重建。默认关。 */
-  autoReindex: z.boolean().default(false),
+  /** bridge 自动 init / 过期重建。默认开；安装级非 volatile。 */
+  autoIndex: z.boolean().default(true),
 })
 
 /**
@@ -445,7 +330,7 @@ const DISCOVERY_TOOL = /^(grep|grep_search|glob|glob_search|search|search_code|c
  * 为什么按键为「项目根」而不是会话 id：采纳率要回答的是「**这个仓库**里模型用不用
  * codegraph」，而同一个仓库可以有很多会话（换会话、开子 agent、重启宿主）。按会话
  * 分会把数据打散成一堆都不到 10 次的小样本，没有统计意义。项目根的解析口径与
- * 托管行 cwd、注入门禁完全一致（`resolveIndexedRoot` 命中祖先索引），所以
+ * 注入门禁、项目列表与采纳率完全一致（`resolveIndexedRoot` 命中祖先索引），所以
  * 「仪表说这个项目已索引」与「提示词确实注入了」永远同步。
  */
 export function foldToolCall(
@@ -542,49 +427,15 @@ export function describeAdoption(summary: AdoptionSummary): string {
 
 type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike) => Promise<void>
 
-/* ------------------------------------------------------------------ *
- * MCP 服务器行托管（~/.dsh/cordis.patch.yml）
- *
- * 行形状与 @hyzyn/dsh-mcp 写出的托管区块一致（loader 侧都是
- * @deepseek-ai/dsh-mcp-client 插件实例）。优先复用 dsh-mcp 托管区块里
- * 用户自己加的 codegraph 行（只补 cwd），没有才写本插件自己的区块，
- * 避免 serverName 重名导致第二个实例加载失败。写在区块外的手工行只
- * 检测不碰。目标路径没有 .codegraph/ 时绝不改写现有 cwd（不把好配置
- * 改坏），也不凭空建行。
- *
- * 为什么不用 @hyzyn/dsh-kit 的 spliceManagedBlock：那个通用实现按「整行精确
- * 匹配」定位标记、以文本进出，而这里需要的是
- *   1) 容错匹配（历史版本 / 手改过的标记行仍要认出来，避免追加出第二个区块）；
- *   2) 保留原标记行文本（重写时 markerStart/markerEnd 原样回填）；
- *   3) 在同一次决策里同时读改「本插件区块」与「dsh-mcp 卡片区块」两个区块并做
- *      serverName 冲突判定。
- * 换成通用版会在这三点上回归，因此这里保留自己的纯函数决策矩阵（有 10 条用例
- * 覆盖）；区块的落盘仍走 kit 的 writeFileAtomic。
- * ------------------------------------------------------------------ */
-
-const MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client'
-const MCP_ROW_ID = 'mcp-codegraph-managed'
 const MCP_SERVER_NAME = 'codegraph'
-const OWN_BLOCK_START = '# --- dsh-codegraph mcp managed (auto-generated; do not edit) ---'
-const OWN_BLOCK_END = '# --- end dsh-codegraph mcp managed ---'
 /** @hyzyn/dsh-mcp 托管区块的识别子串（与其源码的 findIndex 逻辑一致）。 */
 const DSH_MCP_BLOCK_KEY = 'dsh-mcp-config managed'
 const DSH_MCP_BLOCK_END_KEY = 'end dsh-mcp-config managed'
 
 /**
- * 本实例该往**哪个** patch 文件写托管行（CG70）。
- *
- * 历史：一直写 `$DSH_HOME/cordis.patch.yml`。而那是**机器级**层——DSH 对每个 profile
- * 都加载它、且它**压过** profile 自己的层（`profile-boot`：home 层 "applies to every
- * profile, so it outranks the per-profile layer"）。于是同一台机器上开两个宿主
- * （web + desktop 是最常见的组合）时，两个插件实例抢同一份文件、互相把对方的行改掉，
- * 而且**完全静默**——表现成「我明明设了 managed，托管行却是 `insert: []`」。
- *
- * 现在优先写**本 profile 自己的层**（`profileContext.patchPath`），让设定与效果同层：
- * 每个 profile 各写各的，物理上不可能互改。
- *
- * 拿不到 `profileContext` 时回落 home 层——最小宿主 / 单测 / 老版本没有这个服务，
- * 那时行为的与改之前一致（不因为一个可选服务缺席就丢掉托管能力）。
+ * 本 profile 的 Cordis 补丁文件路径（CG70）：优先 `profileContext.patchPath`，
+ * 拿不到时回落 `$DSH_HOME/cordis.patch.yml`（最小宿主 / 单测 / 老版本）。
+ * 旧托管行迁移与诊断包摘录都针对这份文件；home 层作为独立参数传给迁移模块。
  */
 const patchPath = (ctx?: unknown): string => {
   // 默认参数刻意不用 `ctx`：这个函数在模块级也被调用（快照 / 诊断包），那些路径
@@ -598,46 +449,6 @@ const patchPath = (ctx?: unknown): string => {
     /* 服务形状不符：回落 home 层 */
   }
   return join(dshHome(), 'cordis.patch.yml')
-}
-
-/**
- * CG70 的**迁移**：把 home 层里本插件的旧托管块读出来并抹掉。
- *
- * 为什么必须做：同 id 的 entry 出现在两层时，**loader 不去重、后加载者覆盖前者**
- * （实测：`--dump-config` 两条都在，实际只挂一条，home 层在后 → home 层赢）。所以只把
- * 写入点改到 profile 层、不清理旧块，结果是**旧值静默盖住新值**——比不改还糟。
- *
- * 返回 `{ text, changed }`：`changed` 为 false 时调用方**不写盘**（幂等，跑多少遍都一样）。
- * 只认本插件自己的标记，别人的块与手工行一个字节都不碰。
- */
-function stripOwnBlockFromHomeLayer(ctx?: unknown): { changed: boolean; error?: string } {
-  const home = join(dshHome(), 'cordis.patch.yml')
-  // 目标就是 home 层时什么都不做：那说明 profileContext 不可用，写入点本来就在那儿
-  if (patchPath(ctx) === home) return { changed: false }
-  try {
-    if (!existsSync(home)) return { changed: false }
-    const before = statSync(home)
-    const text = readFileSync(home, 'utf8')
-    const lines = text.split('\n')
-    const start = lines.findIndex((line) => line.trim() === OWN_BLOCK_START)
-    if (start === -1) return { changed: false }
-    const end = lines.findIndex((line, index) => index > start && line.trim() === OWN_BLOCK_END)
-    if (end === -1) return { changed: false }
-    // 连标记一起删（含标记之间的一切）；块后若留下一串空行，收敛成一个换行
-    const kept = [...lines.slice(0, start), ...lines.slice(end + 1)]
-    while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop()
-    const next = kept.length === 0 ? '\n' : kept.join('\n') + '\n'
-    if (next === text) return { changed: false }
-    // 与前一处写入同样的写前复核：别把别人正好在这一瞬写的东西抹掉
-    const after = existsSync(home) ? statSync(home) : undefined
-    if (shouldRecheckPatchWrite(patchStamp(before), patchStamp(after), 0)) return { changed: false }
-    writeFileAtomic(home, next, before.mode & 0o777)
-    return { changed: true }
-  } catch (error) {
-    // 迁移失败不是挂载失败：托管行仍会写进 profile 层，只是 home 层留下一条旧行。
-    // 如实回报，由调用方打一行日志（卡片上也能从「两条同 id」看出来）。
-    return { changed: false, error: error instanceof Error ? error.message : String(error) }
-  }
 }
 
 /** codegraph 的索引目录名（与其 CLI 约定一致）。 */
@@ -673,12 +484,11 @@ export interface IndexLookup {
  *
  * 1. **向上解析**：CLI 自己从 `--path` 向上找 `.codegraph/`（`codegraph status --json
  *    -- packages/codegraph` 实测返回 `projectPath=<仓库根>`、`initialized:true`）。旧的
- *    只看本目录实现让 monorepo 子目录里的会话永远判定「未索引」：followSession 永久回落、
+ *    只看本目录实现让 monorepo 子目录里的会话永远判定「未索引」：旧版本会永久回落、
  *    「设为默认项目」回 400 还诱导用户在子目录里再 init 一份嵌套索引、卡片同一屏先说
  *    「已索引」又说「不是有效索引」。现在与 CLI 同口径：从 path 向上走到**git 根为止**
  *    （没有 .git 就走到文件系统根），命中第一个带索引库的 `.codegraph/` 即 indexed，
- *    根就是那个目录。monorepo 里托管行的 cwd 因此钉在**仓库根**上——CLI 从那里向上
- *    找得到，从子目录向上也找得到，两边等价，但根才是「项目」。
+ *    根就是那个目录。CLI 从项目根向上找得到，从子目录向上也找得到，两边等价。
  * 2. **不能把家目录算成项目**：codegraph CLI 的安装目录就是 `~/.codegraph`（`current ->
  *    versions/<v>`、`bundles/`、`codegraph.lock`，没有任何 .db）。按目录存在判会把
  *    MCP 的 cwd 钉在家目录上并报告一切正常，而 `codegraph status --json -- ~` 实际
@@ -716,7 +526,7 @@ export function indexState(path: string): IndexState {
 
 /**
  * 命中已索引时返回项目根（可能向上跳了几级），否则 undefined。
- * 「设为默认项目」与托管行 cwd 都用根：绑定子目录会把索引钉在半山腰（CG02）。
+ * 「设为默认项目」的祖先判定与 init/index 路由都用根：在子目录里操作不会把索引钉在半山腰（CG02）。
  */
 export function resolveIndexedRoot(path: string): string | undefined {
   const found = locateIndex(path)
@@ -1031,129 +841,6 @@ function renderDaemons(home: string): string[] {
   return lines
 }
 
-/**
- * js-yaml 方言：!!js 类型与 schema 都取自 kit（`jsYamlSchema` 即
- * `JSON_SCHEMA.extend(JsExprType)`）。js-yaml 全仓锁在同一版本，kit 与本包解析到
- * 同一个实例，schema 与 Type 不会跨副本；dsh-app-boot / dsh-mcp / loader 侧方言
- * 一致，含 `!!js` 表达式的行 load → dump 无损往返。
- */
-const YAML_SCHEMA = jsYamlSchema
-
-/** 托管区块里的一行（保留整行原始字段，只按需改 config.cwd）。 */
-interface McpPatchRow {
-  id?: string
-  name?: string
-  config?: { serverName?: string; cwd?: string; [key: string]: unknown }
-  disabled?: boolean
-  [key: string]: unknown
-}
-
-/**
- * 纯函数：区块**外**是否有手工写的 codegraph 行；有则返回它（含 id / cwd / disabled）。
- *
- * 抽出来是因为两个调用点需要同一个判定，而它们时机不同：
- *   1. `syncManagedMcpRow` 里——有手工行就整个跳过托管（再写会 serverName 撞名）；
- *   2. P0 的模式裁决——手写全局行与 per-agent 挂载同名，会让没有索引的 agent 继承到
- *      「全局 cwd 的项目」，所以此时必须退回 managed。
- *
- * 拆成两份实现必然漂移：判定规则里有「区块外」这个容易写错的边界（区块内的行是
- * 本插件与 MCP 卡片自己的，不算手工行）。
- */
-function detectExternalCodegraphRow(lines: string[]): McpPatchRow | null {
-  const ownRange = findBlock(lines, 'dsh-codegraph mcp managed', 'end dsh-codegraph mcp managed')
-  const mcpRange = findBlock(lines, DSH_MCP_BLOCK_KEY, DSH_MCP_BLOCK_END_KEY)
-  const outsideLines = lines.filter((_, index) => {
-    const inOwn = ownRange !== null && index >= ownRange.start && index < ownRange.end
-    const inMcp = mcpRange !== null && index >= mcpRange.start && index < mcpRange.end
-    return !inOwn && !inMcp
-  })
-  try {
-    const parsed: unknown = yaml.load(outsideLines.join('\n'), { schema: YAML_SCHEMA })
-    if (!Array.isArray(parsed)) return null
-    for (const entry of parsed) {
-      if (typeof entry !== 'object' || entry === null) continue
-      const inserted = (entry as { insert?: unknown }).insert
-      if (!Array.isArray(inserted)) continue
-      const found = inserted.find((row) => typeof row === 'object' && row !== null && isCodegraphServerRow(row as McpPatchRow)) as McpPatchRow | undefined
-      if (found !== undefined) return found
-    }
-  } catch {
-    /* 区块外内容解析失败（如含其它 patch 操作形状）：按无手工行处理 */
-  }
-  return null
-}
-
-/**
- * 读 home 补丁文本并判断有没有区块外手工 codegraph 行（供 P0 模式裁决用，只读不写）。
- * 文件不存在 / 读不动时按「没有」处理——那种情况下托管还没建立，谈不上冲突。
- */
-function hasExternalCodegraphRow(patchFile: string): boolean {
-  try {
-    if (!existsSync(patchFile)) return false
-    return detectExternalCodegraphRow(readFileSync(patchFile, 'utf8').split('\n')) !== null
-  } catch {
-    return false
-  }
-}
-
-export interface McpSyncDecision {
-  /** 期望的 MCP 服务器名（固定 codegraph）。 */
-  serverName: string
-  /** 托管行使用的 CLI 命令。 */
-  command: string
-  /** 期望的工作目录（= 默认项目路径）。 */
-  targetCwd: string
-  /** 联动开关：false 时撤销本插件自己的托管行。 */
-  manageEnabled: boolean
-  /**
-   * 只读快照：不落盘、也不要「如果写会写成什么」的推测状态。
-   *
-   * 卡片的状态行问的是「盘上现在是什么」，不是「下次同步会变成什么」。带上这个标志
-   * 后，本该新建托管行的分支返回 mode=none（文件里确实还没有行），避免出现「什么都没
-   * 写，卡片却显示已自动托管」的幻影状态。
-   */
-  dryRun?: boolean
-  /**
-   * P0：把**全局** codegraph 行挂起（per-agent 模式生效时必用）。
-   *
-   * 为什么必须挂起而不能「都留着」：per-agent 模式下每个 agent 在自己的 scope 里注册
-   * `mcp__codegraph__codegraph_explore`，而全局那行会让**根 scope** 也注册同名工具。
-   * `dsh-tools` 的 `view(scope)` 先铺全局层、再用 scope 自己的层覆盖——覆盖是允许的
-   * （不报错），于是**没有索引的 agent 会继承到全局那份**，把「全局 cwd 指向的那个
-   * 项目」当成自己的上下文。那正是本方案要消除的语义漂移，所以两者只能留一个。
-   *
-   * 挂起手段是 `disabled: true` 而不是删行：loader 认这个字段
-   * （`cordis-plugin-loader:391` 直接跳过 disabled 条目），所以服务器不再挂载，但用户的
-   * 配置与注释一行不动——切回 managed 时只要把键改回去，是可逆的。本插件自己区块里的行
-   * 是自动生成的，直接删（与 `manageEnabled:false` 同路）。
-   */
-  suspendGlobal?: boolean
-}
-
-export interface McpSyncStatus {
-  /** own=本插件区块托管；dsh-mcp=复用 MCP 卡片区块的行；external=区块外有手工行，跳过；none=无托管行。 */
-  mode: 'own' | 'dsh-mcp' | 'external' | 'none'
-  id?: string
-  cwd?: string
-  disabled?: boolean
-  /** 目标路径是否已有真实索引库（等价于 indexState === 'indexed'）。 */
-  indexed: boolean
-  /** 目标路径的索引状态（区分「没有 .codegraph/」与「有但不是项目索引」）。 */
-  indexState: IndexState
-  /**
-   * 托管行现有 cwd 的目录是否还存在（没有 cwd 或检测失败时缺省）（CG12）。
-   * 项目被删 / uninit 后坏行会一直留在文件里——没有 fs.watch，至少让卡片看得见。
-   */
-  cwdExists?: boolean
-  note?: string
-}
-
-export interface McpSyncOutcome {
-  lines: string[]
-  changed: boolean
-  status: McpSyncStatus
-}
-
 /** 区块行区间：[start, end)，两端都含标记行本身。 */
 interface BlockRange {
   start: number
@@ -1162,11 +849,12 @@ interface BlockRange {
   markerEnd: string
 }
 
+/**
+ * 找出一段由开始/结束标记包裹的区块。
+ * 开始行必须含 startKey 且不含 endKey（本插件的结束标记行同样包含开始关键子，
+ * 只剩结束标记时不能把它当块头）；缺结束标记时只截取开始行本身。
+ */
 function findBlock(lines: string[], startKey: string, endKey: string): BlockRange | null {
-  // CG19：不能用裸 includes——本插件结束标记行（`# --- end dsh-codegraph mcp managed
-  // ---`）同样包含开始关键子 `dsh-codegraph mcp managed`。开始标记先被删、只剩结束
-  // 标记时，旧行为把结束标记当块头，解析不出行就走「新建」分支再追加完整区块，
-  // 文件里留下一对错配的孤儿标记。开始行必须含 startKey 且**不含** endKey。
   const start = lines.findIndex((line) => line.includes(startKey) && !line.includes(endKey))
   if (start === -1) return null
   const end = lines.findIndex((line, index) => index > start && line.includes(endKey))
@@ -1178,811 +866,62 @@ function findBlock(lines: string[], startKey: string, endKey: string): BlockRang
   }
 }
 
-/** 区块体的解析结果（CG06）：「没有行」与「解析不动」必须分开——后者不能当前者处理。 */
-interface ParsedBlock {
-  rows: McpPatchRow[]
-  /** 区块体存在但读不出来（YAML 解析失败 / 不是数组）。此时不能当作空区块去追加新行。 */
+/** 旧托管行迁移结果摘要（/default-path、/diagnose 对外 DTO）。 */
+export interface MigrationSummary {
+  status: MigrationStatus
+  changed: boolean
+  patchFile: string
+  homeLayerFile?: string
+  files: FileMigrationSummary[]
+  externalRow?: ExternalCodegraphRowInfo
   error?: string
+  warnings: string[]
 }
 
-function parseBlockRows(lines: string[], range: BlockRange): ParsedBlock {
-  const bodyEnd = range.end === range.start + 1 && range.markerEnd === '' ? range.start + 1 : range.end - 1
-  const block = lines.slice(range.start + 1, bodyEnd).join('\n')
-  if (block.trim() === '' || block.split('\n').every((line) => line.trim() === '' || line.trim().startsWith('#'))) return { rows: [] }
-  try {
-    const parsed: unknown = yaml.load(block, { schema: YAML_SCHEMA })
-    if (!Array.isArray(parsed)) return { rows: [], error: '区块体不是 YAML 数组' }
-    const rows: McpPatchRow[] = []
-    for (const entry of parsed) {
-      if (typeof entry !== 'object' || entry === null) continue
-      const inserted = (entry as { insert?: unknown }).insert
-      // CG03：`insert` 不是数组的条目（如 `- id: x` + `config:` 的 override 形状）是
-      // loader 的合法输入，不是错误——它们只是不由本插件管理，原样留在文件里。
-      if (!Array.isArray(inserted)) continue
-      for (const row of inserted) {
-        if (typeof row === 'object' && row !== null && !Array.isArray(row)) rows.push(row as McpPatchRow)
-      }
-    }
-    return { rows }
-  } catch (error) {
-    return { rows: [], error: 'YAML 解析失败: ' + (error instanceof Error ? error.message : String(error)) }
+/** 把迁移阻断结果翻译成给用户 / 卡片 / 诊断包的明确原因。 */
+function migrationBlockedReason(result: MigrationSummary): string | undefined {
+  if (result.status === 'external-row') {
+    const row = result.externalRow
+    const where = row === undefined
+      ? result.patchFile
+      : row.file + '（' + row.role + '）'
+        + (row.id === undefined ? '' : ' id=' + row.id)
+        + (row.cwd === undefined ? '' : ' cwd=' + row.cwd)
+    return '补丁文件存在区块外的手工 codegraph 行：' + where
+      + '；插件不会覆盖用户显式配置，请把该行移入 dsh-mcp 托管区块或删除后重试'
   }
-}
-
-/**
- * 区块体渲染：有行时逐条 `insert`，**没有行时写出空占位 `- insert: []`**。
- *
- * 空占位是**已知空态**，不是写坏的文件：per-agent 生效时托管行被挂起（`suspendGlobal`），
- * 没有已索引的默认项目时也写不出真行——这两种情况下区块里本来就只能是一条空 insert。
- * 它必须保持**合法的 YAML 顶层数组**（`- insert: []`），不能退化成 0 字节或纯注释：
- * 宿主 `loadOptionalPatches` 要求顶层是数组，CG67 的现场就是「空根被摘掉后写出纯注释，
- * 宿主下次启动 exit=1」。
- *
- * 所以这里刻意保留这一行，而不是把它当异常删掉；「为什么是空的 / 下一步做什么」由状态
- * DTO（`describeMcpToolState`）对外说清，不让用户从文件内容去猜。
- */
-function renderBlockBody(rows: McpPatchRow[]): string {
-  if (rows.length === 0) return '- insert: []\n'
-  const patches = rows.map((row) => ({ insert: [row] }))
-  return yaml.dump(patches, { schema: YAML_SCHEMA, lineWidth: -1, noRefs: true })
-}
-
-/**
- * 文件主行尾是不是 CRLF。
- *
- * 调用方按 `\n` 切行，所以 CRLF 文件里每行末尾留着一个 `\r`。重写区块时必须沿用
- * 这个行尾：否则在同一份文件里会写出「标记行 CRLF + 块体 LF」的混合行尾——YAML
- * 照样能解析、二次同步也幂等，但在编辑器与 git 里整块显示成改动（Windows 上手工
- * 编辑过 cordis.patch.yml 就会踩到）。空行不计票，避免结尾换行左右判定。
- */
-function usesCarriageReturn(lines: string[]): boolean {
-  let crlf = 0
-  let lf = 0
-  for (const line of lines) {
-    if (line === '') continue
-    if (line.endsWith('\r')) crlf += 1
-    else lf += 1
+  if (result.status === 'parse-error') {
+    return '解析补丁文件失败：' + (result.error ?? result.patchFile)
   }
-  return crlf > lf
-}
-
-/**
- * 区块整体（含标记行）切成行数组。
- *
- * `trailingBlank` 只在区块被追加/正好落在文件末尾时才为 true：join('\n') 之后需要一个
- * 结尾空行保住文件末尾换行。替换已有区块时不能补——区块后面本来就有行，再补一个空行会
- * 让每次首次重写都凭空多出一行（旧实现恒定补，实测重写后文件多一个空行）。
- */
-function renderBlockLines(range: BlockRange | null, rows: McpPatchRow[], carriageReturn: boolean, trailingBlank: boolean): string[] {
-  // 标记行沿用原文（可能带 \r），先剥掉再统一按目标行尾补，避免写出 `\r\r`
-  const markerStart = (range?.markerStart ?? OWN_BLOCK_START).replace(/\r$/, '')
-  const markerEnd = (range?.markerEnd ?? OWN_BLOCK_END).replace(/\r$/, '')
-  const bodyLines = renderBlockBody(rows).split('\n')
-  if (bodyLines[bodyLines.length - 1] === '') bodyLines.pop()
-  // 空串是「文件结尾的换行」占位，不加行尾；markerEnd 为空串时（自愈缺结束标记的
-  // 区块）同样不能加成一行孤立的 \r
-  const suffix = carriageReturn ? '\r' : ''
-  const withEol = (line: string) => (line === '' ? '' : line + suffix)
-  const block = [withEol(markerStart), ...bodyLines.map(withEol), withEol(markerEnd)]
-  return trailingBlank ? [...block, ''] : block
-}
-
-/**
- * 是不是「会被 codegraph 占用 serverName 的行」（CG18）。
- *
- * 只按 `config.serverName` 判定：dsh-mcp-client 的实例冲突就是按 serverName 算的
- * （同名两个实例抢同一套 `mcp__codegraph__*` 工具名，第二个加载必失败）。旧的实现
- * 还要求 `name` 精确等于 `@deepseek-ai/dsh-mcp-client`——换了包名的 codegraph 行
- * （改名 fork / 未来换发布渠道）就检不出冲突，插件照写自己的托管行，两个实例在
- * loader 里撞名。
- */
-function isCodegraphServerRow(row: McpPatchRow): boolean {
-  return row.config?.serverName === MCP_SERVER_NAME
-}
-
-/** 一次「定点行编辑」：index 是原 lines 上的绝对行号；insertAfter 为真时插到该行之后。 */
-interface LineEdit {
-  index: number
-  /** 要写入的整行文本；`remove` 为 true 时忽略（那是一条删除）。 */
-  text: string
-  insertAfter?: boolean
-  /**
-   * CG71：删除这一行。
-   *
-   * 为什么需要「删除」而不只是「改成空串」：`applyReplacements` 按行号覆写 / 插入，
-   * 没有删除语义，把占位行改成空串会**留下一个空行**——文件回不到挂起前的原样
-   * （这正是 CG71 在真机上看到的形态）。
-   */
-  remove?: boolean
-}
-
-/**
- * 定点改写区块里 codegraph 行的 `cwd`，返回行编辑列表；定位不到时返回 null（CG03）。
- *
- * 为什么不做整块重写：dsh-mcp 托管区块是**别人的**区块——里面除了 codegraph 行，
- * 还有用户其它的 MCP 服务器行、loader 合法的 override 条目（`- id: x` + `config:`）
- * 和注释。旧的「解析出 rows → yaml.dump 整块重写」只保留 insert 为数组的行，上面
- * 这些全在一次「只是改了下 cwd」的同步里静默蒸发。这里改成文本手术：定位
- * `serverName: codegraph` 所在的行条目，只替换它的 `cwd:` 行（或就地补一行），
- * 区块里其余字节一律不动。
- *
- * 定位规则：从 serverName 行向**上下两个方向**找 `cwd:`，它必须与 serverName
- * **同缩进**（config 映射的兄弟键；更深层的是别的映射的键，比如 env 子映射里恰好
- * 叫 cwd 的变量，不能误伤）；缩进变小即离开本行条目，所以不会跨进相邻的行。
- * 上下都扫是 CG31 的教训：`cwd:` 写在 `serverName:` **之前**（YAML 键序自由）时，
- * 只向下扫会找不到、在 serverName 后面补出第二个 `cwd:`——js-yaml 对重复映射键
- * 直接抛错，整份 cordis.patch.yml 拒载。行尾的 \r 原样保留（编辑不改变所在文件的行尾）。
- *
- * flow style 的单行条目（`config: { serverName: codegraph, … }`）定位不到，返回
- * null，调用方退回整块重写——那个形状下手写内容通常就一行，损失有限。
- */
-function locateCwdEdits(lines: string[], range: BlockRange, targetCwd: string): LineEdit[] | null {
-  return locateRowKeyEdits(lines, range, 'cwd', targetCwd)
-}
-
-/**
- * 定点改写 codegraph 行里某个**标量键**（`cwd` / `disabled`，P0 的挂起用它），
- * 返回行编辑列表；定位不到 codegraph 行时返回 null。
- *
- * 取 `cwd` 与 `disabled` 共用同一个定位器，是因为两者的定位规则完全一致、而且**都容易
- * 写错**：都要在同一条目内、与 `serverName` 同缩进处找键，都要处理「键写在 serverName
- * 之前」（YAML 键序自由）与「键还不存在则就地补一行」。拆成两份等于把这两处细节各写
- * 一遍，日后只修一处就会留下一个只在某个键上发作的 bug。
- */
-function locateRowKeyEdits(lines: string[], range: BlockRange, key: 'cwd' | 'disabled', value: string): LineEdit[] | null {
-  const hit = findRowKeyLine(lines, range, key)
-  if (hit === null) return null
-  const { serverNameIndex, indent, keyIndex } = hit
-  // 单个标量走 yaml.dump：路径里有特殊字符时它会自己加引号，别手拼
-  const scalar = yaml.dump(value, { schema: YAML_SCHEMA, lineWidth: -1, noRefs: true }).replace(/\n$/, '')
-  const eol = lines[serverNameIndex].endsWith('\r') ? '\r' : ''
-  if (keyIndex !== -1) {
-    const line = lines[keyIndex].replace(/\r$/, '')
-    const prefix = new RegExp('^(\\s*' + key + ':\\s*).*$').exec(line)?.[1] ?? ' '.repeat(indent) + key + ': '
-    return [{ index: keyIndex, text: prefix + scalar + eol }]
+  if (result.status === 'write-error') {
+    return '迁移旧托管行写入失败：' + (result.error ?? result.patchFile)
   }
-  // 该行还没有这个键：插在 serverName 行后面（同层级），YAML 映射键顺序自由
-  return [{ index: serverNameIndex, text: ' '.repeat(indent) + key + ': ' + scalar + eol, insertAfter: true }]
-}
-
-/** 字符级注释起点：YAML 里 `#` 前要有空白（否则是标量的一部分，如 `a#b`）。 */
-function commentStartOf(line: string): number {
-  for (let index = 1; index < line.length; index++) {
-    if (line[index] === '#' && /\s/.test(line[index - 1])) return index
-  }
-  return -1
-}
-
-/** 一条 codegraph 行里某个同缩进键的定位结果。 */
-interface RowKeyLine {
-  /** `serverName: codegraph` 所在行号。 */
-  serverNameIndex: number
-  /** 该行的缩进（config 映射各键同缩进）。 */
-  indent: number
-  /** 目标键所在行号；该行还没有这个键时为 -1。 */
-  keyIndex: number
-}
-
-/**
- * 在区块里定位 codegraph 行的 `serverName` 与某个同缩进键（cwd / disabled）。
- *
- * 缩进规则是这里唯一的硬约束：从 `serverName` 行向**上下两个方向**找，键必须与
- * `serverName` **同缩进**（config 映射的兄弟键；更深层的是别的映射的键，比如 env 子映射里
- * 恰好叫 cwd 的变量，不能误伤）；缩进变小即离开本行条目，所以不会跨进相邻的行。
- * 上下都扫是 CG31 的教训：键写在 `serverName` **之前**（YAML 键序自由）时，只向下扫会
- * 找不到、在 serverName 后面补出第二个同名键——js-yaml 对重复映射键直接抛错，
- * 整份 cordis.patch.yml 拒载。
- */
-function findRowKeyLine(lines: string[], range: BlockRange, key: 'cwd' | 'disabled'): RowKeyLine | null {
-  const bodyEnd = range.end === range.start + 1 && range.markerEnd === '' ? range.start + 1 : range.end - 1
-  const serverNamePattern = /^\s*serverName:\s*(['"]?)codegraph\1\s*(?:#.*)?$/
-  let serverNameIndex = -1
-  for (let index = range.start + 1; index < bodyEnd; index++) {
-    if (serverNamePattern.test(lines[index].replace(/\r$/, ''))) {
-      serverNameIndex = index
-      break
-    }
-  }
-  if (serverNameIndex === -1) return null
-  const serverLine = lines[serverNameIndex].replace(/\r$/, '')
-  const indent = serverLine.length - serverLine.trimStart().length
-  const keyPattern = new RegExp('^\\s*' + key + ':\\s*')
-  const scanKey = (from: number, to: number, step: 1 | -1): number => {
-    for (let index = from; step === 1 ? index < to : index > to; index += step) {
-      const line = lines[index].replace(/\r$/, '')
-      if (line.trim() === '' || line.trim().startsWith('#')) continue
-      const lineIndent = line.length - line.trimStart().length
-      if (lineIndent < indent) return -1
-      if (lineIndent !== indent) continue
-      if (keyPattern.test(line)) return index
-    }
-    return -1
-  }
-  const upIndex = scanKey(serverNameIndex - 1, range.start, -1)
-  const keyIndex = upIndex !== -1 ? upIndex : scanKey(serverNameIndex + 1, bodyEnd, 1)
-  return { serverNameIndex, indent, keyIndex }
-}
-
-/**
- * P0 挂起标记：写在 `disabled:` 行尾的注释里。
- *
- * 为什么需要它：`disabled: true` 有两个可能来源——本插件为了 per-agent 互斥挂起的，
- * 或者**用户自己**用 MCP 卡片停用的。两者必须区分：切回 managed 时只能恢复前者，
- * 否则插件会把用户显式停用的服务器偷偷打开。
- *
- * 用注释而不是新增 YAML 键：注释对 `dsh-mcp-client` 的 Config schema 零影响
- * （schemastery 的联合类型遇到多余的键是风险），且行手术本来就按行改写、天然保留注释。
- */
-const SUSPEND_MARKER = 'dsh-codegraph: suspended'
-const SUSPEND_MARKER_PATTERN = /dsh-codegraph:\s*suspended/
-/** 该键的标量是不是 true（容忍引号；大小写不敏感）。 */
-const isTrueScalar = (text: string): boolean => /^['"]?true['"]?$/i.test(text.trim())
-
-/**
- * 读取一条 codegraph 行里的 `disabled` 现状。
- *
- * `absent`（没有这个键）与 `disabled: false` 对 loader 是同一件事（都不停用），但**恢复**
- * 时要区别对待：我们只把「自己加过的」还原，用户原本没写这个键时不该凭空多出一行。
- */
-function readDisabledState(lines: string[], range: BlockRange): { present: boolean; disabled: boolean; ours: boolean } | null {
-  const hit = findRowKeyLine(lines, range, 'disabled')
-  if (hit === null) return null
-  if (hit.keyIndex === -1) return { present: false, disabled: false, ours: false }
-  const line = lines[hit.keyIndex].replace(/\r$/, '')
-  const cut = commentStartOf(line)
-  const comment = cut === -1 ? '' : line.slice(cut)
-  const scalar = cut === -1 ? line : line.slice(0, cut)
-  return {
-    present: true,
-    disabled: isTrueScalar(scalar.replace(/^\s*disabled:\s*/, '')),
-    ours: SUSPEND_MARKER_PATTERN.test(comment),
-  }
-}
-
-/**
- * 生成「挂起 / 恢复」codegraph 行的行编辑（P0）。
- *
- * 只有本插件加过标记的行才恢复；用户自己停用的行原样不动（见 {@link SUSPEND_MARKER}）。
- * 已经是目标状态时返回空数组（无变化 → 不写盘）。
- */
-function locateSuspendEdits(lines: string[], range: BlockRange, suspend: boolean): LineEdit[] {
-  const hit = findRowKeyLine(lines, range, 'disabled')
-  if (hit === null) return []
-  const state = readDisabledState(lines, range)
-  /* v8 ignore next -- findRowKeyLine 命中时 readDisabledState 必然也命中 */
-  if (state === null) return []
-  const eol = lines[hit.serverNameIndex].endsWith('\r') ? '\r' : ''
-  const pad = ' '.repeat(hit.indent)
-  if (suspend) {
-    // 已停用就够了——不管是谁停用的，全局都不会再注册，无需再改（尤其不该抢用户的注释）
-    if (state.disabled) return []
-    const text = pad + 'disabled: true  # ' + SUSPEND_MARKER + eol
-    return [hit.keyIndex === -1
-      ? { index: hit.serverNameIndex, text, insertAfter: true }
-      : { index: hit.keyIndex, text }]
-  }
-  // 恢复：只认自己的标记
-  if (!state.ours) return []
-  return [{ index: hit.keyIndex, text: pad + 'disabled: false' + eol }]
-}
-
-/**
- * 落盘改动的一次描述：要么整块替换（本插件自己的区块），要么定点行编辑
- * （别人的 dsh-mcp 区块，CG03）。
- */
-type BlockReplacement =
-  | { kind: 'block'; range: BlockRange; text: string[] }
-  | { kind: 'lines'; range: BlockRange; edits: LineEdit[] }
-
-/**
- * 纯函数：在 home 补丁文本（按 \n 切成的行数组）上执行一次托管行同步。
- * 无变化时返回原数组引用（changed=false）。文件不存在时传入 ['']。
- */
-export function syncManagedMcpRow(lines: string[], decision: McpSyncDecision): McpSyncOutcome {
-  const state = indexState(decision.targetCwd)
-  const indexed = state === 'indexed'
-  const dryRun = decision.dryRun === true
-  /** 摘空根之前的样子：早退分支（解析失败 / 手工行）一律原样返回它，绝不顺手改盘。 */
-  const originalLines = lines
-  // CG67：`[]` 是**完整**的 YAML 文档（flow 序列根）。往它后面追加块序列会让整份
-  // cordis.patch.yml 非法——宿主启动时 `parsePatchList` 直接抛，插件整层起不来；
-  // 热路径则被 HMR 的 catch 吞成一条 warn，卡片上完全看不见。所以先把空根摘掉，
-  // 之后照常走「追加 / 替换」逻辑（摘完就是普通的「无区块」形状）。
-  // 这也让**已经写坏的**文件下一次写入就自愈：根被摘掉、区块被就地替换。
-  const rootStripped = stripEmptyFlowSequenceRootLines(lines)
-  lines = rootStripped.lines
-  const strippedRoot = rootStripped.changed
-  const carriageReturn = usesCarriageReturn(lines)
-  const ownRange = findBlock(lines, 'dsh-codegraph mcp managed', 'end dsh-codegraph mcp managed')
-  const mcpRange = findBlock(lines, DSH_MCP_BLOCK_KEY, DSH_MCP_BLOCK_END_KEY)
-  const ownParsed = ownRange ? parseBlockRows(lines, ownRange) : { rows: [] as McpPatchRow[] }
-  const mcpParsed = mcpRange ? parseBlockRows(lines, mcpRange) : { rows: [] as McpPatchRow[] }
-  const ownRows = ownParsed.rows
-  const mcpRows = mcpParsed.rows
-
-  // CG06：区块在、但读不动 ≠ 没有区块。硬着头皮走「新建」分支会在文件尾追加第二个
-  // 区块，serverName 撞名后 codegraph MCP 整体加载失败（dsh-mcp-client 的第二个
-  // 实例 apply() 直接抛 `serverName "codegraph" is already in use`，而 findBlock
-  // 只认第一个匹配，永远自愈不了）。这里宁可不动，把原因报给卡片。
-  const parseError = ownParsed.error ?? mcpParsed.error
-  if (parseError !== undefined) {
-    return {
-      lines: originalLines,
-      changed: false,
-      status: {
-        mode: 'none',
-        indexed,
-        indexState: state,
-        note: 'cordis.patch.yml 里的托管区块解析失败（' + parseError + '）；已跳过自动托管以免写出重复的 serverName 行，请手工修复或删除该区块',
-      },
-    }
-  }
-
-  // 区块外手工行：只检测不碰（再写托管行会与它 serverName 撞名，第二个实例必失败）。
-  const handWritten = detectExternalCodegraphRow(lines)
-  if (handWritten !== null) {
-    return {
-      lines: originalLines,
-      changed: false,
-      status: withCwdHealth({
-        mode: 'external',
-        id: typeof handWritten.id === 'string' ? handWritten.id : undefined,
-        cwd: typeof handWritten.config?.cwd === 'string' ? handWritten.config.cwd : undefined,
-        disabled: handWritten.disabled === true,
-        indexed,
-        indexState: state,
-        note: '检测到区块外手工配置的 codegraph MCP 行，跳过托管（避免 serverName 冲突）',
-      }),
-    }
-  }
-
-  const replacements: BlockReplacement[] = []
-  /** dryRun 下本该落盘、但被压住的改动（只写进 note，不写盘）。 */
-  let pendingNote: string | undefined
-  let status: McpSyncStatus
-
-  const mcpRow = mcpRows.find((row) => isCodegraphServerRow(row))
-  if (mcpRow !== undefined && mcpRange) {
-    if (decision.suspendGlobal) {
-      // P0：per-agent 生效 → 挂起全局行。**不删**：这是 MCP 卡片里用户可见的行，
-      // 删掉就丢了用户的注释与字段；disabled:true 让 loader 跳过它
-      // （`cordis-plugin-loader:391`），切回 managed 时按标记还原。
-      if (!dryRun) {
-        const edits = locateSuspendEdits(lines, mcpRange, true)
-        if (edits.length > 0) replacements.push({ kind: 'lines', range: mcpRange, edits })
-      }
-      // 挂起期间不再对齐 cwd：那个字段此刻不生效，写它只是白改文件 + 触发热加载。
-      const suspended = readDisabledState(lines, mcpRange)?.disabled === true
-      status = {
-        mode: 'dsh-mcp',
-        id: typeof mcpRow.id === 'string' ? mcpRow.id : undefined,
-        cwd: typeof mcpRow.config?.cwd === 'string' ? mcpRow.config.cwd : undefined,
-        disabled: dryRun ? suspended : true,
-        indexed,
-        indexState: state,
-        note: suspended || dryRun
-          ? '隔离模式（per-agent / per-workspace）生效：全局 codegraph 行已挂起（disabled: true）；切回 managed 会自动恢复'
-          : '隔离模式（per-agent / per-workspace）生效：即将挂起全局 codegraph 行（disabled: true），切回 managed 会自动恢复',
-      }
-    } else {
-      // 切回 managed：先把上次挂起的行还原（只认本插件写下的标记——用户自己停用的
-      // 服务器不该被插件悄悄打开）
-      if (!dryRun) {
-        const restore = locateSuspendEdits(lines, mcpRange, false)
-        if (restore.length > 0) replacements.push({ kind: 'lines', range: mcpRange, edits: restore })
-      }
-      // 复用 MCP 卡片区块里的行：只对齐 cwd，其余字段（含 disabled）保持用户配置。
-      if (decision.manageEnabled && indexed && mcpRow.config?.cwd !== decision.targetCwd) {
-        if (dryRun) {
-          pendingNote = 'cwd 与默认项目不一致，下次同步会对齐'
-        } else {
-          // status 里报的是**对齐后**的 cwd；行对象是解析产物，改它不影响文件内容
-          mcpRow.config = { ...mcpRow.config, cwd: decision.targetCwd }
-          const edits = locateCwdEdits(lines, mcpRange, decision.targetCwd)
-          if (edits !== null) {
-            replacements.push({ kind: 'lines', range: mcpRange, edits })
-          } else {
-            // flow style 等定位不到行的形状：退回整块重写（区块里的注释 / override 会
-            // 丢，但这个形状下内容通常就一行；放任 cwd 过期比丢注释更糟）
-            replacements.push({ kind: 'block', range: mcpRange, text: renderBlockLines(mcpRange, mcpRows, carriageReturn, mcpRange.end >= lines.length) })
-          }
-        }
-      }
-      // 本插件区块若还残留重复行则让位删除（防 serverName 冲突）。
-      if (ownRange && ownRows.some((row) => isCodegraphServerRow(row))) {
-        replacements.push({ kind: 'block', range: ownRange, text: renderBlockLines(ownRange, ownRows.filter((row) => !isCodegraphServerRow(row)), carriageReturn, ownRange.end >= lines.length) })
-      }
-      status = {
-        mode: 'dsh-mcp',
-        id: typeof mcpRow.id === 'string' ? mcpRow.id : undefined,
-        cwd: typeof mcpRow.config?.cwd === 'string' ? mcpRow.config.cwd : undefined,
-        disabled: mcpRow.disabled === true,
-        indexed,
-        indexState: state,
-        ...(pendingNote !== undefined
-          ? { note: pendingNote }
-          : decision.manageEnabled && indexed
-            ? {}
-            : { note: decision.manageEnabled ? `目标路径${indexProblem(state)}，保持现有配置` : 'MCP 联动已关闭，保持现有配置' }),
-      }
-    }
-  } else {
-    const ownRowIndex = ownRows.findIndex((row) => isCodegraphServerRow(row))
-    if (decision.suspendGlobal) {
-      // per-agent 生效：本插件自己的行直接**删掉**而不是挂起。它是自动生成的，
-      // 没有用户内容可保；而挂起会留下一个 `disabled: true` 的自有行——切回
-      // managed 时若标记被破坏，全局 MCP 就再也不注册了（那种坑极难诊断）。
-      if (ownRowIndex !== -1 && ownRange) {
-        if (!dryRun) {
-          replacements.push({ kind: 'block', range: ownRange, text: renderBlockLines(ownRange, ownRows.filter((row) => !isCodegraphServerRow(row)), carriageReturn, ownRange.end >= lines.length) })
-        }
-        status = { mode: 'none', indexed, indexState: state, note: '隔离模式（per-agent / per-workspace）生效：已撤销本插件托管行（切回 managed 会自动重新托管）' }
-      } else {
-        status = { mode: 'none', indexed, indexState: state, note: '隔离模式（per-agent / per-workspace）生效：全局托管行未启用' }
-      }
-    } else if (!decision.manageEnabled) {
-      if (ownRowIndex !== -1 && ownRange) {
-        replacements.push({ kind: 'block', range: ownRange, text: renderBlockLines(ownRange, ownRows.filter((row) => !isCodegraphServerRow(row)), carriageReturn, ownRange.end >= lines.length) })
-        status = { mode: 'none', indexed, indexState: state, note: 'MCP 联动已关闭，已撤销本插件托管行' }
-      } else {
-        status = { mode: 'none', indexed, indexState: state, note: 'MCP 联动已关闭' }
-      }
-    } else if (ownRowIndex !== -1 && ownRange) {
-      const row = ownRows[ownRowIndex]
-      if (indexed && row.config?.cwd !== decision.targetCwd) {
-        if (dryRun) {
-          pendingNote = 'cwd 与默认项目不一致，下次同步会对齐'
-        } else {
-          row.config = { ...row.config, cwd: decision.targetCwd }
-          // 本插件区块虽然是自动生成的，但 cwd 对齐是最高频的写路径（每次切会话 /
-          // 改设置都会走到）——同样走定点手术，别把用户在区块里留的注释顺手抹掉。
-          const edits = locateCwdEdits(lines, ownRange, decision.targetCwd)
-          if (edits !== null) {
-            replacements.push({ kind: 'lines', range: ownRange, edits })
-          } else {
-            replacements.push({ kind: 'block', range: ownRange, text: renderBlockLines(ownRange, ownRows, carriageReturn, ownRange.end >= lines.length) })
-          }
-        }
-      }
-      status = {
-        mode: 'own',
-        id: typeof row.id === 'string' ? row.id : undefined,
-        cwd: typeof row.config?.cwd === 'string' ? row.config.cwd : undefined,
-        disabled: row.disabled === true,
-        indexed,
-        indexState: state,
-        ...(pendingNote !== undefined
-          ? { note: pendingNote }
-          : indexed
-            ? {}
-            : { note: `目标路径${indexProblem(state)}，保持现有配置` }),
-      }
-    } else if (ownRange) {
-      // CG06 的另一半：区块在、但里面没有 codegraph 行（被手清过）→ 把行**插进这个
-      // 区块**，绝不追加第二个区块——两个区块用同一对标记，findBlock 永远只认第一个，
-      // 第二个是永远不生效的死行。插入走行编辑：区块里已有的注释 / override 条目不动。
-      const row: McpPatchRow = {
-        id: MCP_ROW_ID,
-        name: MCP_CLIENT_PACKAGE,
-        config: {
-          serverName: MCP_SERVER_NAME,
-          transport: 'stdio',
-          command: decision.command,
-          args: ['serve', '--mcp'],
-          cwd: decision.targetCwd,
-        },
-      }
-      if (!indexed) {
-        status = { mode: 'none', indexed, indexState: state, note: `默认路径${indexProblem(state)}，未托管；把默认项目切到已索引目录即可自动挂载` }
-      } else if (dryRun) {
-        status = { mode: 'none', indexed, indexState: state, note: '本插件区块里还没有托管行（下次同步会写入）' }
-      } else {
-        /*
-         * CG71：插入前先清掉上一步挂起留下的空占位 `- insert: []`（及其后的空行）。
-         *
-         * 这条分支的历史：它只做「插入新行」，从不清理区块体——而挂起分支
-         * （`renderBlockBody([])`）留下的正是 `- insert: []` 这个占位。于是
-         * per-agent → managed 一个来回，区块里就多一条空 insert：
-         *
-         *     - insert: []
-         *
-         *     - insert:            ← 新插进来的真行
-         *         - id: mcp-codegraph-managed
-         *
-         * 功能不受影响（空 insert 是合法的空操作、loader 也照常挂真行），但文件
-         * **回不到原样**，而且这是「用户点一下卡片就会产生」的脏写。占位不累积
-         * （再挂起时挂起分支整块重写会清掉），所以严重度低——但它不该存在。
-         *
-         * 只删**瘦身到完全等价的空 occupation**：区块体内 `trim() === '- insert: []'`
-         * 的行，加上紧随其后的空行。用户手写的注释 / override 一律不动（本分支刻意
-         * 保留「定点手术」的初衷，不整块重写——那会抹掉区块内的注释）。
-         */
-        /*
-         * CG71：先算出「清理占位之后」区块体的真实内容，再整块重写。
-         *
-         * 为什么不用行编辑：占位的删除会让后续行号前移，而插入点算的是原文件位置，
-         * 两者混在一个 replacement 里必然错位（实测把行插到了结束标记之外）。拆成两个
-         * replacement 也一样——它们共享同一个 `range.start`，谁先应用由排序决定，
-         * 结果不稳定。整块重写没有这个问题，且能**保留区块内的其它行**（下面只滤掉
-         * 占位行与紧随的空行，用户的注释 / override 原样带回来）。
-         */
-        const rawBody = lines.slice(ownRange.start + 1, ownRange.end - 1)
-        // 占位行本身直接滤掉
-        const withoutPlaceholder = rawBody.filter((line) => line.trim() !== '- insert: []')
-        /*
-         * 占位后面那个空行也收掉——但**只在区块体里没有别的内容时**才连带收空行：
-         * 若用户手写了注释 / 其它 override，那些空行可能是他有意留的分段，不替他做主。
-         * （真机上看到的形态就是「占位行 + 一个空行」，只剩这两行时整段清空即可。）
-         */
-        const placeholderOnly = withoutPlaceholder.every((line) => line.trim() === '')
-        const keptBody = placeholderOnly ? [] : withoutPlaceholder
-        const suffix = carriageReturn ? '\r' : ''
-        const rowLines = renderBlockBody([row]).split('\n').filter((line, index, all) => !(index === all.length - 1 && line === ''))
-        const markerStart = ownRange.markerStart.replace(/\r$/, '')
-        const markerEnd = ownRange.markerEnd.replace(/\r$/, '')
-        const withEol = (line: string) => (line === '' ? '' : line + suffix)
-        replacements.push({
-          kind: 'block',
-          range: ownRange,
-          text: [
-            withEol(markerStart),
-            ...keptBody,
-            ...rowLines.map(withEol),
-            withEol(markerEnd),
-            ...(ownRange.end >= lines.length ? [''] : []),
-          ],
-        })
-        status = { mode: 'own', id: MCP_ROW_ID, cwd: decision.targetCwd, indexed, indexState: state, note: '已自动托管 codegraph MCP 服务器' }
-      }
-    } else if (indexed && dryRun) {
-      status = { mode: 'none', indexed, indexState: state, note: '文件中还没有托管行（下次同步会写入）' }
-    } else if (indexed) {
-      const row: McpPatchRow = {
-        id: MCP_ROW_ID,
-        name: MCP_CLIENT_PACKAGE,
-        config: {
-          serverName: MCP_SERVER_NAME,
-          transport: 'stdio',
-          command: decision.command,
-          args: ['serve', '--mcp'],
-          cwd: decision.targetCwd,
-        },
-      }
-      replacements.push({ kind: 'block', range: { start: lines.length, end: lines.length, markerStart: OWN_BLOCK_START, markerEnd: OWN_BLOCK_END }, text: renderBlockLines(null, [row], carriageReturn, true) })
-      status = { mode: 'own', id: MCP_ROW_ID, cwd: decision.targetCwd, indexed, indexState: state, note: '已自动托管 codegraph MCP 服务器' }
-    } else {
-      status = { mode: 'none', indexed, indexState: state, note: `默认路径${indexProblem(state)}，未托管；把默认项目切到已索引目录即可自动挂载` }
-    }
-  }
-
-  // CG12：托管行现有 cwd 是否还落在盘上（项目被删 / uninit 后坏行长期留着——
-  // 没有 fs.watch，至少让卡片每次刷新都看得见）。
-  const outcome: McpSyncOutcome = applyReplacements(lines, replacements, dryRun, status, originalLines)
-  /*
-   * CG67：只摘空根、没有别的改动时也要算「有变化」，否则坏根永远等不到写盘。
-   *
-   * CG72：但「摘完还有条目」才算修好。`[]` 本身是**合法**文档（空列表根）——当文件里
-   * 除它以外没有任何顶层条目（只剩注释 / 空行）时，摘掉它得到的是「纯注释」文件，
-   * 对宿主同样非法（`parsePatchList` 要求顶层数组），而且这是**首启即写坏**：
-   *
-   *   全新 profile 的模板是「三行注释 + `[]`」；首次同步时若默认项目未索引（没有可写
-   *   区块）→ 摘根后什么都不剩 → 写盘 → 下次启动 `failed to parse patches` 直接退出。
-   *
-   * 所以只在「自己真有东西可写」时才声明变化；否则把原数组原样返回（文档承诺的
-   * 「无变化时返回原数组引用」），`[]` 保持不动即可。
-   */
-  const strippedHasEntry = lines.some((line) => {
-    const trimmed = line.trim()
-    return trimmed !== '' && !trimmed.startsWith('#')
-  })
-  const repaired = !dryRun && strippedRoot && !outcome.changed && strippedHasEntry
-  // 没内容可写时连「摘过根的行数组」都不该外泄：那会被当成修好后的内容写出去。
-  const discarded = strippedRoot && !outcome.changed && !repaired
-  return {
-    ...outcome,
-    lines: discarded ? originalLines : outcome.lines,
-    changed: repaired || outcome.changed,
-    status: withCwdHealth(outcome.status),
-  }
-}
-
-/** 给 status 补上 cwdExists（cwd 缺省时不加字段；探测失败按 false 处理）。 */
-function withCwdHealth(status: McpSyncStatus): McpSyncStatus {
-  if (typeof status.cwd !== 'string' || status.cwd === '') return status
-  try {
-    return { ...status, cwdExists: existsSync(status.cwd) }
-  } catch {
-    return { ...status, cwdExists: false }
-  }
-}
-
-/**
- * 把 replacements 摊到行数组上（dryRun / 无改动时原样返回）。行号从文件尾往前应用。
- *
- * `original` 是摘空根**之前**的行数组（CG67）：dryRun 是只读快照，必须返回调用方
- * 传进来的原文，不能把「摘掉空根后的样子」当成盘上现状——否则卡片会对一份仍然非法
- * 的文件报「已托管」。
- */
-function applyReplacements(lines: string[], replacements: BlockReplacement[], dryRun: boolean, status: McpSyncStatus, original: string[] = lines): McpSyncOutcome {
-  // dryRun 是只读快照：即使某条分支漏了判断，也绝不返回改动过的行
-  if (dryRun) return { lines: original, changed: false, status }
-  if (replacements.length === 0) return { lines, changed: false, status }
-
-  const next = [...lines]
-  /*
-   * CG71：同一个 `range.start` 上可能有多条 replacement（清理占位 + 插入新行）。
-   * 排序必须**稳定**，且组内也要按行号从大到小——否则「删除先于插入」会让插入点错位
-   * （实测把整块内容打乱并挪到结束标记之外）。这里按组内最大编辑行号二次排序。
-   */
-  const maxEditIndex = (r: BlockReplacement): number =>
-    r.kind === 'lines' && r.edits.length > 0 ? Math.max(...r.edits.map((e) => e.index)) : -1
-  const ordered = [...replacements].sort((a, b) =>
-    b.range.start - a.range.start || maxEditIndex(b) - maxEditIndex(a))
-  for (const replacement of ordered) {
-    if (replacement.kind === 'block') {
-      next.splice(replacement.range.start, replacement.range.end - replacement.range.start, ...replacement.text)
-    } else {
-      /*
-       * 编辑按行号**从大到小**应用（CG71）：`remove` 会改变数组长度，若从小到大删，
-       * 后续编辑的行号就全部错位了。插入 / 覆写不受此影响，但统一排序能保证两者混用
-       * 时也正确。
-       */
-      for (const edit of [...replacement.edits].sort((a, b) => b.index - a.index)) {
-        if (edit.remove === true) {
-          next.splice(edit.index, 1)
-        } else if (edit.insertAfter === true) {
-          // text 可能是一整段（多行）——按行拆开再一次性插入，别当成单行文本塞进去
-          next.splice(edit.index + 1, 0, ...(edit.text.includes('\n') ? edit.text.split('\n') : [edit.text]))
-        } else {
-          next[edit.index] = edit.text
-        }
-      }
-    }
-  }
-  return { lines: next, changed: true, status }
+  return undefined
 }
 
 /** 插件运行期生效的设置：settings 里存过就用存过的，否则回落到 plugin config。 */
 interface ResolvedSettings {
-  /**
-   * 绑定/回落的默认项目路径。跟随开启时它只是「会话目录没有索引时的回落值」，
-   * 由「设为默认项目」写入。
-   */
+  enabled: boolean
+  /** GUI/API 当前项目（项目列表 / 汇总选择）；MCP 任何路径都不读取它。 */
   defaultPath: string
-  /** MCP 托管联动开关（settings: mcpIntegration）。 */
-  manage: boolean
-  /** 是否向 agent 注入能力公告（settings: announceToAgent）。 */
+  /** bridge MCP 总开关。 */
+  mcpIntegration: boolean
+  /** 是否向 agent 注入能力公告。 */
   announce: boolean
-  /** 是否注入 CodeGraph 使用指引（settings: usageGuidance）。 */
+  /** 是否注入 CodeGraph 使用指引（实际还要求 CLI 可用且 bridge ready）。 */
   usage: boolean
-  /** 托管行 cwd 是否跟随活动会话（settings: followSession）。 */
-  follow: boolean
-  /** MCP 挂载模式（settings: mcpScope）。scoped / bridge 模式时托管行被挂起。 */
-  mcpScope: McpScopeMode
-  /** 常驻 MCP 子进程上限（settings: maxMcpProcesses）；0 = 按需（不常驻）。 */
-  maxMcpProcesses: number
-  /** 空闲回收分钟数（settings: idleRecycleMinutes）；0 = 关闭回收。 */
-  idleRecycleMinutes: number
 }
 
 interface RuntimeSync {
   scope?: SettingsEntryScope
   /** 当前生效解析值（sync 后更新），供路由与 systemPrompt 门禁读取。 */
   current: ResolvedSettings
-  /**
-   * 浏览器上报的活动会话项目目录（不持久化：它属于「当前打开着什么」这种瞬态）。
-   * 只在已索引时生效，否则回落到 defaultPath。
-   */
-  sessionPath?: string
-  /**
-   * P0：per-agent 挂载器（mcpScope === 'per-agent' 时非空）。路由与 `/status` 经它读
-   * 挂载台账；agent/created、agent/disposed 与「切回 managed」都作用于它。
-   */
-  mounter?: AgentMounter | undefined
-  /**
-   * P0：per-agent 生效时的模式裁决（含「你要 per-agent 但前提不成立」的降级原因）。
-   */
-  scopeDecision?: ScopeModeDecision
-  /**
-   * bridge 模式的单例服务（插件实例级）。路由与 /status 经它读取上游连接和 root
-   * 代理工具的状态；它是 McpScopeMode 的第四条路，不复用 per-agent mounter。
-   */
+  /** bridge 单例（每插件实例一份）。 */
   bridge?: BridgeService
-  /** 应用一次（可带 settings 覆盖值），返回落盘后的默认路径、生效路径、托管状态与生效值。 */
-  sync(stored?: Record<string, unknown>): {
-    defaultPath: string
-    effectivePath: string
-    status: McpSyncStatus
-    current: ResolvedSettings
-  }
-}
-
-/**
- * 托管行实际使用的 cwd：跟随开启且会话目录是有效索引时用它，否则用绑定路径。
- *
- * 「有效索引」这个判定（而不是「目录存在」）是关键：家目录里有 codegraph CLI 自己的
- * `~/.codegraph` 安装目录，按目录存在判会把托管行 cwd 钉在一个没有索引的目录上。
- *
- * 命中后用的是 **locateIndex 找到的根**（CG02）：会话 cwd 在 monorepo 子目录里时，
- * 索引在仓库根——把 cwd 钉在根上，CLI 从根向上找得到、从子目录向上也找得到，
- * 但「项目」是根；钉在子目录上等于把索引钉在半山腰。
- */
-function effectiveProjectPath(runtime: RuntimeSync | undefined): string {
-  const current = runtime?.current
-  if (current === undefined) return process.cwd()
-  const sessionPath = runtime?.sessionPath
-  if (current.follow && typeof sessionPath === 'string' && sessionPath !== '') {
-    const root = resolveIndexedRoot(sessionPath)
-    if (root !== undefined) return root
-  }
-  // 绑定路径同样向上解析：显式绑定的若是已索引仓库的子目录，托管行也应对齐根
-  return resolveIndexedRoot(current.defaultPath) ?? current.defaultPath
-}
-/** 写前复核的重读上限（与 dsh-mcp 的语义一致：避免活锁）。 */
-const PATCH_RECHECK_LIMIT = 3
-
-/**
- * 补丁文件的「盖章」：mtime+size；文件不存在时是 `'absent'`。
- *
- * **`'absent'` 是一个可比较的值**，不是「没有值」——这正是 CG47 的关键：
- * 复核必须能看出「原本不存在、现在被创建了」这一向。
- */
-function patchStamp(stat?: { mtimeMs: number; size: number }): string {
-  return stat ? stat.mtimeMs + ':' + stat.size : 'absent'
-}
-
-/**
- * 纯函数（CG04 / CG47）：写盘前是否该重读重做。
- *
- * 被别的进程写过就重读重做（≤{@link PATCH_RECHECK_LIMIT} 次，之后强写以免活锁）。
- *
- * **两个方向的比较都必须成立**：
- *   - 存在 → 被改 / 被删：一直有的；
- *   - **不存在 → 被创建**：CG47 修的就是这一向。原先条件是
- *     `before !== undefined && stamp(after) !== stamp(before)`，前半个守卫把
- *     「首次运行（补丁还没建）时另一个进程恰好创建了它」短路掉了——那正是 CG04
- *     要治的「交叠即丢行」，只是漏在文件从无到有这一侧。而 `patchStamp` 特意为
- *     「不存在」准备了 `'absent'`，说明本意就是要双向比较，那个守卫与它自相矛盾。
- *
- * 抽成纯函数是为了能直接测：真机上「恰好并发创建」极难复现，但**判定逻辑**可以穷举。
- */
-export function shouldRecheckPatchWrite(beforeStamp: string, afterStamp: string, attempt: number): boolean {
-  return beforeStamp !== afterStamp && attempt < PATCH_RECHECK_LIMIT
-}
-
-/** 读 home 补丁 → 纯函数同步 → 有变化才原子写回（同目录 tmp + rename，走 kit）。 */
-function syncMcpRowOnDisk(decision: McpSyncDecision, patchFile: string): { changed: boolean; status: McpSyncStatus } {
-  try {
-    for (let attempt = 0; ; attempt++) {
-      const existed = existsSync(patchFile)
-      const before = existed ? statSync(patchFile) : undefined
-      const mode = before ? (before.mode & 0o777) : 0o600
-      const text = before ? readFileSync(patchFile, 'utf8') : ''
-      const outcome = syncManagedMcpRow(text.split('\n'), decision)
-      if (!outcome.changed) return { changed: false, status: outcome.status }
-      // CG04 + CG47：写前复核（盖章 mtime+size → 读 → 算 → 复核）。dsh-mcp 对这个文件做了
-      // 同样的保护——它写前复核的是我们，我们却是裸 read→splice→rename，双方交叠时
-      // 我们会整块覆盖它刚写的行（表现是 MCP 服务器莫名消失）。被写过就重读重做，
-      // 判定见 shouldRecheckPatchWrite（含「不存在 → 被创建」那一向）。
-      const after = existsSync(patchFile) ? statSync(patchFile) : undefined
-      if (shouldRecheckPatchWrite(patchStamp(before), patchStamp(after), attempt)) continue
-      // 沿用原文件权限（新文件 0600）。writeFileAtomic 内部的 writeFileSync 只会在
-      // 创建临时文件时用这个 mode，umask 只会进一步收紧、不会放宽，所以写回后的
-      // 权限不会比写之前更松。
-      writeFileAtomic(patchFile, outcome.lines.join('\n'), mode)
-      return { changed: true, status: outcome.status }
-    }
-  } catch (error) {
-    // CG13：这个函数跑在挂载路径上（settings effect / 兜底 effect 的第一次 sync），
-    // 以前任何一次抛错（比如 ~/.dsh 不存在、权限收紧）都会让整个插件起不来。
-    // 显式报错并把原因带进状态（卡片可见），路由 / 探测 / 提示词不受影响。
-    const message = error instanceof Error ? error.message : String(error)
-    console.error(`[dsh-codegraph] 读写 ${patchFile} 失败：${message}`)
-    return {
-      changed: false,
-      status: { mode: 'none', indexed: false, indexState: 'missing', note: '读写 cordis.patch.yml 失败：' + message },
-    }
-  }
+  /** 应用一次设置解析值（可带 stored），刷新 prompt 并按需走 refreshBridge。 */
+  sync(stored?: Record<string, unknown>, options?: { bridge?: boolean; force?: boolean }): Promise<void>
+  /** 仅更新 GUI 当前项目（不触发迁移 / MCP）。 */
+  updateDefaultPath(path: string): void
 }
 
 /* ------------------------------------------------------------------ *
@@ -2043,29 +982,28 @@ export function resolveCliConfig(config?: Config): CliResolved {
 }
 
 /**
- * `codegraph sync` 参数。`--` 之后的路径位在 commander 里按位置参数解析，
- * 因此路径带 `-` 开头也安全。
+ * worktree 清理订阅与 bridge 生命周期（scheduled 释放上游 / removed 清理残留 / final 后
+ * 恢复 bridge）是否允许装配。bridge 是唯一 MCP 模式，只跟两个总开关有关；
+ * autoIndex 只约束自动初始化/重建与 HEAD 自动写盘，不约束 worktree removed 的残留索引清理。
  */
-export function syncArgs(cwd: string): string[] {
-  return ['sync', '--', cwd]
+export function bridgeLifecycleAllowed(input: {
+  enabled?: boolean
+  mcpIntegration?: boolean
+}): boolean {
+  return input.enabled !== false && input.mcpIntegration !== false
 }
 
 /**
- * `codegraph index` 参数。`--force` 必须排在 `--` 之前（`--` 之后一律按位置参数
- * 处理）；顶层 help 把它藏起来了，但 `codegraph index --help` 里在。
+ * 阶段 3：checkout HEAD watcher 与 HEAD 变化后的自动 index/sync 是否允许运行。
+ * 在 bridgeLifecycleAllowed 基础上额外要求 autoIndex !== false（autoIndex=false 时绝不
+ * 自动 index / sync）。worktree removed 的残留索引清理属于清理动作，不受此门禁影响。
  */
-export function indexArgs(cwd: string, force: boolean): string[] {
-  return force ? ['index', '--force', '--', cwd] : ['index', '--', cwd]
-}
-
-/**
- * `codegraph unlock` 参数：清掉挡住索引的陈旧锁文件。
- *
- * CLI 语义（1.6.0 实测）：没有锁时 exit 0 + "No stale lock files found"，有锁时删除
- * `codegraph.lock` 一类产物。**幂等**，所以卡片可以放心地把它当成一个普通按钮。
- */
-export function unlockArgs(cwd: string): string[] {
-  return ['unlock', '--', cwd]
+export function checkoutWatcherAllowed(input: {
+  enabled?: boolean
+  mcpIntegration?: boolean
+  autoIndex?: boolean
+}): boolean {
+  return bridgeLifecycleAllowed(input) && input.autoIndex !== false
 }
 
 /**
@@ -2147,79 +1085,6 @@ export function exploreArgs(cwd: string, query: string, options: { maxFiles?: nu
   const args = ['explore', '--path', cwd]
   if (options.maxFiles !== undefined) args.push('--max-files', String(options.maxFiles))
   return [...args, '--', query]
-}
-
-/**
- * `codegraph uninit` 参数（P2）：删除 `.codegraph/`，是本插件第二个往用户项目里**写**
- * 的动作（第一个是 init，方向相反）。
- *
- * **必须带 `-f`**：实测不带 `-f` 时 CLI 会问 `Continue? (y/N)`，运行器没有 TTY、读到
- * EOF 就**中止且不删除**（安全但无效）。所以确认这一步由卡片负责（两步确认），
- * CLI 侧一律 `-f`。
- */
-export function uninitArgs(cwd: string): string[] {
-  return ['uninit', '-f', '--', cwd]
-}
-
-/**
- * 读 `status --json` 输出里的过期信号（宿主侧版本）。
- *
- * 为什么要在宿主侧也实现一遍：卡片那侧（`client-src/pure.js` 的 `staleReasons`）只负责
- * **显示**，而自动重建要在宿主里**决策**。两处必须同口径，否则会出现「卡片说还没过期、
- * 宿主偷偷重建」或者反过来。判定刻意保持极简：只看 CLI 自己给的字段。
- *
- * 实测（1.6.0）：`sync` 对「提取器版本落后」这类过期**返回 "Already up to date" 且
- * 不清除信号**——所以过期只能靠 `index` 重建修，不能靠 sync。这正是本函数存在的理由。
- */
-export function staleReasonsFromStatus(status: unknown): string[] {
-  if (status === null || typeof status !== 'object') return []
-  const record = status as Record<string, unknown>
-  const meta = (record.index !== null && typeof record.index === 'object' ? record.index : {}) as Record<string, unknown>
-  const reasons: string[] = []
-  if (record.reindexRecommended === true || meta.reindexRecommended === true) {
-    reasons.push('CLI 建议重建索引（reindexRecommended）')
-  }
-  const builtWith = meta.builtWithVersion ?? record.builtWithVersion
-  if (typeof builtWith === 'string' && builtWith !== ''
-    && typeof record.version === 'string' && builtWith !== record.version) {
-    reasons.push(`索引由 CLI ${builtWith} 构建，当前 CLI 是 ${record.version}`)
-  }
-  const builtExtraction = meta.builtWithExtractionVersion ?? record.builtWithExtractionVersion
-  const currentExtraction = meta.currentExtractionVersion ?? record.currentExtractionVersion
-  if (typeof builtExtraction === 'number' && typeof currentExtraction === 'number'
-    && builtExtraction < currentExtraction) {
-    reasons.push(`索引的提取器版本 ${builtExtraction} 已落后于当前的 ${currentExtraction}`)
-  }
-  if (record.worktreeMismatch === true || meta.worktreeMismatch === true) {
-    reasons.push('索引与当前 worktree 不匹配')
-  }
-  return reasons
-}
-
-/**
- * `codegraph init` 参数——在项目里建 `.codegraph/` 并建好首次索引。
- *
- * **刻意不带 `-y`**：那个「Non-interactive: skip every prompt」旗标是 CLI **1.6.0 才有**的，
- * 1.5.0（README 的实测基线，也是不少用户装着的版本）会直接
- * `error: unknown option '-y'` ——无条件带上它，等于把 init 按钮在旧版 CLI 上做废。
- *
- * 而不带它**也不会挂起**：我们的运行器永远是管道、没有 TTY，两个版本实测都自己取默认值跑完：
- *   - 1.5.0（macOS，`codegraph init -- <tmp>`）→ `Done`，建出 `.codegraph/{codegraph.db,.gitignore}`；
- *   - 1.6.0（Windows，`init -- <tmp>`，stdin 开着但不喂任何东西）→ `exited-ok`，同样建好索引。
- * 万一将来某版在无 TTY 下也坚持提问，失败形状是**超时并点名 `indexTimeoutMs`**——看得见，
- * 不会静默卡死。
- *
- * **也不带 `-f`**：CLI 用它兜住「家目录 / 文件系统根」这类误伤，插件不该替用户绕过——
- * 真要强制是用户自己在终端里的事。
- *
- * 与 `index` 的关系（真机实测，别被 help 文案误导）：`index --help` 写着「same result as a
- * fresh init」，但那说的是「全量重建的结果等同于刚 init 完」，**不是**「index 会替你初始化」：
- * 对没有 `.codegraph/` 的目录，`codegraph index` 直接报
- * `CodeGraph not initialized in <path>` + `Run "codegraph init" first`。所以「建立索引」在
- * 未初始化项目上必须走 init，这也是本插件此前唯一还得让用户回终端的一步。
- */
-export function initArgs(cwd: string): string[] {
-  return ['init', '--', cwd]
 }
 
 /* ------------------------------------------------------------------ *
@@ -2542,7 +1407,7 @@ function tryParseJson(text: string): unknown {
  * **数据源只用「界内」的**，这是本模块最重要的设计约束：
  *
  *   - `sessions.list()`（宿主公开服务）：活跃会话的 `header.cwd` 是权威路径。
- *   - 本插件自己观察到的 cwd：`/follow` 的上报、`/default-path` 的绑定、
+ *   - 本插件自己观察到的 cwd：bridge 调用的 projectPath、`/default-path` 的绑定、
  *     `/status` 查询过的路径。它们代表「用户正在这里工作」。
  *
  * **刻意不读 `~/.dsh/sessions/`**：那里确实有历史项目路径，但那是 DSH 的内部存储
@@ -2551,7 +1416,7 @@ function tryParseJson(text: string): unknown {
  * 也不要一个「有时准有时不准」的列表。
  *
  * 每个候选都要现算 `locateIndex`：只有**真索引**（`.codegraph/` 里有索引库）才进列表，
- * 与托管行 cwd、注入门禁、采纳率同一口径。
+ * 与注入门禁、采纳率同一口径。
  * ------------------------------------------------------------------ */
 
 /** 登记表里的一项（给卡片用）。 */
@@ -2628,7 +1493,7 @@ function projectsStorePath(): string {
 }
 
 /**
- * `note()` 是高频调用（`/status`、`/follow`、`/projects` 每次都记），落盘做防抖：
+ * `note()` 是高频调用（`/status`、MCP bridge 调用、`/projects` 每次都记），落盘做防抖：
  * {@link SAVE_DEBOUNCE_MS} 内的多次登记合成一次写，避免只读路由带上连续的同步 IO。
  */
 const SAVE_DEBOUNCE_MS = 500
@@ -2902,35 +1767,6 @@ async function killOrphanMcpProcesses(log: (message: string) => void): Promise<n
   return killed
 }
 
-/**
- * 卸载时的兜底：清理**本项目路径**对应的 MCP 进程。
- *
- * 比孤儿判据激进一点，但只在插件卸载 / 切回 managed 时调用——那一刻这些进程
- * 确实已经没有人用了。命令行里必须**精确包含 `--path <root>`**，所以别的项目、
- * 别的实例的进程不会被误伤。
- */
-async function killMcpProcessesForRoots(roots: string[], log: (message: string) => void): Promise<number[]> {
-  if (roots.length === 0) return []
-  const wanted = roots.map((root) => root.toLowerCase())
-  const killed: number[] = []
-  for (const proc of await listCodegraphMcpProcesses()) {
-    if (proc.pid === process.pid) continue
-    const line = proc.commandLine.toLowerCase()
-    const matched = wanted.some((root) => line.includes('--path ' + root))
-    if (!matched) continue
-    try {
-      process.kill(proc.pid, 'SIGKILL')
-      killed.push(proc.pid)
-    } catch {
-      /* 同上：单条失败不影响其它 */
-    }
-  }
-  if (killed.length > 0) {
-    log('[dsh-codegraph] 卸载时回收本项目 MCP 进程：' + killed.join(', '))
-  }
-  return killed
-}
-
 function createProjectRegistry(storePath: string | undefined = projectsStorePath()): {
   /** 记一笔「这个目录被看到过」。非字符串 / 空串忽略。 */
   note(path: unknown, via: string): void
@@ -3039,7 +1875,7 @@ function createProjectRegistry(storePath: string | undefined = projectsStorePath
     // `at` 每次都刷新（「最近见过」要的是最新时间），但 `via` **只记第一次**：
     // 同一条路径会被多个路由反复 note（/projects 自己每次都会补登记默认项目与生效路径），
     // 若每次都覆盖 via，用户看到的来源就会变成「生效路径」这种没有信息量的值——
-    // 实测正是如此（/follow 上报的项目显示成「生效路径」）。第一次的来源才是
+// 实测正是如此（项目被不同入口看到时显示成后一个来源）。第一次的来源才是
     // 「它是怎么进列表的」，那也正是排障时要问的。
     const existing = seen.get(key)
     // `hidden` / `summary` 是用户与 AI 的既有结果，note() 绝不能重置——否则用户隐藏过的
@@ -3160,7 +1996,7 @@ export interface MetricsAccess {
  *  2. **不订阅 `tool/result`**。只数调用次数，不关心成败——采纳率问的是「模型想不
  *     想用」，失败了也是想用（那是另一个问题，由诊断包回答）。
  *  3. **项目键 = 索引根**（`resolveIndexedRoot`），拿不到索引时才退回会话 cwd。
- *     与托管行 cwd、注入门禁同一口径，所以「仪表说这个项目已索引」与「提示词确实
+ *     与注入门禁同一口径，所以「仪表说这个项目已索引」与「提示词确实
  *     注入了」不会打架。
  *
  * 事件载荷的读取全部做了防御（`event?.type !== 'tool/call'` 直接 return，`name`
@@ -3255,6 +2091,35 @@ function createMetricsCollector(): {
 /** query 的 limit 上限：CLI 对超大值会静默回空结果，这里钳住（CG10）。 */
 const MAX_QUERY_LIMIT = 10_000
 
+/** `/diagnose` 用：把自动索引维护的最近失败 / 冷却 / 进行中状态渲染成可读段落。 */
+function renderIndexMaintenanceStates(service: IndexMaintenance): string[] {
+  const states = service.states()
+  if (states.length === 0) return ['（本次宿主运行期间还没有自动维护失败、冷却或进行中记录）']
+  return states.flatMap((entry: IndexMaintenanceState) => {
+    const lines = [`根：${entry.root}${entry.inFlight === undefined ? '' : ` · 进行中：${entry.inFlight}`}`]
+    if (entry.cooldownUntil !== undefined) {
+      const seconds = Math.max(1, Math.ceil((entry.cooldownRemainingMs ?? 0) / 1000))
+      lines.push(`  冷却：剩余 ${seconds} 秒（至 ${new Date(entry.cooldownUntil).toISOString()}）`)
+    }
+    if (entry.lastFailure !== undefined) {
+      lines.push(`  最近失败：${new Date(entry.lastFailure.at).toISOString()} [${entry.lastFailure.action}] ${entry.lastFailure.path}`)
+      lines.push(...entry.lastFailure.message.split('\n').map((line) => '    ' + line))
+    } else {
+      lines.push('  最近失败：无')
+    }
+    return lines
+  })
+}
+
+/** 路由读取 bridge / 迁移状态的最小访问口（由 apply 闭包提供）。 */
+export interface BridgeRuntimeInfo {
+  bridge: BridgeService
+  migration?: MigrationSummary
+  blockedReason?: string
+  /** 首次迁移完成（成功/阻断/跳过）后 resolve；GET 状态接口可等待它。 */
+  waitForMigration: () => Promise<void>
+}
+
 function makeRoutes(
   ctx: Context,
   cli: CliResolved,
@@ -3290,16 +2155,8 @@ function makeRoutes(
    * 新加的工作区不用重启就能看到）。
    */
   syncWorkspaces: () => void,
-  /**
-   * P0：per-agent 挂载状态访问口（`/agents` 读它）。与 runtime / metrics 同理走闭包：
-   * 挂载器在 apply 里创建，而路由注册可能早于/晚于它。
-   */
-  agentScope: () => { mounter?: AgentMounter; decision?: ScopeModeDecision; bridge?: BridgeService } | undefined,
-  /**
-   * CG70：本实例写托管行的那个 patch 文件（走闭包的理由同 runtime / metrics——
-   * 它是 `patchPath(ctx)` 的结果，路由注册期拿不到 ctx）。
-   */
-  mcpPatchFile: () => string,
+  /** 单例 bridge、旧行迁移结果与阻断原因访问口。 */
+  bridgeRuntime: () => BridgeRuntimeInfo,
   /**
    * 手动重新生成一个项目的 AI 描述（概览页「重新生成」按钮）。
    *
@@ -3307,6 +2164,16 @@ function makeRoutes(
    * 能力要等真正被调用时才去读宿主当前模型。
    */
   generateSummary: (path: string) => Promise<{ ok: boolean; text?: string; error?: string }>,
+  /** 阶段 2：自动索引维护协调器（/diagnose、/default-path 读状态；手动 /init、/index 清冷却）。 */
+  indexMaintenance: IndexMaintenance,
+  /** 与协调器共用的桥接维护窗口（自动 init/rebuild 与手动 /init /index /sync /uninit 同一队列）。 */
+  withBridgeMaintenance: <T>(work: () => Promise<T>) => Promise<T>,
+  /**
+   * 阶段 3：显式路径（/status、/default-path、/init 等）定位到 indexed root 时尝试挂
+   * checkout HEAD watcher。门禁（enabled/mcpIntegration/autoIndex）与 pending 判定由
+   * apply 注入的回调负责，未允许时是 no-op。
+   */
+  watchIndexedRoot: (candidate: string) => void,
 ): Array<{ kind: 'exact'; path: string; handler: RouteHandler }> {
   const guard = (req: ReqLike, res: ResLike, method: string): boolean => {
     const rejection = admitRoute(ctx, req)
@@ -3321,33 +2188,45 @@ function makeRoutes(
     return true
   }
 
-  /**
-   * 当前挂载快照：mounts 是「已挂上工具的 agent 数」，connections 是「实际常驻的 MCP
-   * 连接数」（per-agent 等于挂载数；per-workspace 按索引根计，通常小于 mounts）。
-   */
-  const mounterSnapshot = (): { mounts: number; connections: number } => {
-    const mounter = agentScope()?.mounter
-    const records = mounter?.records?.() ?? []
-    return {
-      mounts: records.filter((record) => record.mounted).length,
-      connections: mounter?.processCount?.() ?? 0,
-    }
+  /** 当前生效设置；runtime 还没建好时退回安全默认值。 */
+  const currentSettings = (): ResolvedSettings => runtime()?.current ?? {
+    enabled: true,
+    defaultPath: defaultPath || process.cwd(),
+    mcpIntegration: true,
+    announce: true,
+    usage: true,
   }
 
-  /** bridge 模式的状态快照；非 bridge 模式为 undefined。 */
-  const bridgeSnapshot = (): BridgeStatus | undefined => agentScope()?.bridge?.status()
+  const currentBridge = (): BridgeStatus => bridgeRuntime().bridge.status()
+
+  const currentMcpTools = (): McpToolState => {
+    const current = currentSettings()
+    const info = bridgeRuntime()
+    return describeMcpToolState({
+      enabled: current.enabled,
+      mcpIntegration: current.mcpIntegration,
+      blockedReason: info.blockedReason,
+      bridge: info.bridge.status(),
+    })
+  }
+
+  const migrationSnapshot = (): MigrationSummary | undefined => bridgeRuntime().migration
 
   /**
-   * 当前生效的默认项目路径：settings 里保存过的值优先，其次插件配置 / 进程 cwd。
-   * 经实例访问口读（CG25）——「设为默认项目」之后，不带 ?path= 的调用才会跟着切换
-   * （旧实现会一直停在宿主启动时的那份配置）。
+   * GUI/API 当前项目：settings 里保存过的 defaultPath 优先，其次插件配置 / 进程 cwd。
+   * 只作为 GUI 查询、项目列表与汇总的当前项目；MCP 任何路径都不读取它。
    */
   const currentDefaultPath = (): string => {
     const current = runtime()?.current.defaultPath.trim()
     return current !== undefined && current !== '' ? current : defaultPath || process.cwd()
   }
 
-  const resolvePath = (params: URLSearchParams): string => params.get('path')?.trim() || currentDefaultPath()
+  const resolvePath = (params: URLSearchParams): string => {
+    const target = params.get('path')?.trim() || currentDefaultPath()
+    // GUI 的只读查询/状态入口同样算「显式路径」：bridge 生效且条件满足时挂 HEAD watcher。
+    watchIndexedRoot(target)
+    return target
+  }
 
   /**
    * 最近一次 CLI 失败的原文（诊断包要用，ROADMAP P1-b）。
@@ -3449,22 +2328,6 @@ function makeRoutes(
   }
 
   /**
-   * 全量 index 会拿 codegraph 的 writer lock；bridge 生效时它正被唯一上游持有。这里让
-   * 全量 index 走桥接的维护窗口（暂停新 MCP 调用、关闭上游、跑完再重开），而不是让
-   * 用户看到一个 writer lock 冲突。sync / 只读查询不需要走这条路（实测 sync 可在
-   * 上游持锁时成功，且上游 watcher 会自动增量同步）。
-   */
-  const withBridgeMaintenance = async <T>(work: () => Promise<T>): Promise<T> => {
-    const bridge = agentScope()?.bridge
-    if (bridge === undefined) return work()
-    const state = bridge.status().state
-    // starting / restarting 时 runMaintenance 会排在生命周期队列后面，等上游就绪再执行；
-    // failed / stopped 没有可释放的上游（也没有 writer lock），直接跑 CLI 即可。
-    if (state === 'failed' || state === 'stopped') return work()
-    return bridge.runMaintenance(work)
-  }
-
-  /**
    * POST 路由的 body 门禁（CG01）：kit 的 readJsonBody 对畸形 / 超限 / 空 / 非对象
    * body 一律返回 undefined 且**不抛错**——不在这里 400 的话，「请求体没读出来」就
    * 长得像「用户没指定路径」，写操作会在默认项目上执行。
@@ -3500,6 +2363,7 @@ function makeRoutes(
           const { output, data } = await runJson(['status', '--json', '--', cwd], cwd)
           // 查过状态 = 用户正在关注这个项目 → 进项目列表（P2）
           projects.note(cwd, 'status 查询')
+          watchIndexedRoot(cwd)
           writeJson(res, 200, { ok: true, path: cwd, status: data, raw: output })
         } catch (error) {
           failCli(res, cwd, error)
@@ -3701,7 +2565,11 @@ function makeRoutes(
         const untrack = trackRun(cwd, controller)
         abortOnDisconnect(res, controller)
         try {
-          const { output } = await run(syncArgs(cwd), cwd, cli.indexTimeoutMs, controller.signal)
+          // 手动维护（包括 sync）与自动 init/rebuild 共用桥接维护窗口，避免与上游
+          // writer lock 抢锁；bridge 未生效时窗口直接执行 work。
+          const { output } = await withBridgeMaintenance(() =>
+            run(syncArgs(cwd), cwd, cli.indexTimeoutMs, controller.signal))
+          watchIndexedRoot(cwd)
           writeJson(res, 200, { ok: true, path: cwd, output })
         } catch (error) {
           failIndex(res, cwd, error)
@@ -3721,9 +2589,13 @@ function makeRoutes(
         const controller = new AbortController()
         const untrack = trackRun(cwd, controller)
         abortOnDisconnect(res, controller)
+        // 用户手动重建：先清自动维护留下的失败冷却，成功后再清一次（含子目录解析到 root）。
+        indexMaintenance.clearCooldown(cwd)
         try {
           const { output } = await withBridgeMaintenance(() =>
             run(indexArgs(cwd, cli.indexForce), cwd, cli.indexTimeoutMs, controller.signal))
+          indexMaintenance.clearCooldown(cwd)
+          watchIndexedRoot(cwd)
           writeJson(res, 200, { ok: true, path: cwd, output })
         } catch (error) {
           failIndex(res, cwd, error)
@@ -3897,10 +2769,6 @@ function makeRoutes(
           // uninit 删除索引，同样不能让 bridge 的唯一上游仍持有这个项目的 writer lock。
           const { output } = await withBridgeMaintenance(() =>
             run(uninitArgs(target), target, cli.indexTimeoutMs, controller.signal))
-          // 索引没了 → 托管行决策跟着变（同 init 的反向）：不重算的话，卡片会继续
-          // 显示「已托管」，而 MCP 服务器指着一个不存在的索引。
-          const rt = runtime()
-          if (rt !== undefined) rt.sync(rt.scope?.get())
           writeJson(res, 200, { ok: true, path: target, output, indexed: false })
         } catch (error) {
           failIndex(res, target, error)
@@ -3935,13 +2803,13 @@ function makeRoutes(
         const controller = new AbortController()
         const untrack = trackRun(cwd, controller)
         abortOnDisconnect(res, controller)
+        // 手动初始化：清掉自动 init 失败留下的冷却，并走同一维护窗口。
+        indexMaintenance.clearCooldown(cwd)
         try {
-          const { output } = await run(initArgs(cwd), cwd, cli.indexTimeoutMs, controller.signal)
-          // init 把 indexState 从「未索引」翻成「已索引」，而 MCP 托管行的决策读的正是它
-          // （未索引时不写行）。不在这里重算的话，用户 init 完仍然看不到托管行，
-          // 得再动一次设置才生效——缺口就只补了一半。
-          const rt = runtime()
-          if (rt !== undefined) rt.sync(rt.scope?.get())
+          const { output } = await withBridgeMaintenance(() =>
+            run(initArgs(cwd), cwd, cli.indexTimeoutMs, controller.signal))
+          indexMaintenance.clearCooldown(cwd)
+          watchIndexedRoot(cwd)
           writeJson(res, 200, { ok: true, path: cwd, output, indexed: true })
         } catch (error) {
           failIndex(res, cwd, error)
@@ -3961,91 +2829,33 @@ function makeRoutes(
         }
         const rt = runtime()
         if (req.method === 'GET') {
-          const current = rt?.current ?? {
-            defaultPath: currentDefaultPath(),
-            manage: true,
-            announce: true,
-            usage: true,
-            follow: true,
-            mcpScope: DEFAULT_MCP_SCOPE,
-            maxMcpProcesses: -1,
-            idleRecycleMinutes: IDLE_RECYCLE_DEFAULT_MINUTES,
-          }
-          // 卡片关心的是「托管行实际用哪个目录」：indexState 一律针对生效路径，
-          // defaultPath 只是跟随关闭/会话目录无索引时的回落值。
-          const effectivePath = effectiveProjectPath(rt)
+          await bridgeRuntime().waitForMigration()
+          const current = currentSettings()
+          const effectivePath = currentDefaultPath()
           const state = indexState(effectivePath)
-          // T6：托管行状态只答「文件里有什么」，「有没有工具」要另算一句（见
-          // describeMcpToolState 的注释——CG69 现场两份各自正确的字段被读成「已托管」）。
-          const mcp = snapshotMcpStatus(cli.command, rt, mcpPatchFile())
-          const effectiveScope = rt?.scopeDecision?.mode ?? current.mcpScope
-          const { mounts, connections } = mounterSnapshot()
+          if (state === 'indexed') watchIndexedRoot(effectivePath)
+          const probe = cliProbe.get()
+          const bridge = currentBridge()
+          const info = bridgeRuntime()
           writeJson(res, 200, {
             ok: true,
             defaultPath: current.defaultPath,
             effectivePath,
-            sessionPath: rt?.sessionPath,
-            followSession: current.follow,
-            manageEnabled: current.manage,
-            announceToAgent: current.announce,
-            usageGuidance: current.usage,
-            /**
-             * P0：MCP 挂载模式。`mcpScope` 是用户选的，`effectiveMcpScope` 是**实际
-             * 生效**的——两者不等时卡片必须说明原因（前提不成立会退回 managed，
-             * 而静默退回等于骗用户）。
-             */
-            mcpScope: current.mcpScope,
-            effectiveMcpScope: effectiveScope,
-            mcpScopeReason: rt?.scopeDecision?.reason,
-            /** 已挂上工具的 agent 数（per-agent 下每个 agent 一个进程；per-workspace 下共享连接）。 */
-            agentMounts: mounts,
-            /** per-workspace 模式下当前活跃的工作区连接数；其它模式为 0。 */
-            sharedConnections: connections,
-            /** 常驻上限的**生效值**（per-agent 用显式值或「本机推荐值的一半」；状态仅供卡片提示）。 */
-            maxMcpProcesses: effectiveMaxMcpProcesses(current.maxMcpProcesses),
-            /** 用户在设置里显式填的值；-1 = 未设置（走自动）。 */
-            maxMcpProcessesConfigured: typeof current.maxMcpProcesses === 'number'
-              ? current.maxMcpProcesses
-              : -1,
-            /** 是否处于「按需」档（0）：此时由原生 tool 提供能力，MCP 不常驻。bridge 下总是 false。 */
-            mcpOnDemand: isOnDemandMcp(current.maxMcpProcesses) && effectiveScope !== 'bridge',
-            /** 空闲回收分钟数（0 = 关闭回收）。 */
-            idleRecycleMinutes: current.idleRecycleMinutes,
-            /** 该设置的下限（界面据此限制输入）。 */
-            idleRecycleMinMinutes: IDLE_RECYCLE_MIN_MINUTES,
-            /** 按本机配置算出的推荐上限，界面用它做「推荐最多 N 个」的提示。 */
-            recommendedMaxMcpProcesses: recommendMaxMcpProcesses(cpus().length, freemem()),
-            /**
-             * 机器信息：提示里展示「N 核 / 可用 X GB」，让推荐值**可解释**——
-             * 只报一个数字，用户没法判断它和自己的机器有什么关系。
-             */
-            hostCpuCount: cpus().length,
-            hostFreeMemMB: Math.round(freemem() / (1024 * 1024)),
-            /** CLI 探测结果：usage 段没注入时它是原因之一；undefined = 还没探测完。 */
-            cliAvailable: cliProbe.get().available,
-            /**
-             * 探测失败的**实测原因**（ENOENT / 非零退出 / 超时原文），卡片直接显示。
-             * 早先这里只有布尔，卡片只好把原因写成猜测（「常见原因是宿主没有继承
-             * shell 的 PATH」），排障只能靠翻注册表。
-             */
-            cliProbeError: cliProbe.get().error,
-            /** 上次探测时刻，卡片显示出来，好让「重新探测」有可见反馈。 */
-            cliProbeAt: cliProbe.get().at,
-            /** 实际调用的 CLI 命令（插件配置 command，默认 codegraph）：探测失败时卡片要报出来。 */
-            command: cli.command,
             indexed: state === 'indexed',
             indexState: state,
-            // CG70：快照必须读**本实例写的那份**文件，否则换层之后卡片会答
-            // 「文件中还没有托管行」——而实际上行就在 profile 层里、MCP 也挂了。
-            mcp,
-            /**
-             * T6：「这个会话到底有没有工具」的确定答案（含原因与下一步）。工具是
-             * 按会话挂的（per-agent）或全局共享的（managed），但**两种情况下它都可能
-             * 是 0**，而「托管行看起来在」是最容易让人以为工具也在的那种状态。
-             */
-            mcpTools: describeMcpToolState({ status: mcp, mode: effectiveScope, mounts, connections, bridge: bridgeSnapshot() }),
-            /** bridge 模式的上游连接 / 稳定代理工具状态；其它模式省略。 */
-            ...(bridgeSnapshot() === undefined ? {} : { bridge: bridgeSnapshot() }),
+            cliAvailable: probe.available,
+            cliProbeError: probe.error,
+            cliProbeAt: probe.at,
+            command: cli.command,
+            autoIndex: indexMaintenance.autoIndex,
+            indexMaintenance: indexMaintenance.state(effectivePath),
+            announceToAgent: current.announce,
+            usageGuidance: current.usage,
+            mcpIntegration: current.mcpIntegration,
+            bridge,
+            mcpTools: currentMcpTools(),
+            migration: migrationSnapshot(),
+            ...(info.blockedReason === undefined ? {} : { blockedReason: info.blockedReason }),
           })
           return
         }
@@ -4065,116 +2875,40 @@ function makeRoutes(
           writeJson(res, 400, { error: invalid })
           return
         }
-        const found = locateIndex(path)
-        if (found.state !== 'indexed') {
-          writeJson(res, 400, {
-            error: found.state === 'not-a-project'
-              ? '该目录的 .codegraph/ 里没有索引库，不是 codegraph 项目（家目录最常见：~/.codegraph 是 CLI 自身的安装目录）；请先在项目根目录运行 codegraph init'
-              : '该目录及其祖先都没有 .codegraph/ 索引，请先在项目根目录运行 codegraph init',
-          })
-          return
-        }
-        // CG02：绑定的是**索引所在的根**——用户在 monorepo 子目录上点「设为默认项目」，
-        // 真正的项目是仓库根；照旧绑定子目录等于把索引钉在半山腰。
-        const projectRoot = found.projectPath ?? path
-        // 官方持久化通道：settings.update(entryId) 写进本插件 entry 的 profile patch
-        // （volatile 字段），loader 随即发 volatile 更新 → 同步托管行。
-        // settings 未就绪时只同步一次（不持久化，重启后回落）。
         if (rt === undefined) {
           writeJson(res, 500, { error: '插件尚未完成挂载' })
           return
         }
-        // 「设为默认项目」是一次显式指定：同时关掉跟随，否则下一个会话切换就会把它顶掉
         let persisted = false
         if (rt.scope !== undefined) {
           try {
-            await rt.scope.update({ defaultPath: projectRoot, followSession: false })
+            await rt.scope.update({ defaultPath: path })
             persisted = true
           } catch (error) {
             writeJson(res, 500, { error: '保存默认项目路径失败: ' + (error instanceof Error ? error.message : String(error)) })
             return
           }
         }
-        // CG62：必须把**完整的** stored 传进 sync。以前这里传的是
-        // `{ defaultPath: projectRoot, followSession: false }` 这个字面量，而 resolveStored
-        // 的语义是「传进来的对象里没有的键 → 回落插件配置默认值」——于是每点一次
-        // 「设为默认项目」/ 项目胶囊，mcpScope / mcpIntegration / announceToAgent /
-        // usageGuidance 四个键都会在**内存里**被静默重置。
-        //
-        // 为什么这条最阴：settings.yaml 里没丢（写的是合并），所以**重启又「好了」**——
-        // 表现为「时好时坏」，且卡片显示的内存值与文件里的用户选择长期不一致。实测
-        // （2026-09-23）：勾上 per-agent 后点一次项目胶囊，mcpScope 当场退回 managed、
-        // 全局托管行被重新写回、per-agent 挂载被回收；把「公告能力」关掉后同样被打回 true。
-        // 上面已经 update 过 settings，get() 拿到的是合并后的完整值；显式覆写这两个键
-        // 是为了在 scope.get() 尚未反映本次 update 时也不丢本次意图。
-        const outcome = rt.sync({ ...(rt.scope?.get() ?? {}), defaultPath: projectRoot, followSession: false })
+        // 只更新 GUI 当前项目：不触发迁移 / bridge 启停，也不要求目录已索引。
+        rt.updateDefaultPath(path)
+        const current = currentSettings()
+        const effectivePath = currentDefaultPath()
+        const state = indexState(effectivePath)
+        const info = bridgeRuntime()
         writeJson(res, 200, {
           ok: true,
-          defaultPath: outcome.defaultPath,
-          effectivePath: outcome.effectivePath,
-          followSession: outcome.current.follow,
-          persisted,
-          mcp: outcome.status,
-          // 与 GET 同口径：卡片切完项目立刻要判断「现在有没有工具」，不该等到下一次
-          // 全量刷新（中间那一帧会让 T6 的警告先消失再出现）。
-          mcpTools: describeMcpToolState({
-            status: outcome.status,
-            mode: rt.scopeDecision?.mode ?? outcome.current.mcpScope,
-            mounts: mounterSnapshot().mounts,
-            connections: mounterSnapshot().connections,
-            bridge: bridgeSnapshot(),
-          }),
-          ...(bridgeSnapshot() === undefined ? {} : { bridge: bridgeSnapshot() }),
-        })
-      },
-    },
-    {
-      kind: 'exact',
-      path: '/api/dsh-codegraph/follow',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
-        const body = await readPostBody(req, res)
-        if (body === undefined) return
-        const path = typeof body.path === 'string' ? body.path.trim() : ''
-        const rt = runtime()
-        if (rt === undefined) {
-          writeJson(res, 500, { error: '插件尚未完成挂载' })
-          return
-        }
-        // CG07：上报的路径至少要是个真实目录才收——这条路由紧接着就会 sync() 落盘
-        // （改 MCP 服务器的 cwd），而 loopback 围栏挡不住「本机任意进程」，一个任意
-        // 字符串不该有资格触碰那份文件。目录存在 ≠ 有效索引：有效性仍由
-        // effectiveProjectPath 按 locateIndex 现算，所以索引被删后同样自动回落。
-        if (path !== '') {
-          const invalid = directoryError(path)
-          if (invalid !== undefined) {
-            writeJson(res, 400, { error: invalid })
-            return
-          }
-        }
-        // 空 path = 当前没有活动会话（或它没有工作目录）：清掉上报值，回落到绑定路径。
-        rt.sessionPath = path === '' ? undefined : path
-        if (path !== '') projects.note(path, '活动会话')
-        const outcome = rt.sync(rt.scope?.get())
-        // 注意：`indexed` 报的是**生效路径**（托管行实际用的目录），而「回落」的判定必须
-        // 看**上报的会话目录**——生效路径在回落之后必然是默认路径，用它的索引态会得出
-        // 「已索引所以不用提示」，默认路径恰好已索引时就把回落这件事吞了。
-        const state = indexState(outcome.effectivePath)
-        const sessionState = path === '' ? undefined : indexState(path)
-        writeJson(res, 200, {
-          ok: true,
-          sessionPath: rt.sessionPath ?? null,
-          effectivePath: outcome.effectivePath,
-          followSession: outcome.current.follow,
-          defaultPath: outcome.defaultPath,
+          defaultPath: current.defaultPath,
+          effectivePath,
           indexed: state === 'indexed',
           indexState: state,
-          sessionPathState: sessionState,
-          mcp: outcome.status,
-          ...(outcome.current.follow && sessionState !== undefined && sessionState !== 'indexed'
-            ? { note: '会话目录没有可用的 .codegraph/ 索引，托管行 cwd 回落到默认项目' }
-            : {}),
-          ...(outcome.current.follow ? {} : { note: '跟随已关闭，托管行 cwd 保持默认项目' }),
+          persisted,
+          announceToAgent: current.announce,
+          usageGuidance: current.usage,
+          mcpIntegration: current.mcpIntegration,
+          bridge: currentBridge(),
+          mcpTools: currentMcpTools(),
+          migration: migrationSnapshot(),
+          ...(info.blockedReason === undefined ? {} : { blockedReason: info.blockedReason }),
         })
       },
     },
@@ -4185,10 +2919,21 @@ function makeRoutes(
         if (!guard(req, res, 'POST')) return
         const body = await readPostBody(req, res)
         if (body === undefined) return
-        // 只认这四个布尔键 + mcpScope + maxMcpProcesses：defaultPath 走 /default-path
-        // （它有目录与索引校验），其余安装级旋钮（command / 超时 / indexForce）故意不给写入口。
-        const patch: Record<string, boolean | string | number> = {}
-        for (const key of ['announceToAgent', 'usageGuidance', 'mcpIntegration', 'followSession'] as const) {
+        // 白名单只有这三个 volatile 开关；defaultPath 走 /default-path，其余旧字段
+        // 或任意未知键一律 400，不静默忽略。
+        const writable = ['announceToAgent', 'usageGuidance', 'mcpIntegration'] as const
+        const unknown = Object.keys(body).filter((key) => !(writable as readonly string[]).includes(key))
+        if (unknown.length > 0) {
+          const hasWritable = writable.some((key) => body[key] !== undefined)
+          writeJson(res, 400, {
+            error: hasWritable
+              ? '不支持的设置字段: ' + unknown.join(', ')
+              : '缺少可写字段（仅支持 ' + writable.join(' / ') + '），不支持: ' + unknown.join(', '),
+          })
+          return
+        }
+        const patch: Record<string, boolean> = {}
+        for (const key of writable) {
           const value = body[key]
           if (value === undefined) continue
           if (typeof value !== 'boolean') {
@@ -4197,36 +2942,8 @@ function makeRoutes(
           }
           patch[key] = value
         }
-        if (body.maxMcpProcesses !== undefined) {          // -1 = 自动（本机推荐值一半）、0 = 按需。非法值**报错**而不是静默回落：这是
-          // 用户显式输入的数字，静默改成别的值会让界面显示与实际生效的不一致。
-          const value = body.maxMcpProcesses
-          if (typeof value !== 'number' || !Number.isInteger(value) || value < -1) {
-            writeJson(res, 400, { error: 'maxMcpProcesses 必须是整数：-1 = 自动（本机推荐值一半）、0 = 按需、N = 常驻上限' })
-            return
-          }
-          patch.maxMcpProcesses = value
-        }
-        if (body.idleRecycleMinutes !== undefined) {
-          // 0 = 关闭回收；否则最低 5（有工作态检测后，短 TTL 不会误回收长任务）。
-          const value = body.idleRecycleMinutes
-          if (typeof value !== 'number' || !Number.isInteger(value) || (value !== 0 && value < IDLE_RECYCLE_MIN_MINUTES)) {
-            writeJson(res, 400, { error: 'idleRecycleMinutes 必须是 0（关闭）或不小于 '
-              + IDLE_RECYCLE_MIN_MINUTES + ' 的整数' })
-            return
-          }
-          patch.idleRecycleMinutes = value
-        }
-        if (body.mcpScope !== undefined) {
-          // 非法模式**报错**而不是静默回落：这是用户显式选择，写进去一个不认识的值会让
-          // 卡片显示的模式与实际生效的不一致（实际由 normalizeMcpScope 回落）。
-          if (typeof body.mcpScope !== 'string' || !MCP_SCOPE_MODES.includes(body.mcpScope as McpScopeMode)) {
-            writeJson(res, 400, { error: 'mcpScope 必须是 ' + MCP_SCOPE_MODES.join(' / ') + ' 之一' })
-            return
-          }
-          patch.mcpScope = body.mcpScope
-        }
         if (Object.keys(patch).length === 0) {
-          writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope / maxMcpProcesses / idleRecycleMinutes）' })
+          writeJson(res, 400, { error: '缺少可写字段（' + writable.join(' / ') + '）' })
           return
         }
         const rt = runtime()
@@ -4240,37 +2957,29 @@ function makeRoutes(
           writeJson(res, 500, { error: '保存失败: ' + (error instanceof Error ? error.message : String(error)) })
           return
         }
-        // volatile 更新已经触发过一次 sync；这里再显式同步一次只是兜底
-        // （同值幂等：MCP 行无变化不写盘，section 增删也按需跳过）。
-        const outcome = rt.sync(rt.scope.get())
-        const decision = rt.scopeDecision
+        // 刷新 prompt 并走 refreshBridge（volatile 事件可能已经触发 sync，queue 会合并）。
+        await rt.sync(rt.scope.get(), { force: true })
+        const current = currentSettings()
+        const info = bridgeRuntime()
         writeJson(res, 200, {
           ok: true,
-          announceToAgent: outcome.current.announce,
-          usageGuidance: outcome.current.usage,
-          manageEnabled: outcome.current.manage,
-          followSession: outcome.current.follow,
-          mcpScope: outcome.current.mcpScope,
-          effectiveMcpScope: decision?.mode ?? outcome.current.mcpScope,
-          mcpScopeReason: decision?.reason,
-          effectivePath: outcome.effectivePath,
+          announceToAgent: current.announce,
+          usageGuidance: current.usage,
+          mcpIntegration: current.mcpIntegration,
+          defaultPath: current.defaultPath,
+          effectivePath: currentDefaultPath(),
           cliAvailable: cliProbe.get().available,
           cliProbeError: cliProbe.get().error,
           cliProbeAt: cliProbe.get().at,
           command: cli.command,
-          mcp: outcome.status,
-          // 同 GET /default-path（T6）：开关改完卡片立即拿到「有没有工具」的确定答案。
-          mcpTools: describeMcpToolState({
-            status: outcome.status,
-            mode: decision?.mode ?? outcome.current.mcpScope,
-            mounts: mounterSnapshot().mounts,
-            connections: mounterSnapshot().connections,
-            bridge: bridgeSnapshot(),
-          }),
-          ...(bridgeSnapshot() === undefined ? {} : { bridge: bridgeSnapshot() }),
+          bridge: currentBridge(),
+          mcpTools: currentMcpTools(),
+          migration: migrationSnapshot(),
+          ...(info.blockedReason === undefined ? {} : { blockedReason: info.blockedReason }),
         })
       },
     },
+
     {
       kind: 'exact',
       path: '/api/dsh-codegraph/cancel',
@@ -4309,34 +3018,48 @@ function makeRoutes(
         // 显式副作用入口分开。
         if (!guard(req, res, 'GET')) return
         const params = queryString(req.url)
-        const rt = runtime()
-        const effective = effectiveProjectPath(rt)
-        const target = params.get('path')?.trim() || effective
+        await bridgeRuntime().waitForMigration()
+        const current = currentSettings()
+        const target = params.get('path')?.trim() || currentDefaultPath()
         // 探测没落地时补一次：诊断包的核心价值就是「CLI 到底能不能跑」，给一个空字段
         // 等于让提问者再猜一轮。已探过就复用（不重复起进程，CG21）。
-        //
-        // CG54：这一段此前只是注释——代码只读缓存，于是「探测尚未落地」时报告里就是
-        // `CLI 探测：尚未探测`，而那句「给一个空字段等于让提问者再猜一轮」正是要避免它
-        // （README 的兼容性一节也一直写着「它可能补跑一次探测」）。现在真的补：reprobe 是
-        // 幂等的（in-flight 复用同一个 Promise），所以最多起一个子进程；代价是有界的一次
-        // 探测等待（CLI_PROBE_TIMEOUT_MS 上限），而这条路由是用户显式点「诊断包」触发的。
         if (cliProbe.get().available === undefined) await cliProbe.reprobe()
         const probe = cliProbe.get()
 
         const found = locateIndex(target)
-        // CG70：本实例写的是**本 profile** 的 patch；诊断包必须报同一份文件，
-        // 否则用户按「托管行」那一行去 home 层找，找不到任何东西。
-        const mcpFile = mcpPatchFile()
-        const mcp = snapshotMcpStatus(cli.command, rt, mcpFile)
+        if (found.state === 'indexed') watchIndexedRoot(found.projectPath ?? target)
+        const mcpFile = patchPath(ctx)
+        const bridge = currentBridge()
+        const info = bridgeRuntime()
+        const migration = migrationSnapshot()
         const indexedDir = join(target, INDEX_DIR)
         const indexedProbe = probePath(indexedDir)
         const indexedEntries = indexedProbe.exists ? listEntries(indexedDir) : undefined
         // codegraph CLI 自己的安装目录：`~/.codegraph`。刻意用 `os.homedir()` 而**不是**
-        // 从 `dshHome()` 推回去——CLI 的安装位置只跟用户家目录有关，与 `DSH_HOME`
-        // 无关；用 DSH_HOME 推导的话，设过 `DSH_HOME=/custom` 的机器上这里会指向
-        // `/custom/../.codegraph`（不存在），而真正的 `~/.codegraph` 恰是「家目录被
-        // 误判成已索引项目」那个经典坑的源头，诊断包里最该看见它。
+        // 从 `dshHome()` 推回去——CLI 的安装位置只跟用户家目录有关。
         const codegraphHome = join(homedir(), '.codegraph')
+
+        const migrationLines: string[] = []
+        if (migration === undefined) {
+          migrationLines.push('迁移结果：尚未执行')
+        } else {
+          migrationLines.push('迁移：status=' + migration.status + ' changed=' + String(migration.changed))
+          if (migration.error !== undefined) migrationLines.push('  错误：' + migration.error)
+          if (migration.externalRow !== undefined) {
+            const row = migration.externalRow
+            migrationLines.push('  外部手工 codegraph 行：' + row.file + '（' + row.role + '）'
+              + (row.id === undefined ? '' : ' id=' + row.id)
+              + (row.cwd === undefined ? '' : ' cwd=' + row.cwd)
+              + (row.disabled === undefined ? '' : ' disabled=' + String(row.disabled)))
+          }
+          for (const file of migration.files) {
+            migrationLines.push('  文件 ' + file.role + '：' + file.file
+              + ' exists=' + String(file.exists) + ' changed=' + String(file.changed)
+              + ' 自有块=' + file.ownBlocksRemoved + ' 停用行=' + file.disabledRows
+              + ' 已停用=' + file.alreadyDisabledRows)
+          }
+          for (const warning of migration.warnings) migrationLines.push('  警告：' + warning)
+        }
 
         const lines = [
           `@hyzyn/dsh-codegraph ${PLUGIN_VERSION} · node ${process.version} · ${process.platform} ${process.arch}`,
@@ -4354,22 +3077,27 @@ function makeRoutes(
           `  ${INDEX_DIR}/：${!indexedProbe.exists
             ? '不存在'
             : indexedEntries === undefined ? '存在但读不到条目' : indexedEntries.join(', ')}`,
-          `托管行生效路径：${effective}`,
-          `会话上报路径：${rt?.sessionPath ?? '(无)'}`,
-          `默认项目路径：${rt?.current.defaultPath ?? currentDefaultPath()}`,
-          `跟随会话：${rt?.current.follow === true ? '开' : '关'} · MCP 联动：${rt?.current.manage === true ? '开' : '关'}`,
+          `GUI 当前项目：${current.defaultPath}`,
+          `插件启用：${current.enabled ? '开' : '关'} · MCP 集成：${current.mcpIntegration ? '开' : '关'}`,
           '',
-          `--- 托管行（${mcpFile}）---`,
-          `mode=${mcp.mode} cwd=${mcp.cwd ?? '(未托管)'} indexed=${String(mcp.indexed)}`
-            + (mcp.cwdExists === false ? ' ⚠ cwd 目录已不存在' : '')
-            + (mcp.note !== undefined ? ` note=${mcp.note}` : ''),
+          `--- MCP bridge（${mcpFile}）---`,
+          `bridge：state=${bridge.state} registeredTools=${bridge.registeredTools} tools=${bridge.tools.length === 0 ? '(无)' : bridge.tools.join(', ')}`,
+          ...(bridge.neutralCwd === undefined ? [] : [`  neutralCwd：${bridge.neutralCwd}`]),
+          ...(bridge.startedAt === undefined ? [] : [`  startedAt：${new Date(bridge.startedAt).toISOString()}`]),
+          ...(bridge.error === undefined ? [] : [`  错误：${bridge.error}`]),
+          `阻断原因：${info.blockedReason ?? '(无)'}`,
+          ...migrationLines,
           '',
-          '--- 托管行原文（只摘 codegraph 相关的两个区块，且已脱敏）---',
-          ...renderPatchExcerpt(),
+          `--- 补丁文件（${mcpFile}，只摘 codegraph 相关的两个区块，且已脱敏）---`,
+          ...renderPatchExcerpt(mcpFile),
           '',
           `--- codegraph 安装目录 / daemon（${codegraphHome}）---`,
           `安装目录：${probePath(codegraphHome).exists ? '存在' : '不存在'}`,
           ...renderDaemons(codegraphHome),
+          '',
+          '--- 自动索引维护（bridge beforeCall）---',
+          `autoIndex：${indexMaintenance.autoIndex ? '开' : '关'}`,
+          ...renderIndexMaintenanceStates(indexMaintenance),
           '',
           '--- 最近一次 CLI 失败 ---',
           lastCliFailure === undefined
@@ -4389,8 +3117,8 @@ function makeRoutes(
           ...(() => {
             // 其它项目也列一下（有调用才列），免得「主项目 0 次」被读成「完全没记录」
             const others = metrics().snapshot().summaries.filter((row) => row.exploratory > 0 || row.other > 0)
-            const current = resolveIndexedRoot(target) ?? target
-            const rest = others.filter((row) => row.project !== current)
+            const currentKey = resolveIndexedRoot(target) ?? target
+            const rest = others.filter((row) => row.project !== currentKey)
             if (rest.length === 0) return []
             return ['其它有记录的项目：', ...rest.map((row) => '  ' + describeAdoption(row))]
           })(),
@@ -4400,9 +3128,15 @@ function makeRoutes(
           path: target,
           /** 可整段复制（贴 issue / 发给自己存档）的纯文本。 */
           report: lines.join('\n'),
+          bridge,
+          migration: migration ?? null,
+          ...(info.blockedReason === undefined ? {} : { blockedReason: info.blockedReason }),
+          autoIndex: indexMaintenance.autoIndex,
+          indexMaintenance: indexMaintenance.states(),
         })
       },
     },
+
     {
       kind: 'exact',
       path: '/api/dsh-codegraph/metrics',
@@ -4469,20 +3203,17 @@ function makeRoutes(
         if (!guard(req, res, 'GET')) return
         // 宿主侧栏的工作区是用户已经加过的目录：每次取列表时并进来，不再要求重复添加
         syncWorkspaces()
-        const rt = runtime()
-        // 当前生效/默认/会话路径每次都补登记一次：它们必须始终在列表里，
-        // 否则「一键切换」的目标列表会缺掉用户此刻正在用的那个。
-        const current = rt?.current
-        if (current !== undefined) projects.note(current.defaultPath, '默认项目')
-        if (rt?.sessionPath !== undefined) projects.note(rt.sessionPath, '活动会话')
-        const effective = effectiveProjectPath(rt)
-        projects.note(effective, '生效路径')
+        const current = currentSettings()
+        const effective = currentDefaultPath()
+        // GUI 当前项目始终在候选里（否则列表会缺掉用户此刻正在用的那个）。
+        projects.note(current.defaultPath, 'GUI 当前项目')
         const items = projects.list()
         writeJson(res, 200, {
           ok: true,
           projects: items,
           indexedCount: items.filter((item) => item.indexed).length,
           effectivePath: effective,
+          defaultPath: current.defaultPath,
         })
       },
     },
@@ -4497,21 +3228,17 @@ function makeRoutes(
         if (!guard(req, res, 'GET')) return
         // 宿主工作区优先并入：它们不该出现在「加项目」的候选之外
         syncWorkspaces()
-        const rt = runtime()
-        const current = rt?.current
-        // 与 /projects 同一条约定：当前生效 / 默认 / 会话路径每次都补登记，
-        // 否则用户正用着的那个项目可能不在列表里（列表按「最近见过」排序，它必须在内）。
-        if (current !== undefined) projects.note(current.defaultPath, '默认项目')
-        if (rt?.sessionPath !== undefined) projects.note(rt.sessionPath, '活动会话')
-        const effective = effectiveProjectPath(rt)
-        projects.note(effective, '生效路径')
+        const current = currentSettings()
+        const effective = currentDefaultPath()
+        // 与 /projects 同一条约定：GUI 当前项目每次都补登记。
+        projects.note(current.defaultPath, 'GUI 当前项目')
         const items = projects.list()
         writeJson(res, 200, {
           ok: true,
           projects: items,
           indexedCount: items.filter((item) => item.indexed).length,
           effectivePath: effective,
-          defaultPath: current?.defaultPath ?? null,
+          defaultPath: current.defaultPath,
         })
       },
     },
@@ -4625,90 +3352,6 @@ function makeRoutes(
     },
     {
       kind: 'exact',
-      path: '/api/dsh-codegraph/summary/processes',
-      handler: async (req, res) => {
-        // 「这个项目现在有几个 MCP 子进程」——纯只读，按 agent 挂载台账统计。
-        // `path` 省略时统计全部（管理页用）；给了就只数 root 匹配的那些。
-        if (!guard(req, res, 'GET')) return
-        const params = queryString(req.url)
-        const target = params.get('path')?.trim() ?? ''
-        const scope = agentScope()
-        const records = scope?.mounter?.records?.() ?? []
-        const matches = records.filter((record) => record.mounted === true
-          && (target === ''
-            || (typeof record.root === 'string' && record.root.toLowerCase() === target.toLowerCase())))
-        const mounter = scope?.mounter
-        writeJson(res, 200, {
-          ok: true,
-          path: target,
-          // per-workspace：同一索引根的多个会话共享一个连接，按连接数报；per-agent 仍然
-          // 每个挂载一个进程。processCount 缺省时回落到匹配到的挂载记录数。
-          processes: mounter?.processCount?.(target) ?? matches.length,
-          agents: matches.map((record) => ({ id: record.id, cwd: record.cwd ?? null, at: record.at })),
-          mode: scope?.decision?.mode ?? 'managed',
-        })
-      },
-    },
-    {
-      kind: 'exact',
-      path: '/api/dsh-codegraph/summary/processes/close',
-      handler: async (req, res) => {
-        // 手动关闭一个项目的常驻进程。
-        //
-        // 只 detach、**不删注册记录**：下次会话打开时 attach 会按当时的规则重新挂
-        // ——这正是「开启还是按当前规则」，所以不需要额外的「已启用/已停用」状态。
-        if (!guard(req, res, 'POST')) return
-        const body = await readPostBody(req, res)
-        if (body === undefined) return
-        // 两种粒度：`agentId` 关单个会话；`path` 关整个项目的所有会话。
-        const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : ''
-        const target = typeof body.path === 'string' ? body.path.trim() : ''
-        if (agentId === '' && target === '') {
-          writeJson(res, 400, { error: '缺少 path 或 agentId 参数' })
-          return
-        }
-        const mounter = agentScope()?.mounter
-        if (mounter === undefined || typeof mounter.detachByRoot !== 'function') {
-          writeJson(res, 409, { error: '当前不是 per-agent / per-workspace 模式（managed 下没有按项目独立的进程）' })
-          return
-        }
-        if (agentId !== '') {
-          const closed = mounter.detachByAgentId(agentId) ? 1 : 0
-          writeJson(res, 200, { ok: true, agentId, closed })
-          return
-        }
-        const closed = mounter.detachByRoot(target)
-        writeJson(res, 200, { ok: true, path: target, closed })
-      },
-    },
-    {
-      kind: 'exact',
-      path: '/api/dsh-codegraph/agents',
-      handler: async (req, res) => {
-        // scoped MCP 挂载台账（只读）：per-agent / per-workspace 共用。回答的是「每个 agent 到底挂上了没、挂在哪个
-        // 目录、为什么没挂」——没这个界面时，per-agent 出问题只能靠翻宿主日志。
-        if (!guard(req, res, 'GET')) return
-        const rt = runtime()
-        const decision = agentScope()?.decision
-        const records = agentScope()?.mounter?.records() ?? []
-        writeJson(res, 200, {
-          ok: true,
-          mode: decision?.mode ?? rt?.current.mcpScope ?? DEFAULT_MCP_SCOPE,
-          reason: decision?.reason,
-          // 用户选了 per-agent 但前提不成立时 requested ≠ mode：卡片据此显示「已退回」。
-          requested: rt?.current.mcpScope ?? DEFAULT_MCP_SCOPE,
-          fallback: decision !== undefined && rt !== undefined && decision.mode !== rt.current.mcpScope,
-          mounted: records.filter((record) => record.mounted).length,
-          // 已挂 fiber 数（= 活跃连接数）：per-agent 下正常应等于 mounted；per-workspace 下
-          // 一个工作区一条，所以会小于 mounted。
-          live: agentScope()?.mounter?.liveCount() ?? 0,
-          connections: agentScope()?.mounter?.processCount?.() ?? 0,
-          agents: records,
-        })
-      },
-    },
-    {
-      kind: 'exact',
       path: '/api/dsh-codegraph/reprobe',
       handler: async (req, res) => {
         // guard 已经把住 loopback + POST；重探会真的起一个子进程（<command> --version），
@@ -4727,93 +3370,7 @@ function makeRoutes(
   ]
 }
 
-/** 不落盘的快照：读盘上真实内容，回答「现在是什么状态」（不推测下次写入的结果）。 */
-function snapshotMcpStatus(command: string, rt: RuntimeSync | undefined, patchFile: string): McpSyncStatus {
-  const current = rt?.current ?? { defaultPath: process.cwd(), manage: true, announce: true, usage: true, follow: true, mcpScope: DEFAULT_MCP_SCOPE }
-  const text = existsSync(patchFile) ? readFileSync(patchFile, 'utf8') : ''
-  const lines = text.split('\n')
-  // P0：per-agent 生效时盘上就是「已挂起」，快照必须报同一件事，否则卡片会显示
-  // 「已在托管」而实际服务器没挂（诊断包也会给出错误的下一步）。
-  const perAgent = rt?.scopeDecision?.mode === 'per-agent'
-  const perWorkspace = rt?.scopeDecision?.mode === 'per-workspace'
-  const perBridge = rt?.scopeDecision?.mode === 'bridge'
-  const status = syncManagedMcpRow(lines, {
-    serverName: MCP_SERVER_NAME,
-    command,
-    targetCwd: effectiveProjectPath(rt),
-    manageEnabled: current.manage,
-    suspendGlobal: perAgent || perWorkspace || perBridge,
-    dryRun: true,
-  }).status
-  // 空态自证：托管行为空时 note 要说清「为什么空 / 下一步」（见 withEmptyStateNote）。
-  return withEmptyStateNote(status, { perAgent, perWorkspace, perBridge, manageEnabled: current.manage, lines })
-}
-
-/**
- * 空态自证：托管行为空时，把「为什么空 / 下一步」写进 `note`（2026-10-24）。
- *
- * 为什么要这一层：`syncManagedMcpRow` 的 note 答的是「文件里是什么」（未索引 / 联动关闭 /
- * 区块解析失败…），而托管行为空的两种**已知空态**还会被读成「这插件坏了」：
- *
- *   1. 本插件托管区块渲染出来是空占位 `- insert: []`（没有可写的真行）：默认项目没有索引，
- *      写不出真行。空占位是**合法状态**、不是坏文件（见 `renderBlockBody`），卡片上那句
- *      「未托管」要配上「下一步点哪个按钮」才可执行；
- *   2. per-agent 生效：全局托管行被挂起（自有区块直接撤销 / MCP 卡片里的行 `disabled: true`），
- *      工具是按 agent 挂的——「没有托管行」**不等于**没有工具，这句得由状态面自己说清，
- *      否则用户会照着「未托管」去修一条本来就不该存在的行。
- *
- * 不写 note 的三种情况（都是有意的，别按「能补就补」改回去）：
- *
- *   - `mode` 不是 `none`：真有行在托管，卡片上的 cwd / disabled 已经把状态说全了，
- *     这里再补一句就是每次刷新都重复一遍的噪声；
- *   - 联动关闭 / 区块解析失败：同步侧那句是**具体诊断**，盖掉会让卡片给出错误的下一步
- *     （例如把一个坏区块解释成「去设默认项目」）；
- *   - 已索引却还空着：那不是「没有已索引的默认项目」，同步侧那句「下次同步会写入」才是实话。
- */
-export function withEmptyStateNote(
-  status: McpSyncStatus,
-  input: { perAgent: boolean; perWorkspace?: boolean; perBridge?: boolean; manageEnabled: boolean; lines: readonly string[] },
-): McpSyncStatus {
-  if (status.mode !== 'none') return status
-  if (!input.manageEnabled) return status
-  const lines = [...input.lines]
-  const ownRange = findBlock(lines, 'dsh-codegraph mcp managed', 'end dsh-codegraph mcp managed')
-  const ownParsed = ownRange === null ? undefined : parseBlockRows(lines, ownRange)
-  // 区块体读不动（YAML 解析失败 / 不是数组）：那是**坏区块**，同步侧已经点名叫人修，别盖掉。
-  if (ownParsed?.error !== undefined) return status
-  if (input.perAgent) {
-    return { ...status, note: 'per-agent 模式生效中，托管行已挂起（工具按 agent 挂载）' }
-  }
-  if (input.perWorkspace === true) {
-    return { ...status, note: 'per-workspace 模式生效中，托管行已挂起（同一工作区的会话与子代理共享一个 MCP 连接）' }
-  }
-  if (input.perBridge === true) {
-    return { ...status, note: 'bridge 模式生效中，托管行已挂起（工具由单例 MCP 桥接统一提供，调用必须显式传绝对 projectPath）' }
-  }
-  if (ownParsed !== undefined && ownParsed.rows.length === 0 && !status.indexed) {
-    return { ...status, note: '没有已索引的默认项目，托管行为空——把当前项目设为默认项目后会自动写入' }
-  }
-  return status
-}
-
-/**
- * 「这个会话到底有没有 codegraph 工具」的**如实回答**（CG69 现场 / 披露面收口）。
- *
- * 为什么要单独一件：托管行的状态（`McpSyncStatus`）只回答「文件里有什么」，而用户 /
- * 模型关心的是「我有没有 `mcp__codegraph__*`」。两者会合法地分叉——最典型的就是
- * CG69 事故：per-agent 模式下托管行是**空占位**（`- insert: []`），于是快照如实报
- * `mode=none`，卡片却仍可能显示成「已托管」，而工具表里一个 `mcp__codegraph__*` 都没有。
- * 「文件里有行」≠「工具注册上了」，这一句必须由状态接口自己说清，不能让用户从两份
- * 各自正确的字段里去推。
- *
- * 判据刻意保守（只说**确定**的结论）：
- *   - managed：行不存在 / 被停用（`disabled: true`）→ 确定 0 个工具；
- *   - per-agent：工具是**按 agent** 挂的，所以只报「当前挂了几份 + 没有索引的会话
- *     按设计没有」；挂载数为 0 时给下一步，而不是说「已托管」。
- *
- * 工具数按本机实测写死 1（codegraph 1.6.0 的 `tools/list` 只有 `codegraph_explore`）；
- * 真变多时这个数字要跟着改——它是**对外承诺**，不是估算。
- */
+/** 「这个会话能拿到几个 codegraph 工具」的如实回答（bridge-only）。 */
 export interface McpToolState {
   /** 一个会话能拿到的 `mcp__codegraph__*` 工具数。 */
   tools: number
@@ -4823,95 +3380,75 @@ export interface McpToolState {
   nextStep?: string
 }
 
-export function describeMcpToolState(input: {
-  status: McpSyncStatus
-  /** **生效**的挂载模式（`scopeDecision.mode`，不是用户想要的那个）。 */
-  mode: McpScopeMode
-  /** per-agent 已挂载的 agent 数。 */
-  mounts: number
-  /** per-workspace 模式下的活跃连接数（每个索引根一个）。 */
-  connections?: number
-  /** bridge 模式的状态；非 bridge 模式可省略。 */
+export interface DescribeMcpToolStateInput {
+  /** bridge 状态快照（state / registeredTools / error）。 */
   bridge?: BridgeStatus
-}): McpToolState {
-  const { status, mode, mounts, connections, bridge } = input
-  if (mode === 'bridge') {
-    const registered = bridge?.registeredTools ?? 0
-    const bridgeState = bridge?.state ?? 'missing'
+  /** 旧托管行迁移阻断原因（external-row / parse-error / write-error）。 */
+  blockedReason?: string
+  /** bridge 总开关（settings: mcpIntegration）。 */
+  mcpIntegration?: boolean
+  /** 插件总开关（config: enabled）。 */
+  enabled?: boolean
+}
+
+export function describeMcpToolState(input: DescribeMcpToolStateInput): McpToolState {
+  const { bridge, blockedReason, mcpIntegration, enabled } = input
+  if (enabled === false) {
+    return {
+      tools: 0,
+      reason: '插件已停用（enabled=false），不会注册 mcp__codegraph__* 工具',
+      nextStep: '在插件配置中启用插件后重新加载宿主',
+    }
+  }
+  if (mcpIntegration === false) {
+    return {
+      tools: 0,
+      reason: 'MCP 桥接已在设置中关闭（mcpIntegration=false），不会注册 root 代理工具',
+      nextStep: '在卡片中开启 MCP 集成并保存设置',
+    }
+  }
+  if (blockedReason !== undefined && blockedReason.trim() !== '') {
+    return {
+      tools: 0,
+      reason: 'MCP 桥接被旧配置迁移阻断：' + blockedReason,
+      nextStep: '按阻断原因处理补丁文件（区块外的手工 codegraph 行需移入 dsh-mcp 区块或删除；解析/写入失败先修复文件），然后重新保存设置以重试',
+    }
+  }
+  const state = bridge?.state ?? 'stopped'
+  const registered = bridge?.registeredTools ?? 0
+  const detail = bridge?.error === undefined || bridge.error === '' ? '' : '：' + bridge.error
+  if (state === 'ready') {
     if (registered > 0) {
-      const pending = bridgeState === 'ready' ? '' : `（上游状态 ${bridgeState}，调用会排队到恢复）`
       return {
         tools: registered,
-        reason: `bridge 生效中：所有会话与子代理共享 1 条上游 MCP 连接，已注册 ${registered} 个稳定代理工具${pending}；每次调用必须显式传绝对 projectPath`,
-      }
-    }
-    const detail = bridge?.error === undefined ? '' : `：${bridge.error}`
-    if (bridgeState === 'starting' || bridgeState === 'restarting') {
-      return {
-        tools: 0,
-        reason: 'bridge 模式正在启动上游 MCP 连接，root 代理工具尚未注册'
-          + '；调用方会在这段时间里看到没有工具，稍后再刷新一次',
-        nextStep: '稍后刷新状态；若长时间不恢复，检查宿主日志',
+        reason: `MCP bridge 已就绪：所有会话与子代理共享 1 条上游 MCP 连接，已注册 ${registered} 个稳定 root 代理工具；每次调用必须显式传绝对 projectPath`,
       }
     }
     return {
       tools: 0,
-      reason: `bridge 生效中，但上游 MCP 连接未就绪（state=${bridgeState}）${detail}`,
-      nextStep: '检查宿主日志中的 bridge 启动错误；修好后切回 managed 再切回 bridge（第一阶段暂不自动重试）',
+      reason: 'MCP bridge 已就绪，但上游没有暴露任何代理工具，mcp__codegraph__* 尚未注册',
+      nextStep: '检查 codegraph CLI 与上游 MCP 服务器日志',
     }
   }
-  if (mode === 'per-workspace') {
-    if (mounts > 0) {
-      return {
-        tools: 1,
-        reason: `per-workspace 生效中：${mounts} 个会话共享 ${Math.max(connections ?? 1, 1)} 个按索引根挂载的 MCP 连接（同一工作区的会话与子代理复用；没有 .codegraph/ 索引的会话按设计不挂）`,
-      }
-    }
+  if (state === 'starting' || state === 'restarting' || state === 'stopping') {
+    const verb = state === 'starting' ? '启动' : state === 'restarting' ? '重启' : '停止'
     return {
       tools: 0,
-      reason: 'per-workspace 生效中，但当前没有任何会话挂上按工作区共享的 MCP 连接（还没有已索引的会话，或会话尚未创建）'
-        + '；刚切换模式时补挂是异步的，稍后再刷新一次',
-      nextStep: '在已索引的项目里开一个会话；或在该项目上点「设为默认项目」再开新会话',
+      reason: `MCP bridge 正在${verb}上游 MCP 连接（state=${state}），root 代理工具暂不可用`,
+      nextStep: '稍后刷新状态；若长时间不恢复，检查宿主日志',
     }
   }
-  if (mode === 'per-agent') {
-    if (mounts > 0) {
-      return {
-        tools: 1,
-        reason: `per-agent 生效中：已为 ${mounts} 个会话各挂一个 MCP 进程（没有 .codegraph/ 索引的会话按设计不挂）`,
-      }
-    }
+  if (state === 'failed') {
     return {
       tools: 0,
-      reason: 'per-agent 生效中，但当前没有任何会话挂上 MCP 进程（还没有已索引的会话，或会话尚未创建）'
-        + '；刚切换模式时补挂是异步的，稍后再刷新一次',
-      nextStep: '在已索引的项目里开一个会话；或在该项目上点「设为默认项目」再开新会话',
+      reason: `MCP bridge 启动或重启上游失败（state=failed）${detail}`,
+      nextStep: '检查宿主日志中的 bridge 错误；修复后重新保存设置或重载插件以重试启动',
     }
   }
-  if (status.disabled === true) {
-    return {
-      tools: 0,
-      reason: `托管行处于停用状态（disabled: true），MCP 服务器不会被加载${status.note === undefined ? '' : '：' + status.note}`,
-      nextStep: '在卡片上切回 managed（或重新启用该行）后工具才会注册',
-    }
-  }
-  if (status.mode === 'none') {
-    return {
-      tools: 0,
-      reason: `没有已启用的托管行，mcp__codegraph__* 不会注册${status.note === undefined ? '' : '：' + status.note}`,
-      nextStep: status.indexed
-        ? '把当前项目设为默认项目（卡片上的一键操作），或在该项目里新开一个已索引的会话'
-        : '先把一个项目设为默认项目（需已有 .codegraph/ 索引），托管行才会写出来',
-    }
-  }
-  // 行在、但**生效路径**未索引时，工具确实可用，服务的却是行里那个 cwd（同步不会把
-  // 好 cwd 改写成未索引目录）。两个字段各自正确，并排读容易误读，所以这里把话说全。
-  const scopeNote = status.indexed
-    ? ''
-    : `；注意：生效路径没有可用索引，这行仍指向 ${status.cwd ?? '原来的 cwd'}（工具可用，但服务的是那个项目）`
   return {
-    tools: 1,
-    reason: `托管行已启用（${status.mode}${status.cwd === undefined ? '' : '，cwd=' + status.cwd}），mcp__codegraph__codegraph_explore 可用${scopeNote}`,
+    tools: 0,
+    reason: `MCP bridge 未启动（state=${state}）`,
+    nextStep: '在卡片中开启 MCP 集成并保存设置，或重载插件',
   }
 }
 
@@ -4969,16 +3506,8 @@ const plugin = definePlugin<Config>({
     // `{ get() }` 而不是值本身。先还原成纯数据，后续所有读取按普通值处理。
     const config = plainConfig((rawConfig ?? {}) as Config)
     if (config?.enabled === false) {
-      // CG14：关闭插件时也要撤销托管行——卡片随路由一起消失后就再也没有撤销入口，
-      // 用户只能手改 cordis.patch.yml。manageEnabled:false 的同步只删本插件区块里的行
-      // （dsh-mcp 区块里的行是用户自己的，不碰）。失败已在 syncMcpRowOnDisk 内显式报错。
-      const { changed, status } = syncMcpRowOnDisk({
-        serverName: MCP_SERVER_NAME,
-        command: resolveCliConfig(config).command,
-        targetCwd: process.cwd(),
-        manageEnabled: false,
-      }, patchPath(ctx))
-      if (changed) console.log('[dsh-codegraph] disabled: 已撤销托管行 — ' + (status.note ?? ''))
+      // enabled=false 不注册路由、不发布提示、不迁移也不写 profile。
+      console.log('[dsh-codegraph] disabled: 插件已停用（不注册路由 / 不发布提示 / 不迁移 / 不写 profile）')
       return
     }
     const cli = resolveCliConfig(config)
@@ -4986,9 +3515,10 @@ const plugin = definePlugin<Config>({
     // 安装级默认值；settings 里存过同名键时以 settings 为准（见 resolveStored）。
     const announceDefault = config?.announceToAgent !== false
     const usageDefault = config?.usageGuidance !== false
-    const manageEnabled = config?.mcpIntegration !== false
-    const followDefault = config?.followSession !== false
-    const mcpScopeDefault = normalizeMcpScope(config?.mcpScope, DEFAULT_MCP_SCOPE)
+    const mcpIntegrationDefault = config?.mcpIntegration !== false
+    const defaultPathDefault = config?.defaultPath?.trim() || process.cwd()
+    // 阶段 2：自动 init / 过期重建安装级开关（默认开；false 时自动维护完全不写盘）。
+    const autoIndex = config?.autoIndex !== false
 
     /**
      * 本实例的生效设置（CG25）：不再是模块级单例。路由 / 快照经下面的访问口读取
@@ -4998,15 +3528,6 @@ const plugin = definePlugin<Config>({
     let runtimeRef: RuntimeSync | undefined
     const getRuntime = (): RuntimeSync | undefined => runtimeRef
     /**
-     * CG69：最近一次 sync 用的 settings 快照。
-     *
-     * agent 服务迟到时要**用同一份设置**重跑一次 sync（只让「事件面可用」这一项变），
-     * 否则重跑会退回安装级默认值——那等于把用户在卡片里调过的 defaultPath / 开关
-     * 一次性抹掉。两条 sync 实现（settings 分支与 config 兜底）都会在入口写它。
-     */
-    let lastStored: Record<string, unknown> | undefined
-
-    /**
      * 采纳率收集器（ROADMAP P1）：每实例一份，挂在 ctx 上订阅 session/event。
      *
      * 订阅用 `ctx.on`（不是 `inject`）：`session/event` 是宿主的事件，随 ctx 的
@@ -5014,7 +3535,7 @@ const plugin = definePlugin<Config>({
      * 事件从会话一开始就流，而路由可能直到用户打开卡片才被访问。
      */
     /**
-     * 项目登记表（P2）：创建后立刻用活跃会话 seed 一次，之后由 /follow、/status、
+ * 项目登记表（P2）：创建后立刻用活跃会话 seed 一次，之后由 /status、
      * /projects 持续补充。seed 用 `sessions.list()`（宿主公开服务，见 registry 注释
      * 里为什么不用 ~/.dsh/sessions 的内部格式）。
      */
@@ -5064,124 +3585,6 @@ const plugin = definePlugin<Config>({
         + (error instanceof Error ? error.message : String(error)))
     }
 
-    /* ---- P0：per-agent scoped MCP 挂载 ---- *
-     * 决策逻辑全在 ./scope.ts（纯函数，可单测）；这里只做三件事：
-     *   1. 探测宿主有没有 agent 事件面；
-     *   2. 把 agent/created、agent/disposed 接到挂载器上；
-     *   3. 模式切换时做互斥（per-agent 生效 → 挂起全局行；切回 managed → 恢复）。
-     *
-     * 为什么**不**在插件定义里声明 `inject: ['agents']`：本包 `inject: []` 是刻意的
-     * （插件在 agent 服务缺席的宿主里也要能挂），声明上去会把「宿主没有 agents」变成
-     * 「整插件不加载」。所以用 `ctx.get('agents')` 探测、再用一节 `ctx.inject(['agents'])`
-     * 兜住服务迟到（CG69）；两者都拿不到就只是不启用 per-agent。
-     */
-    let mounter: AgentMounter | undefined
-    /**
-     * 当前生效的「常驻上限」输入值（`ResolvedSettings.maxMcpProcesses` 的镜像）。
-     *
-     * 为什么不用 apply 期的 `config`：设置是 volatile 的，改完不重挂插件，而 `config`
-     * 是挂载时的快照。这里由 `resolved` / `sync` 每次解析后写入，`maxMounts` 闭包现读。
-     */
-    let maxMcpProcessesNow: number | undefined = config.maxMcpProcesses
-    /** 空闲回收分钟数的镜像：与 `maxMcpProcessesNow` 同源，每次解析后刷新。 */
-    let idleRecycleNow: number = typeof config.idleRecycleMinutes === 'number'
-      ? config.idleRecycleMinutes
-      : IDLE_RECYCLE_DEFAULT_MINUTES
-    const getMounter = (): AgentMounter | undefined => mounter
-
-    /**
-     * 空闲回收的两个状态表（按 agent id）：
-     * - idleSince：最近一次进入空闲（agent 停止工作）的时刻；running 时清掉，不计时；
-     * - idleReclaimed：因空闲被释放过挂载的 agent，下一次唤醒时自动重挂。
-     */
-    const idleSince = new Map<string, number>()
-    const idleReclaimed = new Set<string>()
-
-    /** 读活的 agent；拿不到（服务缺席 / 已 dispose）返回 undefined，不抛。 */
-    const readHostAgent = (sessionId: string): AgentLike | undefined => {
-      if (sessionId === '') return undefined
-      try {
-        const service = (ctx as unknown as { get?(name: string): unknown }).get?.('agents') as
-          { get?: (id: string) => unknown } | undefined
-        const agent = service?.get?.(sessionId)
-        return agent !== null && typeof agent === 'object' ? agent as AgentLike : undefined
-      } catch {
-        return undefined
-      }
-    }
-
-    /**
-     * 每次真正调用 mounter.attach 后记一次基准：工作中的 agent 没有空闲起点；
-     * 空闲中的 agent 从挂载这一刻起算（不能用很久以前的历史 idle 时刻，否则刚挂上
-     * 就会被回收）。同时清掉旧的「已被空闲回收」标记。
-     */
-    const noteMountClock = (agent: AgentLike): void => {
-      const id = agentIdOf(agent)
-      if (id === undefined) return
-      idleReclaimed.delete(id)
-      if (isAgentWorking(agent)) idleSince.delete(id)
-      else idleSince.set(id, Date.now())
-    }
-
-    /**
-     * 被空闲回收过的会话被唤醒时，按当时的规则重挂。
-     * 不只依赖 user/message：后台子任务返回、自动续跑等唤醒只有 agent/status 会变 running；
-     * 这两种入口都会进来，标记保证只触发一次。
-     */
-    const requestIdleReattach = (sessionId: string, agent: AgentLike | undefined, trigger: string): void => {
-      if (sessionId === '' || !idleReclaimed.has(sessionId)) return
-      // bridge 不按 agent 挂 MCP（root 代理工具是全局的）：这时绝不能走 mounter.attach。
-      if (runtimeRef?.scopeDecision?.mode === 'bridge') return
-      const target = agent ?? readHostAgent(sessionId)
-      if (target === undefined) return
-      idleReclaimed.delete(sessionId)
-      whenEnvReady(ctx as unknown as EnvGateContext, () => {
-        const mounter = getMounter()
-        if (mounter === undefined) return
-        mounter.attach(target, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
-        noteMountClock(target)
-        console.log('[dsh-codegraph] 空闲回收后重新挂载（' + trigger + '）：' + sessionId)
-      })
-    }
-
-    /**
-     * 读 agent 服务；拿不到（含「提供者还没 ACTIVE」）一律返回 undefined，不抛。
-     *
-     * CG69：`ctx.get(name)` 是 **strict** 的——只认提供者 fiber 已 ACTIVE（cordis 4 的
-     * `_getImpl`：`strict && impl.fiber.state !== 2` 时返回 undefined）。而 loader 用
-     * `Promise.all` **并发**创建全部 entry、行序不构成加载顺序，所以 apply 期这一次抽样
-     * 完全可能落在「agents 已 provide、但提供者仍是 LOADING」的窗口里。把它当成
-     * 「宿主没有 agent 事件面」是错的：`resolveScopeMode` 会据此把 per-agent 静默退回
-     * managed，而 managed 的托管行在没有已索引默认项目时是空的（`insert: []`）→
-     * `mcp__codegraph__*` 一个工具都不注册（真机事故，见 DEFECTS CG69）。
-     *
-     * 所以这个函数只回答「**此刻**能不能用」，答案由下面的 `ctx.inject(['agents'])`
-     * 在服务迟到时更新并补挂。
-     */
-    const readAgentSurface = (from?: unknown): { list?: () => AgentLike[] } | undefined => {
-      const context = (from ?? ctx) as { get?(name: string): unknown }
-      try {
-        const agents = context.get?.('agents') as { list?: () => AgentLike[] } | undefined
-        return agents !== undefined && typeof agents.list === 'function' ? agents : undefined
-      } catch {
-        /* 拿不到服务（形状不符 / 宿主没有它）：按不可用处理 */
-        return undefined
-      }
-    }
-    let agentEventsAvailable = readAgentSurface() !== undefined
-
-    const readToolsService = (): ToolRegistryLike | undefined => {
-      const context = ctx as unknown as { get?(name: string): unknown }
-      try {
-        const service = context.get?.('tools') as Partial<ToolRegistryLike> | undefined
-        return service !== undefined && typeof service.getAll === 'function'
-          ? service as ToolRegistryLike
-          : undefined
-      } catch {
-        return undefined
-      }
-    }
-
     /** bridge 需要读私有 scope（getAll）并向 root scope 注册稳定代理（register）。 */
     const readBridgeToolsService = (): BridgeToolRegistry | undefined => {
       const context = ctx as unknown as { get?(name: string): unknown }
@@ -5198,7 +3601,7 @@ const plugin = definePlugin<Config>({
     }
 
     /**
-     * 可选依赖载入器（per-agent / per-workspace / bridge 共用）。
+ * 可选依赖载入器（bridge 上游连接用）。
      *
      * **必须是宿主那一份**（不是「随便一份」）：`dsh-mcp-client` 的 serverName 占用、
      * 工具注册、scope 判定都经 `dsh-scope` 的 `kScope`，而那是**模块内局部 Symbol**。
@@ -5221,7 +3624,7 @@ const plugin = definePlugin<Config>({
           })
           return loaded.module
         } catch (error) {
-          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-mcp-client 失败（per-agent / per-workspace / bridge 的 MCP 挂载不可用）：'
+          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-mcp-client 失败（MCP bridge 不可用）：'
             + (error instanceof Error ? error.message : String(error)))
           return undefined
         }
@@ -5240,48 +3643,77 @@ const plugin = definePlugin<Config>({
           })
           return loaded.module
         } catch (error) {
-          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-scope 失败（per-workspace / bridge 不可用）：'
+          console.warn('[dsh-codegraph] 载入 @deepseek-ai/dsh-scope 失败（MCP bridge 不可用）：'
             + (error instanceof Error ? error.message : String(error)))
           return undefined
         }
       }
     })()
 
-    const mounterDeps: AgentMounterDeps = {
-      // 可选依赖：宿主没装 dsh-mcp-client 时 undefined（走 managed 的宿主本来也就没有它）。
-      loadClient: loadHostMcpClient,
-      serverName: MCP_SERVER_NAME,
-      command,
-      cliAvailable: () => cliProbeState.available,
-      resolveRoot: resolveIndexedRoot,
-      isIndexed: (cwd) => indexState(cwd) === 'indexed',
-      // volatile：每次挂载现读当前设置，改完不用重挂插件就生效。
-      maxMounts: () => effectiveMaxMcpProcesses(maxMcpProcessesNow),
-      logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
+
+    /**
+     * 单例 MCP 桥接层（唯一模式）：一条没有默认项目的上游 + root scope 稳定代理工具。
+     * 上游使用临时中性 cwd，不从会话 / 工作区推断 projectPath；每次调用必须显式传绝对
+     * projectPath。旧托管行由 managed-mcp-migrate 迁移清理，bridge 不再写 profile 行。
+     */
+    // beforeCall 需要延迟取协调器：创建 bridge 时协调器还没构造，而协调器又要复用
+    // withBridgeMaintenance（依赖 bridgeService）。闭包在首次调用时读取已赋值的变量。
+    let indexMaintenance: IndexMaintenance | undefined
+    // 阶段 3：checkout HEAD watcher 与 worktree/cleanup 生命周期只在 bridge 生效时装配；
+    // 离开 bridge / 卸载时 dispose 并置空，避免影响其它模式。
+    let checkoutWatcher: CheckoutWatcher | undefined
+    let worktreeLifecycle: WorktreeLifecycle | undefined
+    let cleanupSubscriptionDispose: (() => void) | undefined
+    let activateBridgeLifecycle: () => void = () => {}
+    let deactivateBridgeLifecycle: () => void = () => {}
+    let watchIndexedRoot: (candidate: string) => void = () => {}
+    /** 旧托管行迁移摘要（/default-path、/diagnose 读）与迁移阻断原因。 */
+    let migration: MigrationSummary | undefined
+    let blockedReason: string | undefined
+    let migrationSettled = false
+    /** refreshGuidance 的延迟引用：bridge / 协调器 / 路由可能早于它构造。 */
+    let refreshGuidanceNow: () => void = () => {}
+    let refreshBridge: () => Promise<void> = async () => {}
+    /** env 等待的取消 / 过期代数：新设置到达时递增并取消旧等待，防止过期 start。 */
+    let refreshGeneration = 0
+    let cancelEnvWait: (() => void) | undefined
+    let cancelToolsWait: (() => void) | undefined
+    let scheduledRefresh: Promise<void> | undefined
+    let scheduledRefreshKey: string | undefined
+    let initialMigrationSettled = false
+    let resolveInitialMigration: (() => void) | undefined
+    const initialMigrationReady = new Promise<void>((resolve) => { resolveInitialMigration = resolve })
+    const settleInitialMigration = (): void => {
+      if (initialMigrationSettled) return
+      initialMigrationSettled = true
+      resolveInitialMigration?.()
+    }
+    const currentResolvedSettings = (): ResolvedSettings => runtimeRef?.current ?? {
+      enabled: true,
+      defaultPath: defaultPathDefault,
+      mcpIntegration: mcpIntegrationDefault,
+      announce: announceDefault,
+      usage: usageDefault,
     }
 
-    const perAgentMounter = createAgentMounter(mounterDeps)
-    /**
-     * 按工作区共享的挂载器。依赖 `@deepseek-ai/dsh-scope` 的 createScope 建立私有 scope；
-     * 与 mcp-client 一样用变量式 import，让未装可选依赖的宿主仍能加载本插件（共享模式不可用
-     * 时会给出挂载失败原因，不会影响 managed / per-agent）。
-     */
-    const workspaceMounter = createWorkspaceMounter({
-      ...mounterDeps,
-      maxMounts: () => sharedMaxMcpProcesses(maxMcpProcessesNow),
-      hostContext: ctx,
-      loadScope: loadHostScope,
-      getTools: readToolsService,
-    })
-    mounter = combineMounters(perAgentMounter, workspaceMounter)
+    /** 是否允许 worktree 清理订阅 / bridge 生命周期（enabled + mcpIntegration，且未被迁移阻断）。 */
+    const bridgeLifecycleGate = (): boolean => {
+      const current = currentResolvedSettings()
+      return blockedReason === undefined && bridgeLifecycleAllowed({
+        enabled: current.enabled,
+        mcpIntegration: current.mcpIntegration,
+      })
+    }
+    /** 是否允许 checkout HEAD watcher 与 HEAD 自动 index/sync（额外要求 autoIndex）；不控制 worktree removed 的残留索引清理。 */
+    const watcherGate = (): boolean => {
+      const current = currentResolvedSettings()
+      return blockedReason === undefined && checkoutWatcherAllowed({
+        enabled: current.enabled,
+        mcpIntegration: current.mcpIntegration,
+        autoIndex,
+      })
+    }
 
-    /**
-     * 单例 MCP 桥接层（phase 1 的 opt-in 模式）。
-     *
-     * 它与三个旧模式互斥：生效模式为 bridge 时全局托管行挂起，per-agent/per-workspace 的
-     * agent 挂载被回收；切换离开 bridge 时停止连接并注销 root 代理工具。bridge 的上游
-     * 使用临时中性 cwd（没有默认项目），所以不会从会话 / 工作区推断 projectPath。
-     */
     const bridgeService = createBridge({
       hostContext: ctx,
       loadClient: loadHostMcpClient,
@@ -5298,100 +3730,375 @@ const plugin = definePlugin<Config>({
             + (error instanceof Error ? error.message : String(error)))
         }
       },
+      onStateChange: () => { refreshGuidanceNow() },
+      beforeCall: async ({ projectPath }) => {
+        // 阶段 3：pending 的 worktree 清理路径及其子路径快速失败，不重新打开该项目 DB。
+        if (worktreeLifecycle !== undefined) worktreeLifecycle.assertNotPending(projectPath)
+        if (indexMaintenance === undefined) return
+        const indexedRoot = await indexMaintenance.ensureReady(projectPath)
+        // ensureReady 可能 await 较久；期间若有清理 scheduled，同样必须在进入上游前拦住。
+        if (worktreeLifecycle !== undefined) worktreeLifecycle.assertNotPending(projectPath)
+        if (
+          indexedRoot !== undefined
+          && watcherGate()
+          && checkoutWatcher !== undefined
+          && worktreeLifecycle?.isPendingPath(indexedRoot) !== true
+          && resolveCheckoutGitDirs(indexedRoot) !== undefined
+        ) {
+          checkoutWatcher.watch(indexedRoot)
+        }
+      },
       logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
     })
 
     /**
-     * agent 事件接线。刻意**不 await**挂载：agent/created 是 serial 派发
-     * （`dsh-agent:545` 走 `ctx.serial`），在这里等一次 spawn+握手会拖慢会话创建，而
-     * codegraph 是可选能力。挂载失败只记日志（见 createAgentMounter 的注释）。
+     * 桥接维护窗口（阶段 2）：自动 init/rebuild 与手动 /init /index /sync /uninit 共用。
+     * bridge 生效时上游持有 writer lock，窗口负责暂停新 MCP 调用、关闭上游、跑完再重开；
+     * starting / restarting 时 runMaintenance 会排在生命周期队列后面，failed / stopped
+     * 没有可释放的上游（也没有 writer lock），直接跑 CLI 即可。
      */
-    try {
-      const on = (ctx as unknown as { on(name: string, listener: (...args: unknown[]) => unknown): unknown }).on
-      on.call(ctx, 'agent/created', (...args: unknown[]) => {
-        const agent = (args[0] as { agent?: AgentLike } | undefined)?.agent
-        if (agent === undefined) return
-        // CG50：挂载模式必须用**生效**的裁决（scopeDecision.mode），不是用户想要的
-        // （current.mcpScope）。两者不等时 resolveScopeMode 已经明确退回 managed 并给出
-        // 原因，此时再按 wanted 挂载，等于把「已退回」那句话当没说：
-        //   - mcpIntegration:false → 裁决是「两种模式都不挂」，实际却照挂；
-        //   - 区块外手工行 → 裁决是「插件无权顶掉用户的显式配置」，实际与手工行并存，
-        //     没有索引的 agent 照样会继承到全局那行的项目上下文（正是 P0 要消除的漂移）。
-        // 裁决未落地时回落 managed（保守：不挂载）。apply 里的兜底 effect 是同步跑的，
-        // 所以实际路径上裁决总是先于 agent/created 存在。
-        const mounter = getMounter()
-        if (mounter === undefined) return
-        // bridge 的 root 代理工具对所有 agent 可见，不需要（也不允许）再按 agent 挂一份。
-        if ((runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE) === 'bridge') return
-        // env 的同步预注入必须先于 per-agent 子进程 spawn（射程与实测边界见 env-gate.ts）。
-        whenEnvReady(ctx as unknown as EnvGateContext, () => {
-          const mode = runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE
-          if (mode === 'bridge') return
-          mounter.attach(agent, mode)
-          noteMountClock(agent)
-        })
-      })
-      on.call(ctx, 'agent/disposed', (...args: unknown[]) => {
-        const agent = (args[0] as { agent?: AgentLike } | undefined)?.agent
-        if (agent === undefined) return
-        getMounter()?.detach(agent)
-        const id = agentIdOf(agent)
-        if (id !== undefined) {
-          idleSince.delete(id)
-          idleReclaimed.delete(id)
-        }
-      })
-      // 工作态：running 不回收，只有 idle 才开始计时；running 同时可能意味着被回收的
-      // 会话被后台子任务/自动续跑唤醒（不只用户消息），在这里补重挂。
+    const withBridgeMaintenance = async <T>(work: () => Promise<T>): Promise<T> => {
+      const bridge = runtimeRef?.bridge ?? bridgeService
+      if (bridge === undefined) return work()
+      const state = bridge.status().state
+      if (state === 'failed' || state === 'stopped') return work()
+      return bridge.runMaintenance(work)
+    }
+
+    const runMaintenanceStatus = async (root: string): Promise<unknown> => {
+      const output = await runCodegraph(command, ['status', '--json', '--', root], root, cli.cliTimeoutMs)
       try {
-        on.call(ctx, 'agent/status', (...args: unknown[]) => {
-          const payload = args[0] as { agent?: AgentLike; status?: unknown } | undefined
-          const agent = payload?.agent
-          if (agent === undefined) return
-          const id = agentIdOf(agent)
-          if (id === undefined) return
-          const working = typeof payload?.status === 'string'
-            ? payload.status === 'running'
-            : isAgentWorking(agent)
-          if (working) {
-            idleSince.delete(id)
-            requestIdleReattach(id, agent, 'agent/status=running')
-          } else {
-            idleSince.set(id, Date.now())
-          }
-        })
+        return JSON.parse(output) as unknown
       } catch (error) {
-        console.warn('[dsh-codegraph] 订阅 agent/status 失败（空闲回收退化为轮询，用户消息仍可重挂）：'
+        throw new Error('codegraph status --json 输出不是合法 JSON：'
           + (error instanceof Error ? error.message : String(error)))
       }
-    } catch (error) {
-      agentEventsAvailable = false
-      console.warn('[dsh-codegraph] agent 事件订阅失败（per-agent 模式不可用，保持 managed）：'
-        + (error instanceof Error ? error.message : String(error)))
+    }
+
+    const maintenanceCoordinator = createIndexMaintenance({
+      autoIndex,
+      locateIndex,
+      resolveIndexedRoot,
+      runStatus: runMaintenanceStatus,
+      runInit: async (root) => {
+        await runCodegraph(command, initArgs(root), root, cli.indexTimeoutMs)
+      },
+      runIndex: async (root) => {
+        // 自动重建绝不带 --force：由 indexArgs(root, false) 把路径放在 -- 之后。
+        await runCodegraph(command, indexArgs(root, false), root, cli.indexTimeoutMs)
+      },
+      runSync: async (root) => {
+        await runCodegraph(command, syncArgs(root), root, cli.indexTimeoutMs)
+      },
+      maintenance: withBridgeMaintenance,
+      // 阶段 3：grace 后及取得维护窗口后复检——watcher 门禁仍开、worktree 不在清理 pending，
+      // 且目标仍是已索引 root（removed 清理掉 .codegraph 后不再对空壳跑 status/index）。
+      canRunHeadMaintenance: (root) => watcherGate()
+        && worktreeLifecycle?.isPendingPath(root) !== true
+        && resolveIndexedRoot(root) !== undefined,
+      // 自动维护的失败 / 冷却 / 进行中变化时，立即刷新 systemPrompt 的 usage 门禁。
+      onStateChange: () => { refreshGuidanceNow() },
+      logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
+    })
+    indexMaintenance = maintenanceCoordinator
+
+    /** 等待宿主 env 预注入就绪；新一代 refresh 可取消旧等待，过期回调不会 start。 */
+    const waitForEnv = (generation: number): Promise<boolean> => new Promise((resolve) => {
+      if (generation !== refreshGeneration) {
+        resolve(false)
+        return
+      }
+      let settled = false
+      const finish = (value: boolean): void => {
+        if (settled) return
+        settled = true
+        if (cancelEnvWait === cancel) cancelEnvWait = undefined
+        resolve(value)
+      }
+      const cancel = (): void => { finish(false) }
+      cancelEnvWait = cancel
+      whenEnvReady(ctx as unknown as EnvGateContext, () => {
+        finish(generation === refreshGeneration)
+      })
+    })
+
+    /**
+     * 等待宿主 tools 服务就绪。bridge 启动时要往 root 注册代理工具、读 root 现有工具；
+     * 插件 apply 与 dsh-tools apply 并发，settings/config 兜底往往先跑一步，直接 start
+     * 会以「宿主 tools 服务不可用」失败且不再重试（真机重启时 bridge 因此永久不启动）。
+     * 服务已就绪立即返回；否则挂一次 ctx.inject(['tools'])，就绪后再继续。
+     */
+    const waitForTools = (generation: number): Promise<boolean> => new Promise((resolve) => {
+      if (generation !== refreshGeneration) {
+        resolve(false)
+        return
+      }
+      if (readBridgeToolsService() !== undefined) {
+        resolve(true)
+        return
+      }
+      console.log('[dsh-codegraph] bridge 等待宿主 tools 服务就绪')
+      let settled = false
+      const finish = (value: boolean): void => {
+        if (settled) return
+        settled = true
+        if (cancelToolsWait === cancel) cancelToolsWait = undefined
+        resolve(value)
+      }
+      const cancel = (): void => { finish(false) }
+      cancelToolsWait = cancel
+      try {
+        const inject = (ctx as unknown as { inject?: (names: string[], callback: () => void) => unknown }).inject
+        if (typeof inject !== 'function') {
+          console.warn('[dsh-codegraph] 宿主不提供 ctx.inject，无法等待 tools 服务；bridge 暂不启动')
+          finish(false)
+          return
+        }
+        inject.call(ctx, ['tools'], () => { finish(generation === refreshGeneration) })
+      } catch (error) {
+        console.warn('[dsh-codegraph] 等待宿主 tools 服务失败：'
+          + (error instanceof Error ? error.message : String(error)))
+        finish(false)
+      }
+    })
+
+    /** 一轮 bridge 收敛：停用检查 → 旧行迁移 → 阻断判断 → mcpIntegration 门禁 → env / tools 等待 → start。 */
+    const runBridgePass = async (generation: number): Promise<void> => {
+      const current = currentResolvedSettings()
+      if (current.enabled === false) {
+        blockedReason = undefined
+        deactivateBridgeLifecycle()
+        try {
+          await bridgeService.stop()
+        } catch (error) {
+          console.warn('[dsh-codegraph] 停用插件时停止 bridge 失败：' + (error instanceof Error ? error.message : String(error)))
+        }
+        migrationSettled = true
+        settleInitialMigration()
+        refreshGuidanceNow()
+        return
+      }
+      const patchFile = patchPath(ctx)
+      const homeLayerFile = join(dshHome(), 'cordis.patch.yml')
+      let summary: MigrationSummary
+      try {
+        const result = await migrateLegacyManagedMcp({
+          patchFile,
+          homeLayerFile,
+          logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
+        })
+        summary = {
+          status: result.status,
+          changed: result.changed,
+          patchFile: result.patchFile,
+          ...(result.homeLayerFile === undefined ? {} : { homeLayerFile: result.homeLayerFile }),
+          files: result.files,
+          ...(result.externalRow === undefined ? {} : { externalRow: result.externalRow }),
+          ...(result.error === undefined ? {} : { error: result.error }),
+          warnings: result.warnings,
+        }
+      } catch (error) {
+        summary = {
+          status: 'write-error',
+          changed: false,
+          patchFile,
+          homeLayerFile,
+          files: [],
+          error: error instanceof Error ? error.message : String(error),
+          warnings: [],
+        }
+      }
+      migration = summary
+      migrationSettled = true
+      settleInitialMigration()
+      // 迁移 await 期间设置又变了：交给后续 pass，别用过期结果启停。
+      if (generation !== refreshGeneration) return
+      if (summary.status === 'external-row' || summary.status === 'parse-error' || summary.status === 'write-error') {
+        blockedReason = migrationBlockedReason(summary)
+        deactivateBridgeLifecycle()
+        try {
+          await bridgeService.stop()
+        } catch (error) {
+          console.warn('[dsh-codegraph] 迁移阻断时停止 bridge 失败：' + (error instanceof Error ? error.message : String(error)))
+        }
+        refreshGuidanceNow()
+        return
+      }
+      blockedReason = undefined
+      // mcpIntegration=false：迁移照常执行（清理旧行），但不启动 bridge、不装配生命周期订阅。
+      if (current.mcpIntegration === false) {
+        deactivateBridgeLifecycle()
+        try {
+          await bridgeService.stop()
+        } catch (error) {
+          console.warn('[dsh-codegraph] 关闭 MCP 集成时停止 bridge 失败：' + (error instanceof Error ? error.message : String(error)))
+        }
+        refreshGuidanceNow()
+        return
+      }
+      // 只有迁移干净（或已迁移）且总开关允许时才装配 watcher / worktree 生命周期。
+      activateBridgeLifecycle()
+      refreshGuidanceNow()
+      const envReady = await waitForEnv(generation)
+      if (!envReady || generation !== refreshGeneration) return
+      const latest = currentResolvedSettings()
+      if (latest.enabled === false || latest.mcpIntegration === false || blockedReason !== undefined) return
+      const toolsReady = await waitForTools(generation)
+      if (!toolsReady || generation !== refreshGeneration) return
+      try {
+        await bridgeService.start()
+        if (generation !== refreshGeneration) {
+          // 启动途中设置又变了：先收掉这次过期启动，后续 pass 会按最新设置收敛。
+          await bridgeService.stop()
+          return
+        }
+        console.log('[dsh-codegraph] MCP bridge 已启动（registeredTools=' + bridgeService.status().registeredTools + '）')
+      } catch (error) {
+        console.warn('[dsh-codegraph] MCP bridge 启动失败：' + (error instanceof Error ? error.message : String(error)))
+      }
+      refreshGuidanceNow()
     }
 
     /**
-     * 子进程生命周期兜底：**插件卸载/重载时不留孤儿进程**。
-     *
-     * 实测（2026-12-06）：热重载十几次之后，系统里挂着一个 1.78GB 的
-     * `codegraph serve --mcp`，父进程早已消失——`dsh-mcp-client` 的 fiber.dispose
-     * 并不总能把它带走。于是分成两道清理：
-     *   ① 启动后 5 秒（避开启动高峰）：只杀**父进程已死**的孤儿，绝不碰活着的会话；
-     *   ② 本插件卸载时：先让正常 dispose 走 1.5 秒，再把**本插件挂载过的项目路径**
-     *      对应的进程收干净。
-     *
-     * 两处都是 fire-and-forget，清理失败只记日志——子进程收尾不该影响插件启动或退出。
+     * 串行、去重的 bridge 收敛入口：设置变化与 config fallback 都走这里。
+     * 同一 (enabled, mcpIntegration) 键的在途 pass 直接复用；键变化时取消旧 env / tools 等待并把
+     * 新 pass 链在后面，确保不会有并发迁移/启停，也不会有过期 env 回调启动 bridge。
+     */
+    refreshBridge = (): Promise<void> => {
+      const current = currentResolvedSettings()
+      const key = (current.enabled === false ? '0' : '1') + ':' + (current.mcpIntegration === false ? '0' : '1')
+      if (scheduledRefresh !== undefined && scheduledRefreshKey === key) return scheduledRefresh
+      const previous = scheduledRefresh
+      refreshGeneration += 1
+      const generation = refreshGeneration
+      cancelEnvWait?.()
+      cancelEnvWait = undefined
+      cancelToolsWait?.()
+      cancelToolsWait = undefined
+      const run = (async (): Promise<void> => {
+        if (previous !== undefined) {
+          try {
+            await previous
+          } catch {
+            /* 上一轮失败不影响下一轮收敛 */
+          }
+        }
+        if (generation !== refreshGeneration) return
+        await runBridgePass(generation)
+      })()
+      scheduledRefresh = run
+      scheduledRefreshKey = key
+      void run.then(() => {
+        if (scheduledRefresh === run) {
+          scheduledRefresh = undefined
+          scheduledRefreshKey = undefined
+        }
+      }, () => {
+        if (scheduledRefresh === run) {
+          scheduledRefresh = undefined
+          scheduledRefreshKey = undefined
+        }
+      })
+      return run
+    }
+
+    /** 给 checkout watcher 的 HEAD 变化回调：只在允许且非 pending 时进入协调器。 */
+    const handleCheckoutHeadChange = async (root: string): Promise<void> => {
+      try {
+        if (!watcherGate()) return
+        if (worktreeLifecycle?.isPendingPath(root) === true) return
+        if (indexMaintenance === undefined) return
+        await indexMaintenance.handleHeadChange(root)
+      } catch {
+        // 失败已由协调器记录日志与最近错误；这里只防止未处理的 rejection。
+      }
+    }
+
+    activateBridgeLifecycle = (): void => {
+      if (checkoutWatcher === undefined) {
+        checkoutWatcher = createCheckoutWatcher({
+          onHeadChange: (root) => { void handleCheckoutHeadChange(root) },
+          // root 消失只回收 watcher（watcher 自己已移除）与协调器内存记录，不删索引/文件。
+          onVanished: (root) => { indexMaintenance?.forget(root) },
+          logger: { warn: (message) => console.warn(message) },
+        })
+      }
+      if (worktreeLifecycle === undefined) {
+        worktreeLifecycle = createWorktreeLifecycle({
+          bridge: bridgeService,
+          unwatchWithin: (path) => { checkoutWatcher?.unwatchWithin(path) },
+          forget: (path) => { indexMaintenance?.forget(path) },
+          isActive: () => bridgeLifecycleGate(),
+          // removed 清理属于 lifecycle 的清理动作，只跟 enabled/mcpIntegration/迁移阻断有关；
+          // autoIndex 只关闭自动 init/rebuild/HEAD 写盘，不能阻止已确认 removed 的残留清理。
+          canAutoWrite: () => bridgeLifecycleGate(),
+          logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
+        })
+      }
+      if (cleanupSubscriptionDispose === undefined) {
+        const on = (ctx as unknown as { on?: (name: string, listener: (...args: unknown[]) => unknown) => unknown }).on
+        if (typeof on === 'function') {
+          try {
+            const dispose = on.call(ctx, 'worktree/cleanup', (...args: unknown[]) => {
+              // DSH 用同步 emit 且不 await 监听器；这里绝不 await 事件，也不阻塞 emit。
+              worktreeLifecycle?.handleEvent(args[0])
+            })
+            cleanupSubscriptionDispose = typeof dispose === 'function' ? dispose as () => void : () => {}
+          } catch (error) {
+            console.warn('[dsh-codegraph] 订阅 worktree/cleanup 失败（worktree 清理生命周期不可用）：'
+              + (error instanceof Error ? error.message : String(error)))
+          }
+        }
+      }
+    }
+
+    deactivateBridgeLifecycle = (): void => {
+      const disposeSubscription = cleanupSubscriptionDispose
+      cleanupSubscriptionDispose = undefined
+      if (disposeSubscription !== undefined) {
+        try {
+          disposeSubscription()
+        } catch { /* 释放失败不阻塞 */ }
+      }
+      const lifecycle = worktreeLifecycle
+      worktreeLifecycle = undefined
+      if (lifecycle !== undefined) {
+        try {
+          lifecycle.dispose()
+        } catch { /* 释放失败不阻塞 */ }
+      }
+      const watcher = checkoutWatcher
+      checkoutWatcher = undefined
+      if (watcher !== undefined) {
+        try {
+          watcher.dispose()
+        } catch { /* 释放失败不阻塞 */ }
+      }
+    }
+
+    watchIndexedRoot = (candidate: string): void => {
+      if (!watcherGate()) return
+      if (checkoutWatcher === undefined) return
+      const root = resolveIndexedRoot(candidate)
+      if (root === undefined) return
+      if (worktreeLifecycle?.isPendingPath(root) === true) return
+      if (resolveCheckoutGitDirs(root) === undefined) return
+      checkoutWatcher.watch(root)
+    }
+
+    // 插件卸载（HMR / 停用）时无论模式切换清理是否跑到，都回收 watcher 与清理订阅。
+    ctx.effect(() => () => {
+      deactivateBridgeLifecycle()
+    }, 'dsh-codegraph: bridge checkout/worktree lifecycle')
+
+    /**
+     * 子进程生命周期兜底：**启动后 5 秒与插件卸载时清理孤儿 MCP 进程**，不让父进程已退出
+     * 的 codegraph 子进程长期留在系统里。测试环境跳过系统进程扫描（依赖真实进程表），
+     * 但仍保留 bridge.stop() 与项目注册表落盘两个卸载动作。
      */
     ctx.effect(() => {
-      /*
-       * 测试环境直接跳过：这里会起 PowerShell / ps 去枚举系统进程，既拖慢用例，
-       * 也会把探测超时、用例超时这些计时器搅乱（实测让 CG65 与一个 20s 用例变红）。
-       * 清理逻辑依赖真实系统进程表，本来也不适合在单测里覆盖。
-       */
       if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
-        // 进程清理跳过，但**注册表落盘不能跳过**：这是卸载路径上唯一的 flush 点。
         return () => {
-          // 桥接上游子进程仍要显式释放：它不依赖 agent 的 scope 回收。
           void bridgeService.stop().catch((error) => {
             console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
               + (error instanceof Error ? error.message : String(error)))
@@ -5406,101 +4113,17 @@ const plugin = definePlugin<Config>({
       ;(startupTimer as { unref?: () => void }).unref?.()
 
       return () => {
-        /*
-         * 先把注册表挂起的写入落盘（`note`/`setHidden`/`setSummary` 走 500ms 防抖，
-         * 定时器还 unref 了）。不在这里 flush 的话，「点了隐藏 / 刚生成完描述」之后
-         * 500ms 内发生的重载或退出会把那次改动丢掉——表现就是「关掉的项目又回来了」。
-         */
         projectRegistry.flush()
-        // 先让 frame/scope dispose 收掉 bridge 的唯一上游；若它仍留下子进程，下面的孤儿
-        // 扫描是第二道兜底。bridge 的 root 工具注册也在这里释放。
+        // bridge 的 root 工具注册与唯一上游由 stop 释放；孤儿扫描是第二道兜底。
         void bridgeService.stop().catch((error) => {
           console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
             + (error instanceof Error ? error.message : String(error)))
         })
         clearTimeout(startupTimer)
-        // 卸载前先把「还活着的项目」记下来：卸载后挂载表会被清空，之后就不知道该收哪些。
-        const roots = [...new Set(
-          (getMounter()?.records() ?? [])
-            .filter((record) => record.mounted === true && typeof record.root === 'string')
-            .map((record) => record.root as string),
-        )]
-        getMounter()?.detachAll()
         const cleanupTimer = setTimeout(() => {
           void killOrphanMcpProcesses((message) => console.log(message)).catch(() => {})
-          void killMcpProcessesForRoots(roots, (message) => console.log(message)).catch(() => {})
         }, 1500)
         ;(cleanupTimer as { unref?: () => void }).unref?.()
-      }
-    })
-
-    /*
-     * 「按需」档的原生工具（maxMcpProcesses = 0）。
-     *
-     * 为什么需要它：按需档下**一个 MCP 子进程都不常驻**，但模型要能看见工具就必须有
-     * 注册记录 —— 所以改由插件自己 `tools.register` 一个，`execute` 里临时 spawn
-     * `codegraph explore`、读 stdout、进程随后退出。两次调用之间进程数为 0。
-     *
-     * `when` 让它在**常驻档不可见**：常驻档由 MCP 提供同样的能力，两份实现同时出现
-     * 等于给模型两个选择（而且同名工具名会冲突）。
-     *
-     * 注册失败/宿主没有 tools 服务时只告警：常驻档本来就不依赖它。
-     */
-    ctx.effect(() => {
-      const registry = (ctx as unknown as { get?(name: string): unknown }).get?.('tools') as
-        | { register(definition: unknown, options?: unknown): () => void }
-        | undefined
-      if (registry === undefined || typeof registry.register !== 'function') {
-        console.warn('[dsh-codegraph] 宿主没有 tools 服务：按需档不可用（managed / per-agent 常驻不受影响）')
-        return () => {}
-      }
-      try {
-        return registry.register({
-          name: 'codegraph_explore',
-          description: 'Query the CodeGraph symbol index for the current project (symbols, callers, '
-            + 'callees, impact) and get the relevant source plus its call path. '
-            + 'Runs on demand: the CLI starts for this call and exits afterwards.',
-          parameters: {
-            type: 'object',
-            properties: {
-              query: {
-                type: 'string',
-                description: 'A natural-language question, or the symbol / file names to look up.',
-              },
-              path: {
-                type: 'string',
-                description: 'Project directory to query; defaults to the effective project.',
-              },
-            },
-            required: ['query'],
-          },
-          output: {
-            schema: { type: 'string' },
-            render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value ?? '') }],
-          },
-          // explore 要读整个索引；给足预算（与 CLI 查询超时同档）。
-          timeoutMs: DEFAULT_CLI_TIMEOUT_MS,
-          // 每次调用是一个独立进程，互不共享状态。
-          isConcurrencySafe: () => true,
-          execute: async (args: unknown, exec: { signal: AbortSignal }) => {
-            const raw = args as { query?: unknown; path?: unknown } | undefined
-            const query = typeof raw?.query === 'string' ? raw.query.trim() : ''
-            if (query === '') throw new Error('缺少 query 参数')
-            const requested = typeof raw?.path === 'string' ? raw.path.trim() : ''
-            const cwd = requested !== ''
-              ? requested
-              : (runtimeRef === undefined ? process.cwd() : effectiveProjectPath(runtimeRef))
-            // explore 输出是 markdown（不是 JSON），所以直接拿原文，与 /explore 路由同源。
-            return await runCodegraph(cli.command, exploreArgs(cwd, query), cwd, cli.cliTimeoutMs, exec.signal)
-          },
-        }, {
-          // 按需档的「临时 CLI + 默认项目」语义与 bridge 的「每次显式 projectPath」冲突；
-          // bridge 生效时让位于 root 代理工具，避免同一能力出现两套同名来源。
-          when: () => isOnDemandMcp(maxMcpProcessesNow) && runtimeRef?.scopeDecision?.mode !== 'bridge',
-        })
-      } catch (error) {
-        console.warn('[dsh-codegraph] 注册按需工具失败：' + (error instanceof Error ? error.message : String(error)))
-        return () => {}
       }
     })
 
@@ -5680,304 +4303,17 @@ const plugin = definePlugin<Config>({
       return () => clearInterval(timer)
     })
 
-    /* ================== 空闲回收（MCP 进程） ================== */
-
-    /**
-     * 被回收过的会话又发消息了 → 立即尝试重挂。
-     *
-     * 主路径是 agent/status 变 running（连后台唤醒也覆盖）；user/message 通常更早，
-     * 两个入口都调用 requestIdleReattach，标记保证只触发一次。时序代价：这条事件与
-     * 宿主组装工具列表谁先谁后不由插件决定，所以**这一回合**模型可能仍看不到
-     * codegraph 工具，下一条消息才恢复；不做「假装工具还在」的假象。
-     */
-    ctx.effect(() => {
-      const on = (ctx as unknown as { on?(name: string, listener: (...args: unknown[]) => unknown): unknown }).on
-      if (typeof on !== 'function') return () => {}
-      let dispose: unknown
-      try {
-        dispose = on.call(ctx, 'session/event', (...args: unknown[]) => {
-          const session = args[0] as { id?: unknown } | undefined
-          const sessionId = typeof session?.id === 'string' ? session.id : ''
-          if (sessionId === '') return
-          const event = args[1] as { type?: unknown } | undefined
-          if (event === null || typeof event !== 'object' || event.type !== 'user/message') return
-          requestIdleReattach(sessionId, undefined, 'user/message')
-        })
-      } catch (error) {
-        console.warn('[dsh-codegraph] 订阅 session/event 失败（用户消息触发的冗余重挂不可用；agent/status 唤醒重挂仍生效）：'
-          + (error instanceof Error ? error.message : String(error)))
-        return () => {}
-      }
-      return () => {
-        if (typeof dispose === 'function') dispose()
-      }
-    })
-
-    /**
-     * 每 30 秒扫一次挂载表，回收「已停止工作（idle）且空闲超过 N 分钟」的会话。
-     *
-     * 工作态取宿主公开的 agent.status（running / idle），不再用「最后一次 codegraph
-     * 工具调用」：长任务中间可能几小时没用工具，但 agent 一直在工作。只有 running → idle
-     * 后空闲起点才开始计时。默认 60 分钟，最低 5 分钟（有工作态检测后无需靠长 TTL
-     * 兜底）。检查只遍历几十条记录，开销可以忽略。
-     */
-    ctx.effect(() => {
-      const timer = setInterval(() => {
-        const minutes = effectiveIdleRecycleMinutes(idleRecycleNow)
-        if (minutes === 0) return
-        const mounter = getMounter()
-        if (mounter === undefined) return
-        const now = Date.now()
-        for (const record of mounter.records()) {
-          if (record.mounted !== true) continue
-          const agent = readHostAgent(record.id)
-          const decision = scanIdleAgent({
-            working: agent !== undefined && isAgentWorking(agent),
-            idleSince: idleSince.get(record.id),
-            now,
-            thresholdMinutes: minutes,
-          })
-          if (decision.kind === 'working') {
-            idleSince.delete(record.id)
-            continue
-          }
-          idleSince.set(record.id, decision.idleSince)
-          if (decision.kind !== 'reclaim') continue
-          // 共享挂载器保留工具代理、只释放连接引用（避免下一回合首步工具表出现空窗）；
-          // per-agent 未实现 reclaimIdleByAgentId，回退到直接 detach，此时工具已注销。
-          const reclaimed: IdleReclaimResult = typeof mounter.reclaimIdleByAgentId === 'function'
-            ? mounter.reclaimIdleByAgentId(record.id)
-            : { reclaimed: mounter.detachByAgentId(record.id), toolsRetained: false }
-          if (!reclaimed.reclaimed) continue
-          idleReclaimed.add(record.id)
-          idleSince.delete(record.id)
-          console.log('[dsh-codegraph] 空闲回收：' + record.id + ' 已停止工作 '
-            + Math.round((now - decision.idleSince) / 60_000) + ' 分钟，已释放该会话的 codegraph MCP 连接（'
-            + idleReclaimDetail(reclaimed) + '）')
-        }
-      }, 30_000)
-      ;(timer as { unref?: () => void }).unref?.()
-      return () => clearInterval(timer)
-    })
-
-    /**
-     * CG69：**agent 服务迟到**时补一次裁决（上面那次 apply 期探测的兜底）。
-     *
-     * 为什么要它：apply 期 `ctx.get('agents')` 只回答「此刻 ACTIVE 没有」，而 loader
-     * 用 `Promise.all` **并发**创建 entry、行序不构成加载顺序——抽样落到 LOADING 窗口里
-     * 就会得到 `agentEventsAvailable = false`，被 `resolveScopeMode` 永久退回 managed。
-     * 真机事故（2026-10-21，桌面端 0.2.1-rc.1）：插件重载后同一进程里**新建**的会话
-     * 全部没有 `mcp__codegraph__*`，`/agents` 台账 count=0，而几小时前同样的会话是好的。
-     * 所以 `agentEventsAvailable` 必须是**可复用**的事实，不是一次性快照。
-     *
-     * 用一节 `ctx.inject(['agents'])` 而不是订 `internal/service`：inject 是 cordis 官方的
-     * 可重入机制（`registry.ts` → `plugin({ inject })`，依赖齐了才跑、`_refresh()` 重跑），
-     * 语义与「宿主真有这个服务」严格同级，也不必依赖 `internal/*` 的内部形状。插件顶层的
-     * `inject: []` **保持不变**：这个包在 agent 服务缺席的宿主里照样要能挂，写进顶层就
-     * 变成「整插件不加载」——那正是当初选 `ctx.get` 的理由，不是要推翻它。
-     *
-     * 顺序刻意不假设：inject 回调既可能**同步**跑（服务早就 ACTIVE），也可能**晚于**上面的
-     * 事件接线。所以补挂不内联，而是统一走 `refreshAgentSurface()` 重跑一次 sync，由
-     * `applyScopeMode` 的「模式变了才动手」判据兜住幂等——谁先谁后都收敛到同一结果。
-     */
-    let refreshAgentSurface: () => void = () => {}
-    ctx.inject(['agents'], (agentsCtx: Context) => {
-      if (agentEventsAvailable) return
-      if (readAgentSurface(agentsCtx) === undefined) return
-      agentEventsAvailable = true
-      console.log('[dsh-codegraph] agent 服务已就绪（apply 期探测未命中，退回 managed 的裁决已重新计算）')
-      refreshAgentSurface()
-    })
-
-    /**
-     * 模式切换的副作用：per-agent / per-workspace 生效时**已经活着**的 agent 也要补挂
-     * （不是只对之后创建的 agent 生效），切回 managed 时立刻回收全部 scope 挂载。
-     *
-     * 只对「模式真的变了」动手：settings/updated 每次都调 sync，而补挂是幂等的但回收不是
-     * ——每次都 detachAll 会让 managed 模式下**刚刚**挂上的 agent 被反复拆掉。
-     * 判据用「上一次生效的模式」而不是「mounter.liveCount()>0」：后者会把「per-agent 下
-     * 一个 agent 都没挂上（都没索引）」误判成「没切过」。
-     */
-    let appliedScopeMode: McpScopeMode | undefined
-    const applyScopeMode = (runtime: RuntimeSync, wanted: McpScopeMode, decision: ScopeModeDecision): void => {
-      const effective = decision.mode
-      if (appliedScopeMode === effective) return
-      const previous = appliedScopeMode
-      appliedScopeMode = effective
-      const active = getMounter()
-      /**
-       * bridge：宿主 root scope 里的稳定代理工具 + 单例上游。它不需要 mounter，
-       * 也不依赖 agent 事件面；生效期间 per-agent/per-workspace 的挂载全部回收。
-       * 启动前同样要等 env 预注入就绪（上游子进程继承它注入的环境变量）。
-       */
-      if (effective === 'bridge') {
-        active?.detachAll()
-        whenEnvReady(ctx as unknown as EnvGateContext, () => {
-          // 等待 env 期间模式可能已经被改掉：过期回调不许再启动。
-          if (appliedScopeMode !== effective) return
-          void bridgeService.start().then(() => {
-            if (appliedScopeMode !== effective) {
-              // 启动途中又切走了：补一次停止，别留下没人拥有的上游。
-              void bridgeService.stop().catch(() => {})
-              return
-            }
-            console.log('[dsh-codegraph] bridge 模式已生效：' + decision.reason)
-          }, (error) => {
-            console.warn('[dsh-codegraph] bridge 模式启动失败（旧模式仍可按需切回）：'
-              + (error instanceof Error ? error.message : String(error)))
-          })
-        })
-        return
-      }
-      // 离开 bridge：回收 root 代理工具与唯一上游，再按目标模式接线。
-      if (previous === 'bridge') {
-        void bridgeService.stop().catch((error) => {
-          console.warn('[dsh-codegraph] 切换离开 bridge 时停止失败：'
-            + (error instanceof Error ? error.message : String(error)))
-        })
-      }
-      if (active === undefined) return
-      const scoped = effective === 'per-agent' || effective === 'per-workspace'
-      if (scoped) {
-        // 补挂已存在的 agent。用 agent 服务（而不是 sessions）：要的是**活的 agent**
-        // （agent.ctx 才有 scope），会话列表里可能含没有 agent 的会话。
-        // 换 scoped 模式时先把另一种模式的挂载拆掉，避免同一 agent 同时持有两份工具。
-        if (previous === 'per-agent' || previous === 'per-workspace') active.detachAll()
-        // 等 env 的同步注入就绪再挂：scoped MCP 子进程要继承它注入的环境变量。
-        whenEnvReady(ctx as unknown as EnvGateContext, () => {
-          // 等待期间模式可能已被改掉：过期回调不许再挂。
-          if (appliedScopeMode !== effective) return
-          try {
-            for (const agent of readAgentSurface()?.list?.() ?? []) {
-              active.attach(agent, effective)
-              noteMountClock(agent)
-            }
-          } catch (error) {
-            console.warn('[dsh-codegraph] 补挂已有 agent 失败（之后新建的 agent 不受影响）：'
-              + (error instanceof Error ? error.message : String(error)))
-          }
-          console.log(`[dsh-codegraph] ${effective} 模式已生效：` + decision.reason)
-        })
-      } else {
-        active.detachAll()
-        if (previous === 'per-agent' || previous === 'per-workspace') {
-          console.log('[dsh-codegraph] 已切回 managed，scoped MCP 挂载已全部回收')
-        }
-      }
-    }
-
-    /**
-     * CG69：按**最近一次的设置**重跑 sync（只让迟到的 agent 服务参与重新裁决）。
-     *
-     * 没有 runtime 时什么都不做：settings 分支与兜底 effect 至少有一条会先把它建好，
-     * 两条都没跑起来时也谈不上补挂。传 `lastStored` 而不是不传，是为了别在重算时退回
-     * 安装级默认值——那会把用户在卡片里调过的 defaultPath / 开关一次性抹掉。
-     */
-    refreshAgentSurface = () => {
-      const runtime = runtimeRef
-      if (runtime === undefined) return
-      runtime.sync(lastStored)
-    }
-
-    /**
-     * 自动重建（ROADMAP P1「索引生命周期」，默认关）。
-     *
-     * 触发点是**会话出现时的项目目录**，不是定时器：过期信号只在项目被打开时才值得关心，
-     * 定时轮询会在用户没在看的项目上烧 CPU（还要起 CLI 子进程去读 status）。
-     *
-     * 三个刻意的约束：
-     *
-     *  1. **语义是「重建」不是「同步」**。实测（codegraph 1.6.0）：`sync` 对「提取器版本
-     *     落后」这类过期返回 `Already up to date` 且**不清除信号**——过期只能靠 `index`
-     *     修。若照直觉实现成自动 sync，就会变成一个每次都跑、每次都什么也不改变的
-     *     空转循环。
-     *  2. **每个项目每次宿主运行最多一次**（`autoReindexed` 集合）。重建是分钟级操作，
-     *     不做这个闸的话，同一项目开十个会话就是十次全量重建。
-     *  3. **失败只记日志，不抛不给提示**。它是一个后台优化，不该在用户没要求的情况下
-     *     弹错误；真出问题卡片上本来就有一键重建。
-     *
-     * 与 `indexForce` 的关系：自动重建**不**追加 `--force`——那面旗子绕开 CLI 对
-     * 「家目录 / 文件系统根」的误伤保护，应由用户显式决定，不该由后台路径代劳。
-     */
-    const autoReindexed = new Set<string>()
-    const autoReindexEnabled = config?.autoReindex === true
-
-    /** 检查一个项目的过期信号，必要时重建（幂等、每次运行每项目一次）。 */
-    const maybeAutoReindex = async (projectPath: string): Promise<void> => {
-      if (!autoReindexEnabled) return
-      // bridge 生效时全量 index 必须走桥接维护窗口（释放唯一上游的 writer lock）；
-      // 这里的旧后台路径直接抢锁会失败，留给 bridge 后续阶段的按需重建接管。
-      if (runtimeRef?.scopeDecision?.mode === 'bridge') return
-      // 只在**已确认** CLI 不可用时跳过。刻意不写成 `!== true`：探测是挂载后异步跑的，
-      // 会话的第一条 user/message 完全可能早于它落地（实测 ~200–300ms），用 `!== true`
-      // 会在那个窗口里把检查静默吞掉——测试里表现为「有时查有时不查」。
-      // 代价是 CLI 真缺失时每项目多起一次注定失败的子进程，可以接受。
-      if (cliProbeState.available === false) return
-      if (autoReindexed.has(projectPath)) return
-      // 先占位再检查：宁可漏一次，也不要在两个会话同时打开时起两个重建进程
-      autoReindexed.add(projectPath)
-      try {
-        const raw = await runCodegraph(command, ['status', '--json', '--', projectPath], projectPath, cli.cliTimeoutMs)
-        const status = tryParseJson(raw)
-        const reasons = staleReasonsFromStatus(status)
-        if (reasons.length === 0) return
-        console.log(`[dsh-codegraph] 自动重建：${projectPath} — ${reasons.join('；')}`)
-        await runCodegraph(command, indexArgs(projectPath, false), projectPath, cli.indexTimeoutMs)
-        console.log(`[dsh-codegraph] 自动重建完成：${projectPath}`)
-      } catch (error) {
-        console.warn(`[dsh-codegraph] 自动重建失败（可在卡片上手动重建）：${projectPath} — `
-          + (error instanceof Error ? error.message : String(error)))
-      }
-    }
-
-    // 会话出现 → 看它所属项目过不过期。用 session/event 的 user/message 而不是
-    // 定时器：只在「真有人在这个项目里干活」时才检查。
-    //
-    // 这里的 cast 与采纳率收集器同因：`session/event` 是宿主在运行时提供的事件，
-    // 而本包的 peer 依赖里没有 dsh-session 的类型（typert 生成的 Events 联合类型
-    // 在宿主包里）。形状已按真实消费者核对（dsh-acp / dsh-agent-instructions 都是
-    // `ctx.on('session/event', (session, event) => …)`）。
-    try {
-      const on = (ctx as unknown as { on(name: string, listener: (...args: unknown[]) => unknown): unknown }).on
-      on.call(ctx, 'session/event', (...args: unknown[]) => {
-        const session = args[0] as SessionLike | undefined
-        const event = args[1] as { type?: unknown } | undefined
-        // user/message 是「这个会话真的开始干活了」的最早可靠信号
-        if (event?.type !== 'user/message') return
-        const cwd = session?.header?.cwd
-        if (typeof cwd !== 'string' || cwd === '') return
-        const project = resolveIndexedRoot(cwd)
-        // 只有**已索引**的项目才谈得上「索引过期」；未索引的该走 init，不是重建
-        if (project === undefined) return
-        void maybeAutoReindex(project)
-      })
-    } catch (error) {
-      console.warn('[dsh-codegraph] 自动重建订阅失败（该功能不可用）：'
-        + (error instanceof Error ? error.message : String(error)))
-    }
-
-    /* ---- systemPrompt 两段：**两套刻意不对等**的门禁 ---- *
+    /* ---- systemPrompt 两段：bridge-only 门禁 ---- *
      * 两段都是具名 section（systemPrompt 的 NamedEntries，重名会抛错），各自持有
-     * disposer，所以「探测落地」「用户在卡片上改开关」「会话切到别的项目」都能即时
-     * 增删，不用重启宿主。
+     * disposer；bridge 状态变化、CLI 探测落地、设置变化与卸载都会即时增删。
      *
-     * 判据（**不要**把它们写成一个 ready 布尔再说「缺一不可」）：
-     *
-     *   - 公告段（order 150）：只看 `announce` 开关。**不跟 CLI 探测走**——它讲的是
-     *     「本机有这张卡片」，而卡片路由是无条件注册的（`webServer` 一就绪就有）。
-     *     以前它和 usage 段共用 `ready`，于是 CLI 探测没落地（CG65 的重试窗口里
-     *     `available === undefined`）或探测失败时**两段一起消失**：插件明明装着、
-     *     卡片完全能用，模型却完全不知道它存在，用户问「打开 codegraph 卡片」时
-     *     模型接不住。宣告「卡片存在」不需要 CLI 能跑。
-     *   - 使用指引段（order 151）：`ready && usage && indexed` 三道全要。
-     *      1. CLI 探测可用（`available === true`）——这段教模型去调工具，跑不起来的
-     *         能力不该宣告；探测未落地（undefined）也不宣告，宁可晚一轮；
-     *      2. `usageGuidance` 开关打开；
-     *      3. **生效路径真是有效索引**（P1-a）——README 早就写了「触发条件与宿主
-     *         indexState 同口径」，但实现曾经只判了 1+2：在没有 `.codegraph/` 的仓库
-     *         里也照样注入约 300 token 的用法指引，而那段话本身就是在教模型「这个仓库
-     *         有索引时该怎么做」。判据与 `effectiveProjectPath` 同源，所以跟随会话
-     *         切换、「设为默认项目」、项目被 uninit 都会立刻反映到注入与否上。
+     *   - 插件 enabled=false 时整插件提前返回，路由与提示都不存在。
+     *   - 公告段（order 150）：`enabled && announceToAgent`。不看 CLI、不看 bridge，
+     *     它只宣告「本机有这张卡片」。
+     *   - 使用指引段（order 151）：`enabled && usageGuidance && CLI 可用 && bridge ready`。
+     *     不再看 defaultPath / 索引 / 会话：MCP 调用必须显式传 projectPath，不再有
+     *     「当前项目」；只有 bridge ready（root 代理工具已注册）时才教模型去调工具。
+     *     starting / restarting / failed / stopped 或迁移阻断都会撤销 usage 段。
      */
     type PromptSectionApi = { section(options: { name: string; order?: number; text: string | (() => string) }): () => void }
     let promptApi: PromptSectionApi | undefined
@@ -6017,20 +4353,48 @@ const plugin = definePlugin<Config>({
     const refreshGuidance = (): void => {
       if (promptApi === undefined) return
       const resolved = runtimeRef?.current
-      const announce = resolved?.announce ?? announceDefault
-      const usage = resolved?.usage ?? usageDefault
-      // 「CLI 探测可用」只对 usage 段成立：公告段讲卡片，卡片不依赖 CLI。探测未落地
-      // （undefined）或已判定不可用时都不注入 usage——宁可晚一轮，也不向模型宣告一个
-      // 跑不起来的能力。
-      const ready = cliProbeState.available === true
-      // 索引门禁（P1-a）：判据与 effectiveProjectPath 同源，见上面那段注释。
-      // 每次 refresh 现算：会话切换 / 设为默认项目 / uninit 都走 refreshGuidance。
-      const indexed = indexState(effectiveProjectPath(runtimeRef)) === 'indexed'
+      const enabled = resolved?.enabled ?? true
+      const announce = enabled && (resolved?.announce ?? announceDefault)
+      const usage = enabled && (resolved?.usage ?? usageDefault)
+      const cliReady = cliProbeState.available === true
+      const bridgeReady = bridgeService.status().state === 'ready'
       announceDisposer = setSection(announceDisposer, announce, (api) =>
         registerLiteralSection(api, { name: 'plugin:dsh-codegraph', order: 150, text: CODEGRAPH_GUIDANCE }))
-      usageDisposer = setSection(usageDisposer, ready && usage && indexed, (api) =>
+      usageDisposer = setSection(usageDisposer, cliReady && usage && bridgeReady, (api) =>
         registerLiteralSection(api, { name: 'plugin:dsh-codegraph:usage', order: 151, text: codegraphUsageGuidance(command) }))
     }
+    refreshGuidanceNow = refreshGuidance
+
+    const disposePromptSections = (): void => {
+      for (const dispose of [announceDisposer, usageDisposer]) {
+        try {
+          dispose?.()
+        } catch {
+          /* 卸载时释放失败不阻塞 */
+        }
+      }
+      announceDisposer = undefined
+      usageDisposer = undefined
+    }
+
+    /** 插件卸载 / 停用时的统一回收：取消 env / tools 等待、停 lifecycle、撤销提示、停 bridge。 */
+    const shutdown = (): void => {
+      refreshGeneration += 1
+      cancelEnvWait?.()
+      cancelEnvWait = undefined
+      cancelToolsWait?.()
+      cancelToolsWait = undefined
+      deactivateBridgeLifecycle()
+      disposePromptSections()
+      promptApi = undefined
+      settleInitialMigration()
+      void bridgeService.stop().catch((error) => {
+        console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
+          + (error instanceof Error ? error.message : String(error)))
+      })
+    }
+
+    ctx.effect(() => () => { shutdown() }, 'dsh-codegraph: plugin lifecycle')
 
     let probeInFlight: Promise<CliProbeResult> | undefined
 
@@ -6074,7 +4438,7 @@ const plugin = definePlugin<Config>({
           cliProbeState.error = result.error
           const delay = retryDelaysMs[retryIndex]
           retryIndex += 1
-          console.warn(`[dsh-codegraph] \`${command} --version\` 探测超时（疑似宿主启动争抢）：${delay}ms 后自动重试（第 ${retryIndex}/${retryDelaysMs.length} 次）——卡片与 MCP 托管不受影响`)
+          console.warn(`[dsh-codegraph] \`${command} --version\` 探测超时（疑似宿主启动争抢）：${delay}ms 后自动重试（第 ${retryIndex}/${retryDelaysMs.length} 次）——卡片与 MCP bridge 不受影响`)
           retryTimer = setTimeout(() => {
             retryTimer = undefined
             void runProbe(false)
@@ -6090,7 +4454,7 @@ const plugin = definePlugin<Config>({
           if (result.inconclusive === true) {
             console.warn(`[dsh-codegraph] \`${command} --version\` 连续 ${retryDelaysMs.length + 1} 次探测超时（疑似宿主启动争抢或命令挂住）：按不可用跳过 systemPrompt 的使用指引（公告段不看 CLI，照常注入），稍后可在卡片「重新探测」—— ${result.error}`)
           } else {
-            console.warn(`[dsh-codegraph] \`${command} --version\` 不可用：跳过 systemPrompt 的使用指引（公告段照常注入；卡片与 MCP 托管不受影响）—— ${result.error}`)
+            console.warn(`[dsh-codegraph] \`${command} --version\` 不可用：跳过 systemPrompt 的使用指引（公告段照常注入；卡片与 MCP bridge 不受影响）—— ${result.error}`)
           }
         }
         refreshGuidance()
@@ -6114,18 +4478,20 @@ const plugin = definePlugin<Config>({
       }
     }, 'dsh-codegraph: probe retry ladder')
 
-    const routes = makeRoutes(ctx, cli, config?.defaultPath?.trim() || process.cwd(), {
+    const routes = makeRoutes(ctx, cli, defaultPathDefault, {
       get: () => ({ available: cliProbeState.available, error: cliProbeState.error, at: cliProbeState.at }),
       reprobe: () => runProbe(true),
-    }, getRuntime, () => metricsCollector.access, projectRegistry, syncWorkspaces, () => {
-      const rt = runtimeRef
-      return { mounter: rt?.mounter, decision: rt?.scopeDecision, bridge: rt?.bridge }
-    }, () => patchPath(ctx), (path) => generateProjectSummary(path, {
+    }, getRuntime, () => metricsCollector.access, projectRegistry, syncWorkspaces, () => ({
+      bridge: bridgeService,
+      get migration() { return migration },
+      get blockedReason() { return blockedReason },
+      waitForMigration: () => initialMigrationReady,
+    }), (path) => generateProjectSummary(path, {
       force: true,
       intervalHours: typeof config.summaryIntervalHours === 'number' && config.summaryIntervalHours > 0
         ? config.summaryIntervalHours
         : 24,
-    }))
+      }), maintenanceCoordinator, withBridgeMaintenance, (candidate) => { watchIndexedRoot(candidate) })
     ctx.inject(['webServer'], (webCtx: Context) => {
       webCtx.effect(() => {
         const server = (webCtx as unknown as { webServer: { register(route: { kind: string; path: string; handler: RouteHandler }): () => void } }).webServer
@@ -6142,26 +4508,55 @@ const plugin = definePlugin<Config>({
       }, 'dsh-codegraph: routes')
     })
 
+    /** settings / config 兜底共用的解析：stored 优先，否则安装级配置默认值。 */
+    const resolveStored = (stored: Record<string, unknown> | undefined): ResolvedSettings => ({
+      enabled: typeof stored?.enabled === 'boolean' ? stored.enabled : config?.enabled !== false,
+      defaultPath: (typeof stored?.defaultPath === 'string' && stored.defaultPath.trim() !== '')
+        ? stored.defaultPath.trim()
+        : defaultPathDefault,
+      mcpIntegration: typeof stored?.mcpIntegration === 'boolean' ? stored.mcpIntegration : mcpIntegrationDefault,
+      announce: typeof stored?.announceToAgent === 'boolean' ? stored.announceToAgent : announceDefault,
+      usage: typeof stored?.usageGuidance === 'boolean' ? stored.usageGuidance : usageDefault,
+    })
+
     /**
-     * CG70：把 home 层里本插件的旧托管块清掉（旧写入位置）。
-     *
-     * 不做这一步，同 id 的两条会同时存在，而 loader **后加载者胜**——home 层在后，
-     * 于是旧值静默盖住刚写进 profile 层的新值（实测：`--dump-config` 两条都在、
-     * 实际只挂一条，用的是 home 层那份 cwd）。这比不改还糟，所以迁移是 A 的前置条件。
-     *
-     * 幂等：没有旧块时 `changed=false` 且不写盘，跑多少遍都一样。
+     * 应用一次设置解析值：更新 runtime.current、按最终门禁启停生命周期，并刷新 prompt。
+     * 仅 defaultPath 变化时**不**调用 refreshBridge（GUI 当前项目与 MCP / 迁移无关）。
      */
-    const migrateLegacyHomeBlock = (): void => {
-      const migrated = stripOwnBlockFromHomeLayer(ctx)
-      if (migrated.error !== undefined) {
-        // 迁移失败不阻塞挂载：托管行照样写进本 profile 的层，只是 home 层多留一条旧行
-        console.warn('[dsh-codegraph] 清理旧位置（home 层）的托管块失败（本 profile 的托管不受影响）：' + migrated.error)
+    const syncRuntime = async (
+      runtime: RuntimeSync,
+      stored: Record<string, unknown> | undefined,
+      options?: { bridge?: boolean; force?: boolean },
+    ): Promise<void> => {
+      if (runtimeRef !== runtime) return
+      const previous = runtime.current
+      const next = resolveStored(stored)
+      runtime.current = next
+      refreshGuidanceNow()
+      if (!bridgeLifecycleAllowed({ enabled: next.enabled, mcpIntegration: next.mcpIntegration })) {
+        deactivateBridgeLifecycle()
+      } else if (migrationSettled && blockedReason === undefined) {
+        activateBridgeLifecycle()
       }
+      // 只有会影响 prompt 或 bridge 的字段变化才需要重跑迁移/启停；defaultPath 只改
+      // GUI 当前项目。初始挂载与用户显式保存设置（force）必须跑一轮，即使值未变。
+      const bridgeRelevantChanged = previous.enabled !== next.enabled
+        || previous.mcpIntegration !== next.mcpIntegration
+        || previous.announce !== next.announce
+        || previous.usage !== next.usage
+      if (options?.bridge === false || (options?.force !== true && !bridgeRelevantChanged)) return
+      await refreshBridge()
     }
 
-    // settings：DSH ≥0.1.7 起存储就是本插件 entry 的 Config（见导出的 `Config`，可写
-    // 字段标了 volatile）。scope.get() 给 resolved 值，scope.onChanged 订阅 loader 的
-    // volatile 更新（含卡片自己写与外部改 profile patch），随即重写 MCP 托管行。
+    const updateRuntimeDefaultPath = (runtime: RuntimeSync, path: string): void => {
+      if (runtimeRef !== runtime) return
+      runtime.current = { ...runtime.current, defaultPath: path }
+      refreshGuidanceNow()
+    }
+
+    // settings：DSH ≥0.1.7 起存储就是本插件 entry 的 Config（可写字段是 volatile）。
+    // scope.get() 给 resolved 值，onChanged 订阅 loader 的 volatile 更新；所有变化都走
+    // syncRuntime → 串行 refreshBridge。旧字段（mcpScope 等）由 schema 忽略，不参与解析。
     ctx.inject(['settings'], (settingsCtx: Context) => {
       settingsCtx.effect(() => {
         const scope = settingsEntryScope(settingsCtx, 'codegraph')
@@ -6169,83 +4564,21 @@ const plugin = definePlugin<Config>({
         if (scope === undefined) return () => {}
         // 卡片是自定义页（plugins.row.config），别再让 DSH 为本 entry 自动生成一份。
         const offAutoPage = suppressAutoSettingsPage(settingsCtx, ctx)
-
-        const resolveStored = (stored: Record<string, unknown> | undefined): ResolvedSettings => {
-          const storedPath = typeof stored?.defaultPath === 'string' && stored.defaultPath.trim() !== '' ? stored.defaultPath.trim() : undefined
-          const storedManage = typeof stored?.mcpIntegration === 'boolean' ? stored.mcpIntegration : undefined
-          return {
-            defaultPath: storedPath ?? (config?.defaultPath?.trim() || process.cwd()),
-            manage: storedManage ?? manageEnabled,
-            announce: (typeof stored?.announceToAgent === 'boolean' ? stored.announceToAgent : undefined) ?? announceDefault,
-            usage: (typeof stored?.usageGuidance === 'boolean' ? stored.usageGuidance : undefined) ?? usageDefault,
-            follow: (typeof stored?.followSession === 'boolean' ? stored.followSession : undefined) ?? followDefault,
-            mcpScope: normalizeMcpScope(stored?.mcpScope ?? config?.mcpScope, DEFAULT_MCP_SCOPE),
-            // -1 = 未设置 → 走「本机推荐值的一半」，见 effectiveMaxMcpProcesses。
-            // **不能写 0**：0 是「按需」档（非常驻），把未设置兜成 0 会让所有默认配置
-            // 悄悄变成按需模式（测试里表现为「per-agent 一个都挂不上」）。
-            maxMcpProcesses: typeof stored?.maxMcpProcesses === 'number'
-              ? stored.maxMcpProcesses
-              : (typeof config?.maxMcpProcesses === 'number' ? config.maxMcpProcesses : -1),
-            idleRecycleMinutes: typeof stored?.idleRecycleMinutes === 'number'
-              ? stored.idleRecycleMinutes
-              : (typeof config?.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : IDLE_RECYCLE_DEFAULT_MINUTES),
-          }
-        }
-        const logOutcome = (changed: boolean, status: McpSyncStatus) => {
-          console.log(`[dsh-codegraph] mcp integration: mode=${status.mode}, cwd=${status.cwd ?? '(未托管)'}${changed ? ' (patch updated)' : ''}${status.note ? ' — ' + status.note : ''}`)
-        }
-        const sync = (stored?: Record<string, unknown>) => {
-          // CG69：迟到的 agent 服务要按同一份设置重跑裁决，别退回安装级默认值
-          lastStored = stored
-          migrateLegacyHomeBlock()
-
-          const resolved = resolveStored(stored)
-          // 先更新解析值再算生效路径（跟随判定读的就是它们）
-          runtime.current = resolved
-          maxMcpProcessesNow = resolved.maxMcpProcesses
-          idleRecycleNow = resolved.idleRecycleMinutes
-          // P0 模式裁决：要在写盘**之前**定下来——per-agent 时托管行必须挂起（互斥），
-          // 而挂起本身也要落盘。
-          const decision = resolveScopeMode({
-            config: config?.mcpScope,
-            stored: stored?.mcpScope,
-            manageEnabled: resolved.manage,
-            agentEvents: agentEventsAvailable,
-            externalRow: hasExternalCodegraphRow(patchPath(ctx)),
-          })
-          runtime.scopeDecision = decision
-          applyScopeMode(runtime, resolved.mcpScope, decision)
-          const effectivePath = effectiveProjectPath(runtime)
-          const { changed, status } = syncMcpRowOnDisk({
-            serverName: MCP_SERVER_NAME,
-            command,
-            targetCwd: effectivePath,
-            manageEnabled: resolved.manage,
-            suspendGlobal: decision.mode !== 'managed',
-          }, patchPath(ctx))
-          logOutcome(changed, status)
-          // 提示词开关也随这次解析值走：卡片里改完即生效，不用重启宿主。
-          refreshGuidance()
-          return { defaultPath: resolved.defaultPath, effectivePath, status, current: resolved }
-        }
         const runtime: RuntimeSync = {
           scope,
           current: resolveStored(scope.get()),
-          sync,
-          mounter: getMounter(),
           bridge: bridgeService,
+          sync: (stored, options) => syncRuntime(runtime, stored, options),
+          updateDefaultPath: (path) => updateRuntimeDefaultPath(runtime, path),
         }
         runtimeRef = runtime
-
-        sync(scope.get())
-        const off = scope.onChanged(() => sync(scope.get()))
+        void runtime.sync(scope.get(), { force: true })
+        const off = scope.onChanged(() => { void runtime.sync(scope.get()) })
         return () => {
           off()
           offAutoPage()
           if (runtimeRef === runtime) runtimeRef = undefined
-          // 插件卸载（HMR / 停用）时回收 per-agent 挂载：agent.ctx 的 scope 会随 agent
-          // 回收，但插件被卸载时 agent 还活着，那些 MCP 子进程不该留到宿主的生命周期结束。
-          getMounter()?.detachAll()
+          deactivateBridgeLifecycle()
           void bridgeService.stop().catch((error) => {
             console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
               + (error instanceof Error ? error.message : String(error)))
@@ -6254,94 +4587,21 @@ const plugin = definePlugin<Config>({
       }, 'dsh-codegraph: settings')
     })
 
-    // settings 服务不可达时的兜底：仍按插件配置同步一次（无变化不写盘），
-    // 保证「装了插件就得管住 cwd」的语义不依赖卡片。
+    // settings 服务不可达时的兜底：用 config 构造同一份 runtime，迁移与 bridge 启停仍走
+    // 同一个串行 refreshBridge，不再有第二套旧同步逻辑。
     ctx.effect(() => {
       if (runtimeRef !== undefined) return () => {}
-      const resolved: ResolvedSettings = {
-        defaultPath: config?.defaultPath?.trim() || process.cwd(),
-        manage: manageEnabled,
-        announce: announceDefault,
-        usage: usageDefault,
-        follow: followDefault,
-        mcpScope: mcpScopeDefault,
-        maxMcpProcesses: typeof config?.maxMcpProcesses === 'number' ? config.maxMcpProcesses : -1,
-        idleRecycleMinutes: typeof config?.idleRecycleMinutes === 'number'
-          ? config.idleRecycleMinutes
-          : IDLE_RECYCLE_DEFAULT_MINUTES,
-      }
-      maxMcpProcessesNow = resolved.maxMcpProcesses
-      idleRecycleNow = resolved.idleRecycleMinutes
       const runtime: RuntimeSync = {
-        current: resolved,
-        mounter: getMounter(),
+        current: resolveStored(undefined),
         bridge: bridgeService,
-        sync: (stored) => {
-          // CG69：同 settings 分支，记下设置快照供迟到的 agent 服务重跑裁决
-          lastStored = stored
-          migrateLegacyHomeBlock()
-
-          const next: ResolvedSettings = {
-            defaultPath: typeof stored?.defaultPath === 'string' && stored.defaultPath.trim() !== '' ? stored.defaultPath.trim() : resolved.defaultPath,
-            manage: typeof stored?.mcpIntegration === 'boolean' ? stored.mcpIntegration : resolved.manage,
-            announce: typeof stored?.announceToAgent === 'boolean' ? stored.announceToAgent : resolved.announce,
-            usage: typeof stored?.usageGuidance === 'boolean' ? stored.usageGuidance : resolved.usage,
-            follow: typeof stored?.followSession === 'boolean' ? stored.followSession : resolved.follow,
-            mcpScope: normalizeMcpScope(stored?.mcpScope ?? config?.mcpScope, DEFAULT_MCP_SCOPE),
-            maxMcpProcesses: typeof stored?.maxMcpProcesses === 'number' ? stored.maxMcpProcesses : resolved.maxMcpProcesses,
-            idleRecycleMinutes: typeof stored?.idleRecycleMinutes === 'number'
-              ? stored.idleRecycleMinutes
-              : resolved.idleRecycleMinutes,
-          }
-          runtime.current = next
-          maxMcpProcessesNow = next.maxMcpProcesses
-          idleRecycleNow = next.idleRecycleMinutes
-          const decision = resolveScopeMode({
-            config: config?.mcpScope,
-            stored: stored?.mcpScope,
-            manageEnabled: next.manage,
-            agentEvents: agentEventsAvailable,
-            externalRow: hasExternalCodegraphRow(patchPath(ctx)),
-          })
-          runtime.scopeDecision = decision
-          applyScopeMode(runtime, next.mcpScope, decision)
-          const effectivePath = effectiveProjectPath(runtime)
-          const result = syncMcpRowOnDisk({
-            serverName: MCP_SERVER_NAME,
-            command,
-            targetCwd: effectivePath,
-            manageEnabled: next.manage,
-            suspendGlobal: decision.mode !== 'managed',
-          }, patchPath(ctx))
-          refreshGuidance()
-          return { defaultPath: next.defaultPath, effectivePath, status: result.status, current: next }
-        },
+        sync: (stored, options) => syncRuntime(runtime, stored, options),
+        updateDefaultPath: (path) => updateRuntimeDefaultPath(runtime, path),
       }
       runtimeRef = runtime
-      // CG70：兜底路径**不经过** runtime.sync（它直接调 syncMcpRowOnDisk），所以迁移
-      // 必须在这里单独跑一次——否则「没有 settings 服务的宿主」永远等不到清理，
-      // 而 home 层的旧块会在那里静默盖住本 profile 的新值。
-      migrateLegacyHomeBlock()
-      const fallbackDecision = resolveScopeMode({
-        config: config?.mcpScope,
-        manageEnabled: resolved.manage,
-        agentEvents: agentEventsAvailable,
-        externalRow: hasExternalCodegraphRow(patchPath(ctx)),
-      })
-      runtime.scopeDecision = fallbackDecision
-      applyScopeMode(runtime, resolved.mcpScope, fallbackDecision)
-      const { changed, status } = syncMcpRowOnDisk({
-        serverName: MCP_SERVER_NAME,
-        command,
-        targetCwd: resolved.defaultPath,
-        manageEnabled: resolved.manage,
-        suspendGlobal: fallbackDecision.mode !== 'managed',
-      }, patchPath(ctx))
-      console.log(`[dsh-codegraph] mcp integration (config fallback): mode=${status.mode}, cwd=${status.cwd ?? '(未托管)'}${changed ? ' (patch updated)' : ''}${status.note ? ' — ' + status.note : ''}`)
+      void runtime.sync(undefined, { force: true })
       return () => {
         if (runtimeRef === runtime) runtimeRef = undefined
-        // 插件卸载（HMR / 停用）时回收全部 per-agent 挂载：不依赖 agent 自己的销毁时机
-        getMounter()?.detachAll()
+        deactivateBridgeLifecycle()
         void bridgeService.stop().catch((error) => {
           console.warn('[dsh-codegraph] 卸载时停止 bridge 失败：'
             + (error instanceof Error ? error.message : String(error)))
@@ -6354,15 +4614,7 @@ const plugin = definePlugin<Config>({
       refreshGuidance()
       return () => {
         promptApi = undefined
-        for (const dispose of [announceDisposer, usageDisposer]) {
-          try {
-            dispose?.()
-          } catch {
-            /* 卸载时释放失败不阻塞 */
-          }
-        }
-        announceDisposer = undefined
-        usageDisposer = undefined
+        disposePromptSections()
       }
     })
 

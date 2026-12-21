@@ -11,6 +11,12 @@
 > `@hyzyn/dsh-kit`，走 `node scripts/check-dsh-home.mjs` 实测通过（「DSH_HOME 推导只存在于
 > @hyzyn/dsh-kit」），不要再当作待办开工。
 
+> **阶段 4（2026-12-21）历史标注：旧 MCP 模式已下线。** 本仓库已收口为 bridge-only：MCP 只有
+> `src/bridge.ts` 唯一模式（单上游、中性 cwd、root 工具要求显式绝对 `projectPath`），
+> 旧 `managed` / `per-agent` / `per-workspace` 三模式及 `mcpScope` / `followSession` /
+> `maxMcpProcesses` / `idleRecycleMinutes` 等已删除。下文凡涉及旧三模式、per-agent 默认模式、
+> 托管行挂起/恢复或旧真机脚本的章节，均仅作历史记录；现行说明以 README 为准。
+
 ## 基线（本次实测）
 
 | 项 | 结果 |
@@ -97,7 +103,7 @@
 
 | 级别 | 事项 | 影响 | 代价 | 落点 |
 | --- | --- | --- | --- | --- |
-| **P0** | ~~agent 侧改 **per-agent scoped MCP 挂载**~~ **✅ 已实现**（**默认 `per-agent`**——2026-10-24 从 managed 翻过来，`mcpScope: 'managed'` 显式回滚；托管行保留为回落） | 多项目真并行；删掉写盘 + 热加载 + 竞态整条链；跟随不再依赖 GUI 页面；**默认就没有索引的会话拿不到工具**（披露面收口） | M–L | `src/scope.ts`（新）+ `apply()` 接线 + `/agents` + 卡片开关；见 [docs/p0-plan.md](./docs/p0-plan.md) |
+| **P0** | ~~agent 侧改 **per-agent scoped MCP 挂载**~~ **✅ 已实现**（**默认 `per-agent`**——2026-10-24 从 managed 翻过来，`mcpScope: 'managed'` 显式回滚；托管行保留为回落）**（历史：阶段 4 已下线，由 bridge 唯一模式取代）** | 多项目真并行；删掉写盘 + 热加载 + 竞态整条链；跟随不再依赖 GUI 页面；**默认就没有索引的会话拿不到工具**（披露面收口） | M–L | `src/scope.ts`（新）+ `apply()` 接线 + `/agents` + 卡片开关；见 [docs/p0-plan.md](./docs/p0-plan.md)。**阶段 4 已删除 `src/scope.ts` 与三模式开关，改由 `src/bridge.ts` 唯一模式承载** |
 | **P1** | ~~**注入加索引门禁**~~ **✅ 已完成**（见下） | 无索引仓库里省掉约 310 token/轮，也不再诱导模型调必然失败的工具 | S | `refreshGuidance()` + 5 条门禁用例 |
 | **P1** | ~~**一键诊断包**~~ **✅ 已完成**（见下） | 环境性故障的排查路径固化成一个按钮 | S | `GET /diagnose` + 卡片按钮 + 6 条用例 |
 | **P1** | ~~**采纳率仪表**~~ **✅ 已完成**（见下） | 把「提示词有没有用」从感觉变成数字；有数据才谈得上调提示词或做预注入 | S–M | `createMetricsCollector()` + `/api/dsh-codegraph/metrics` + 卡片一行 |
@@ -205,7 +211,7 @@
 
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 
-**问题**：PS1 落地「项目汇总」之后，**同一组能力有了两个入口**：设置卡片里有「索引维护」（Sync / 重建 / 清理锁 / 撤销索引）和「搜索与查询 + 结果区」（搜索 / 探索 / 上下文 / 文件 / 影响面），汇总页的维护页与查询页又各来一套。这与 [docs/conventions.md](../../docs/conventions.md) § 客户端设置面「内联优先」批评过的「同一份表单两个入口会让人以为有两套设置」是同一类病，只是从「表单」换成了「操作」。反过来也不能直接砍掉卡片：汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`），老宿主上它根本不存在。
+**问题**：PS1 落地「项目汇总」之后，**同一组能力有了两个入口**：设置卡片里有「索引维护」（Sync / 重建 / 清理锁 / 撤销索引）和「搜索与查询 + 结果区」（搜索 / 探索 / 上下文 / 文件 / 影响面），汇总页的维护页与查询页又各来一套。这与 `dsh-plugin-kit` monorepo 的 `docs/conventions.md` § 客户端设置面「内联优先」批评过的「同一份表单两个入口会让人以为有两套设置」是同一类病，只是从「表单」换成了「操作」。反过来也不能直接砍掉卡片：汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`），老宿主上它根本不存在。
 
 **做法**：
 
@@ -372,6 +378,9 @@ settings 快照（`lastStored`）重跑 sync，由 `applyScopeMode` 的「模式
 
 ### per-agent 挂载等 env 的 `dshEnvReady` 门（2026-10-24 真机复核）
 
+> **阶段 4（2026-12-21）历史标注**：per-agent 模式已下线；`whenEnvReady` 门禁保留给 bridge 启动
+> （上游 subprocess 仍需等 env 预注入）。下文为当时真机记录。
+
 **为什么加**：env 在 `apply()` 开头**同步**把值写进 `process.env`，而插件按加载器并发 create 挂载
 （`Promise.all` + 动态 `import()`），**配置行序不保证 apply 顺序**。per-agent 挂载会 spawn 一个 MCP
 子进程，子进程的环境 = 宿主 `scrubbedParentEnv()` + `config.env`，理论上 env 晚到就会少掉它注入的变量。
@@ -420,7 +429,7 @@ env/codegraph，真 `agent/created` → 真 session → 真 MCP 子进程；真�
 
 - `ps eww -p <child>` 读别人进程的 environ 在这个沙箱里**被拒**（返回空串）。第一版拿它当判据，
   结果对照组那条「子进程没有标记变量」**假绿通过**——观测不到被当成结论，正是
-  [docs/agent-real-test.md](../../docs/agent-real-test.md) 警告的那种。改成让被测子进程自己
+  `dsh-plugin-kit` monorepo 的 `docs/agent-real-test.md` 警告的那种。改成让被测子进程自己
   `env > dump` 再 exec 真 CLI，并且「dump 写不出来」算 FAIL 而不是 PASS。
 - 真宿主里那个 `mcp-client(codegraph): initial connection or tool synchronization failed` **不是本改动
   引起的**（HEAD 版同样失败）：隔离宿主没有 API key → `MISSING_CREDENTIAL`（比失败早 15ms）→ agent 被
@@ -889,6 +898,10 @@ env/codegraph，真 `agent/created` → 真 session → 真 MCP 子进程；真�
 
 ## P0：agent 侧改 per-agent scoped MCP 挂载 ✅
 
+> **阶段 4（2026-12-21）历史标注：本节所述模式已下线。** per-agent / per-workspace / managed
+> 三模式、`src/scope.ts` / `src/shared-scope.ts` / `src/idle-policy.ts`、`/agents` 路由与旧真机脚本均已在阶段 4
+> 删除，MCP 只保留 `src/bridge.ts` 唯一模式；下文保留当时的判断与实测记录，仅作历史参考。
+
 一次性能解决五个问题，是唯一改到「上限」的项：
 
 1. 现在多项目是**时分复用**，靠工具入参 `projectPath` 补；
@@ -1195,7 +1208,7 @@ query 族的 argv 校验、`CG27`、`CG65` 各若干）。**共同点**：每条
 模型看到的 `mcp__codegraph__codegraph_explore` 由宿主的 `@deepseek-ai/dsh-mcp-client` 注册
 （per-agent 挂载时也是它自己往 agent scope 里注册），而那份声明**不在本仓**；插件侧也够不到
 已注册的工具（没有改已注册条目的公开 API）。**结论：要它并发安全只能改上游**，本仓如实记录，
-不假装做了——见[项目级 ROADMAP](../../ROADMAP.md) 第 4 项。
+不假装做了——见项目级 ROADMAP 第 4 项。
 
 ## 建议开工顺序
 
@@ -1216,7 +1229,7 @@ pnpm build && git diff --exit-code -- lib client.js   # 产物 = 源码闸（CG2
 ```
 
 > ⚠️ **`lib/` 那半边必须带 `:(glob)`**——pathspec 的坑、实测命中数与「pre-commit 已正确、CI 未正确」
-> 的现状差异，见 [conventions.md § 真机脚本与 CI 接线](../../docs/conventions.md#真机脚本与-ci-接线)。本次**不改 CI**。
+> 的现状差异，见 `dsh-plugin-kit` monorepo 的 `docs/conventions.md` § 真机脚本与 CI 接线。本次**不改 CI**。
 
 涉及宿主事件面（P0 / P1 仪表）的改动，除单测外需要一次真机复跑：起 `dsh web`，在一个已索引仓库
 里开两个会话，确认两个 agent 各自拿到自己仓库的结果、`tool/call` 计数正确、退出后无残留
@@ -1229,6 +1242,11 @@ pnpm build && git diff --exit-code -- lib client.js   # 产物 = 源码闸（CG2
 | `scripts/verify-codegraph-agent-scope.mjs` | 机制（最小 Cordis 根，假 agent） |
 | `scripts/verify-codegraph-host-contract.mjs` | 路由 / 开关 / 托管行挂起恢复（真宿主） |
 | `scripts/verify-codegraph-agent-integration.mjs` | **集成**：真插件 + 真 `AgentRegistry` 驱动的真 `agent/created` |
+
+> **阶段 4（2026-12-21）历史标注**：上表三个脚本与 `verify-codegraph-host-contract.mjs` /
+> `verify-codegraph-client-ui.mjs` 均已删除；用户决定跳过真实宿主 bridge smoke（不新增、不运行
+> bridge 真机 smoke）。当前仅保留 `scripts/verify-codegraph-indexforce.mjs`（本轮未运行；需真实宿主与
+> codegraph CLI，并只写隔离的临时 DSH home）。
 
 补第三层的理由：当时两个脚本全绿，却都**证明不了「用户开会话时 MCP 真的挂上了」**——机制脚本用假
 agent，宿主脚本那个宿主里没有 agent 被创建（每轮 `/agents` 都是 `mounted=0`）。而 P0 的全部价值就

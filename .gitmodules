@@ -1,0 +1,3 @@
+[submodule "upstream-codegraph"]
+	path = upstream/codegraph
+	url = https://github.com/colbymchenry/codegraph.git

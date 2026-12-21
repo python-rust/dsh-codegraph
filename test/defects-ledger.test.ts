@@ -19,7 +19,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 const DEFECTS = readFileSync(new URL('../DEFECTS.md', import.meta.url), 'utf8')
-/** README 的兼容性矩阵与路由表：其中的数字必须与源码一致。 */
+/** README 的 API 路由表：路由必须与源码双向一致（兼容性矩阵已不再由这条守卫检查）。 */
 const README = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
 
 /** 表格里的主行编号（补零写法，含追记行——追记与主行同号）。 */
@@ -116,14 +116,15 @@ describe('README 的 API 表：路由必须与源码双向一致', () => {
   const SRC = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
 
   it('README 路由表不许列源码里不存在的路由（幽灵路由）', () => {
-    const registered = new Set([...SRC.matchAll(/path: '\/api\/dsh-codegraph\/([a-z-]+)'/g)].map((m) => m[1]))
-    const listed = [...README.matchAll(/`\/api\/dsh-codegraph\/([a-z-]+)/g)].map((m) => m[1])
+    // 路由名允许斜杠：summary/list、summary/rename 等嵌套路由同样参与双向校验。
+    const registered = new Set([...SRC.matchAll(/path: '\/api\/dsh-codegraph\/([a-z/-]+)'/g)].map((m) => m[1]))
+    const listed = [...README.matchAll(/`\/api\/dsh-codegraph\/([a-z/-]+)/g)].map((m) => m[1])
     const ghosts = [...new Set(listed.filter((name) => !registered.has(name)))]
     expect(ghosts, `README 路由表列了源码里不存在的路由：${ghosts.join(', ')}`).toEqual([])
   })
 
   it('README 的路由表覆盖了全部路由（新增路由必须进表）', () => {
-    const registered = [...SRC.matchAll(/path: '\/api\/dsh-codegraph\/([a-z-]+)'/g)].map((m) => m[1])
+    const registered = [...SRC.matchAll(/path: '\/api\/dsh-codegraph\/([a-z/-]+)'/g)].map((m) => m[1])
     const missing = registered.filter((name) => !README.includes(`/api/dsh-codegraph/${name}`))
     expect(missing, `以下路由没写进 README 路由表：${missing.join(', ')}`).toEqual([])
   })

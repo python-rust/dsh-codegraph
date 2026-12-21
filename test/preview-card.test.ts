@@ -5,12 +5,12 @@
  * （`client.js` / `client-src/index.js`），而这个脚本是构建期工具。于是它自己的低级错误
  * 一路漏到手工运行时才炸：
  *
- *   实测（2026-09-22，加 P0 预览模式时）：把两个 `const` 声明写在 `htmlPath` 之后，
- *   `--fallback` 直接 `ReferenceError: Cannot access 'perAgent' before initialization`
+ *   实测（2026-09-22，加预览模式时）：把两个 `const` 声明写在 `htmlPath` 之后，
+ *   模式开关直接 `ReferenceError: Cannot access ... before initialization`
  *   —— 正是 `client-lint.mjs` 头注释里列的第 1 类错误（TS2448「块级变量先用后声明」），
  *   只是发生在一个它不覆盖的文件里。
  *
- * 所以这里不是「读源码断言字符串」（那样只能测出我刚好想到的形状），而是**真的把三个
+ * 所以这里不是「读源码断言字符串」（那样只能测出我刚好想到的形状），而是**真的把各个
  * 模式各跑一遍**：脚本 0.4s 就能跑完、产物落在包内 `.preview/`（已在 .gitignore），
  * 完全负担得起。跑得动 = 没有引用错误、没有 TDZ、选项解析可用。
  */
@@ -37,33 +37,81 @@ const render = (args, outName) => {
   return readFileSync(out, 'utf8')
 }
 
-describe('卡片预览渲染器：三种模式都要能跑出产物', () => {
-  it('默认（managed）：能渲染，且**不**出现 per-agent 生效文案', () => {
+describe('卡片预览渲染器：bridge-only 各档都要能跑出产物', () => {
+  const LEGACY_COPY = ['per-agent', 'per-workspace', '跟随当前项目', '设为默认项目', 'MCP 常驻子进程上限', '空闲回收', '切回 managed', '托管行']
+
+  it('默认（bridge ready）：显示唯一模式状态、当前项目与三个开关，不出现旧模式控件', () => {
     const html = render([], 'codegraph-card.html')
-    expect(html).toContain('per-agent MCP 隔离')
-    expect(html, 'managed 态下不该显示「生效中」').not.toContain('per-agent 生效中')
-    expect(html, 'managed 态下不该显示退回警告').not.toContain('已退回 managed')
+    expect(html).toContain('MCP 桥接：ready · 已注册 1 个代理工具 · 上游暴露 1 个工具')
+    expect(html).toContain('设为当前项目')
+    expect(html).toContain('启用 MCP 桥接')
+    expect(html).toContain('向 agent 公告能力')
+    expect(html).toContain('注入使用指引')
+    // POST /default-path 允许未索引目录：未索引项目也能点「设为当前项目」，文案说明下一步
+    expect(html).toContain('未索引，设为当前项目后可在卡片里初始化索引')
+    for (const legacy of LEGACY_COPY) {
+      expect(html, `旧模式文案残留：${legacy}`).not.toContain(legacy)
+    }
+    // 默认 bridge 就绪时问题区完全不渲染（问题区在目标项目与索引状态之间）
+    const plain = html.replace(/<style[\s\S]*?<\/style>/, '')
+    expect(plain).not.toContain('class="cg_alerts"')
   })
 
-  it('--per-agent：渲染生效态文案与挂载数', () => {
-    const html = render(['--per-agent'], 'codegraph-card-per-agent.html')
-    expect(html).toContain('per-agent 生效中')
-    expect(html).toContain('已挂载 2 个 agent')
+  it('--bridge-failed：显示 bridge.error 与下一步', () => {
+    const html = render(['--bridge-failed'], 'codegraph-card-bridge-failed.html')
+    expect(html).toContain('MCP 桥接：failed · 已注册 0 个代理工具 · 上游暴露 0 个工具')
+    expect(html, '必须显示桥接失败原因').toContain('state=failed')
+    expect(html, '必须透出 bridge.error 原文').toContain('upstream exploded: spawn codegraph ENOENT')
+    expect(html, '必须给出下一步（重新保存设置或重载插件）').toContain('重新保存设置或重载插件以重试启动')
+    for (const legacy of LEGACY_COPY) expect(html).not.toContain(legacy)
   })
 
-  it('--fallback：渲染「已退回 managed」的原因（这一档最容易写错，必须能离线看）', () => {
-    const html = render(['--fallback'], 'codegraph-card-fallback.html')
-    expect(html).toContain('per-agent 未生效，已退回 managed')
-    // 退回时不能说「生效中」——同时出现两句自相矛盾的文案就是卡片在骗用户
-    expect(html, '退回态下不该又说「生效中」').not.toContain('per-agent 生效中')
-    // T6：退回态同时是「托管行在 ≠ 工具在」的现场，reason + nextStep 都要渲染出来
-    expect(html, '工具为 0 时卡片必须说清原因').toContain('mcp__codegraph__* 不会注册')
-    expect(html, '工具为 0 时卡片必须给下一步').toContain('托管行才会写出来')
+  it('--bridge-blocked：显示迁移阻断原因（blockedReason）与下一步', () => {
+    const html = render(['--bridge-blocked'], 'codegraph-card-bridge-blocked.html')
+    expect(html).toContain('MCP 桥接：stopped')
+    expect(html, '必须显示 migrated blocked 原因').toContain('区块外的手工 codegraph 行')
+    expect(html, '必须给出下一步').toContain('重新保存设置以重试')
+    expect(html).toContain('MCP 桥接被旧配置迁移阻断')
+    for (const legacy of LEGACY_COPY) expect(html).not.toContain(legacy)
   })
 
-  it('T6：有工具时不渲染那条警告（警告只在 0 工具时出现）', () => {
-    const html = render(['--per-agent'], 'codegraph-card-per-agent.html')
-    expect(html, 'per-agent 有挂载时不该出现 0 工具警告').not.toContain('不会注册')
+  it('--bridge-off：mcpIntegration=false 时显示原因与下一步，且开关未勾选', () => {
+    const html = render(['--bridge-off'], 'codegraph-card-bridge-off.html')
+    expect(html).toContain('mcpIntegration=false')
+    expect(html, '必须给出开启方式').toContain('在卡片中开启 MCP 集成并保存设置')
+    expect(html, '必须显示原因与下一步').toContain('MCP 桥接已在设置中关闭')
+    expect(html).toContain('MCP 桥接：stopped')
+    // mcpIntegration 复选框不能是勾选态（公告 / 指引仍为 true）
+    expect(html).toContain('type="checkbox" checked="false"')
+    for (const legacy of LEGACY_COPY) expect(html).not.toContain(legacy)
+  })
+
+  it('--bridge-migrated：迁移完成提示 + 工具数来自真实字段', () => {
+    const html = render(['--bridge-migrated'], 'codegraph-card-bridge-migrated.html')
+    expect(html).toContain('MCP 桥接：ready · 已注册 2 个代理工具 · 上游暴露 2 个工具')
+    expect(html, '迁移完成要给出只读说明').toContain('旧配置迁移：已清理旧托管区块')
+    for (const legacy of LEGACY_COPY) expect(html).not.toContain(legacy)
+  })
+
+  it('所有 bridge-only 档都不提供切回旧模式或进程控制的入口', () => {
+    for (const [args, name] of [
+      [[], 'codegraph-card.html'],
+      [['--bridge-failed'], 'codegraph-card-bridge-failed.html'],
+      [['--bridge-blocked'], 'codegraph-card-bridge-blocked.html'],
+      [['--bridge-off'], 'codegraph-card-bridge-off.html'],
+      [['--bridge-migrated'], 'codegraph-card-bridge-migrated.html'],
+    ]) {
+      const html = render(args, name)
+      for (const forbidden of ['切回 managed', '已退回 managed', '关闭进程', '释放', 'per-agent', 'per-workspace']) {
+        expect(html, `${name} 不该出现：${forbidden}`).not.toContain(forbidden)
+      }
+    }
+  })
+
+  it('有工具时不渲染问题警告（警告只在 0 工具时出现）', () => {
+    const html = render(['--bridge-migrated'], 'codegraph-card-bridge-migrated.html')
+    expect(html, 'bridge ready 且 tools>0 时不该有问题区').not.toContain('class="cg_alerts"')
+    expect(html, '有工具时不该出现 0 工具警告').not.toContain('不会注册')
   })
 
   it('--busy：两级反馈都要出现（按钮自己 + 标题行全局）', () => {
@@ -137,12 +185,12 @@ describe('卡片预览渲染器：三种模式都要能跑出产物', () => {
     expect(telemetryAt, '遥测脚注应在诊断包行**之后**（原先在按钮与结果之间）').toBeGreaterThan(reportAt)
   })
 
-  it('--alert：两条「什么都干不了」的警告排在**数据之前**（不再埋在卡片最底部）', () => {
+  it('--alert：CLI 不可用的警告排在**数据之前**（不再埋在卡片最底部）', () => {
     /*
      * 用户问「Agent 集成这个是否有必要放在前面」。设置项留在后面是对的（配置一次、用很久），
-     * 但那一节里混着两条**问题警告**，它们的严重性是「什么都干不了」：
-     *   - CLI 探测不到 → systemPrompt 不注入，状态 / 搜索 / sync / 重建索引**全部报错**；
-     *   - 托管行指向的目录不是有效索引 → MCP 工具拿到错的/没有的项目上下文。
+     * 但那一节里混着**问题警告**，它们的严重性是「什么都干不了」：
+     *   - CLI 探测不到 → 使用指引不注入，状态 / 搜索 / sync / 重建索引**全部报错**；
+     *   - 桥接关闭 / 迁移阻断 / bridge 失败 → root 代理工具不可用。
      * 却渲染在「Agent 集成」——卡片的**最后一个分区**，要滚到底才看得见。
      * 现在挪进页面最前的「问题区」；健康时该区完全不渲染。
      */
@@ -155,7 +203,7 @@ describe('卡片预览渲染器：三种模式都要能跑出产物', () => {
     expect(alertsAt, '问题区应在目标项目之后').toBeGreaterThan(head('目标项目'))
     expect(alertsAt, '问题区应在索引状态之前（先看问题、再看数据）').toBeLessThan(head('索引状态'))
     expect(plain).toContain('探测不到可执行的 CLI 命令')
-    expect(plain).toContain('不是有效索引')
+    expect(plain, '旧托管行目录警告已删除').not.toContain('不是有效索引')
     // 「Agent 集成」里不该再有它们
     const agentSection = plain.slice(head('Agent 集成'))
     expect(agentSection, 'Agent 集成里不该再有 CLI 警告').not.toContain('探测不到可执行的 CLI 命令')
@@ -180,11 +228,19 @@ describe('卡片预览渲染器：三种模式都要能跑出产物', () => {
     expect(rule, 'cg_subtitle 不许 text-overflow：省略号就是用户看到的那半句').not.toContain('text-overflow')
   })
 
-  it('三种模式写不同文件（互不覆盖）', () => {
+  it('bridge-only 各档写不同文件（互不覆盖）', () => {
     render([], 'codegraph-card.html')
-    render(['--per-agent'], 'codegraph-card-per-agent.html')
-    render(['--fallback'], 'codegraph-card-fallback.html')
-    for (const name of ['codegraph-card.html', 'codegraph-card-per-agent.html', 'codegraph-card-fallback.html']) {
+    render(['--bridge-failed'], 'codegraph-card-bridge-failed.html')
+    render(['--bridge-blocked'], 'codegraph-card-bridge-blocked.html')
+    render(['--bridge-off'], 'codegraph-card-bridge-off.html')
+    render(['--bridge-migrated'], 'codegraph-card-bridge-migrated.html')
+    for (const name of [
+      'codegraph-card.html',
+      'codegraph-card-bridge-failed.html',
+      'codegraph-card-bridge-blocked.html',
+      'codegraph-card-bridge-off.html',
+      'codegraph-card-bridge-migrated.html',
+    ]) {
       expect(existsSync(join(previewDir, name)), `${name} 不存在`).toBe(true)
     }
   })
@@ -299,7 +355,7 @@ describe('卡片的两种宿主形态（汇总页在 / 不在）', () => {
     expect(html, '索引维护的日常动作不该再出现').not.toContain('>Sync<')
     expect(html, '符号搜索不该再出现').not.toContain('placeholder="搜索符号，例如 definePlugin"')
     // 目标项目 / 索引状态 / Agent 集成是「接线」，任何时候都留在卡片里
-    expect(html, '接线部分不该被裁掉').toContain('MCP 挂载')
+    expect(html, '接线部分不该被裁掉').toContain('MCP 桥接')
     expect(html, '索引状态不该被裁掉').toContain('class="cg_grid"')
   })
 })
@@ -386,3 +442,34 @@ describe('汇总页：从卡片搬过来的两档查询 + 初始化索引', () =
     expect(html, '未索引时不该再摆出同步').not.toContain('>同步<')
     expect(html, '未索引时不该再摆出清理锁').not.toContain('>清理锁<')
   })
+
+describe('「项目汇总」全局设置与概览：bridge-only', () => {
+  it('--summary --settings：只展示三个开关、当前项目与桥接状态，不含旧模式控件', () => {
+    const html = render(['--summary', '--settings'], 'codegraph-summary-settings.html')
+    expect(html, '缺少 GUI 当前项目').toContain('当前项目（GUI）')
+    expect(html, '当前项目按钮文案').toContain('把左栏选中的项目设为当前项目')
+    expect(html, '缺少公告开关').toContain('向 agent 公告能力')
+    expect(html, '缺少指引开关').toContain('注入使用指引')
+    expect(html, '缺少 MCP 桥接开关').toContain('启用 MCP 桥接')
+    expect(html, '缺少桥接状态').toContain('MCP 桥接：ready · 已注册 1 个代理工具 · 上游暴露 1 个工具')
+    for (const legacy of [
+      '跟随当前项目',
+      'per-agent',
+      'per-workspace',
+      'MCP 常驻子进程上限',
+      '空闲回收时间',
+      '默认项目',
+      '/summary/processes',
+      '释放',
+    ]) {
+      expect(html, `全局设置不该出现：${legacy}`).not.toContain(legacy)
+    }
+  })
+
+  it('--summary（概览）不再渲染进程情况/释放按钮', () => {
+    const html = render(['--summary'], 'codegraph-summary-features.html')
+    expect(html, '概览程序不应再嵌入进程表').not.toContain('进程情况')
+    expect(html, '旧进程按钮不该出现').not.toContain('关闭进程')
+    expect(html).not.toContain('cg_agentRow')
+  })
+})

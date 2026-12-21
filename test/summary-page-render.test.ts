@@ -144,3 +144,44 @@ describe('「项目汇总」页渲染冒烟', () => {
     expect(() => (icon as (props: unknown) => unknown)({ size: 20, active: false })).not.toThrow()
   })
 })
+
+describe('bridge-only 产物契约（client.js）', () => {
+  it('不再含旧模式路由、字段与控件', () => {
+    for (const legacy of [
+      'mcpScope',
+      'effectiveMcpScope',
+      'mcpScopeReason',
+      'followSession',
+      'maxMcpProcesses',
+      'idleRecycleMinutes',
+      'recommendedMaxMcpProcesses',
+      'agentMounts',
+      'summary/processes',
+      'installSessionReporter',
+      '/api/dsh-codegraph/follow',
+      '/api/dsh-codegraph/agents',
+      'processSectionCopy',
+      'nextRetryDelayMs',
+      'check.perAgent',
+      'check.followSession',
+      'panel.setDefaultTitle',
+    ]) {
+      expect(source, `client.js 不应再含：${legacy}`).not.toContain(legacy)
+    }
+  })
+
+  it('含 bridge-only 新字段与三个开关的实现', () => {
+    for (const token of [
+      'mcpIntegration',
+      'mcpTools',
+      'blockedReason',
+      'bridgeStatusView',
+      'summary.currentProject',
+      "toggleSetting('mcpIntegration'",
+      "handlers.patch({ mcpIntegration: value })",
+      'summary.checkMcpIntegration',
+    ]) {
+      expect(source, `client.js 缺少：${token}`).toContain(token)
+    }
+  })
+})
