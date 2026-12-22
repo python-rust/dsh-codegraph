@@ -60,7 +60,7 @@ import type { IndexMaintenance, IndexMaintenanceState } from './index-maintenanc
 import { createMetricsCollector, describeAdoption, emptyCounts, summarizeAdoption } from './adoption.js'
 import type { MetricsAccess, SessionLike } from './adoption.js'
 import { createProjectRegistry } from './project-registry.js'
-import type { ProjectEntry, ProjectSummary } from './project-registry.js'
+import type { ProjectEntry, ProjectSummary, RestoreResult, TrashEntry } from './project-registry.js'
 import { buildSummaryMessages, readProjectFacts } from './project-summary.js'
 import {
   assertStatusRoot,
@@ -89,7 +89,7 @@ export {
 }
 export { bucketToolCall, describeAdoption, emptyCounts, foldToolCall, summarizeAdoption } from './adoption.js'
 export type { AdoptionCounts, AdoptionSummary, AdoptionTable, MetricsAccess, ToolCallBucket } from './adoption.js'
-export type { ProjectEntry, ProjectSummary } from './project-registry.js'
+export type { ProjectEntry, ProjectSummary, RestoreResult, TrashEntry } from './project-registry.js'
 export { buildSummaryMessages, readProjectFacts } from './project-summary.js'
 export type { ProjectFacts } from './project-summary.js'
 export { indexState, locateIndex, resolveIndexedRoot } from './project-resolution.js'
@@ -1070,7 +1070,10 @@ interface MakeRoutesDeps {
   projects: {
     note(path: unknown, via: string, onlyIfNew?: boolean): void
     list(): ProjectEntry[]
+    trash(): TrashEntry[]
     remove(path: unknown): boolean
+    restore(path: unknown): RestoreResult
+    purge(path: unknown): boolean
     setHidden(path: unknown, hidden: boolean): boolean
     setSummary(path: unknown, summary: ProjectSummary | undefined): boolean
     /** 设置自定义项目名；`undefined` = 恢复目录名。 */
@@ -1242,6 +1245,7 @@ function makeRoutes(deps: MakeRoutesDeps): Array<{ kind: 'exact'; path: string; 
       indexedCount: items.filter((item) => item.indexed).length,
       effectivePath: currentDefaultPath(),
       defaultPath,
+      trash: projects.trash(),
     })
   }
 
@@ -1681,8 +1685,8 @@ function makeRoutes(deps: MakeRoutesDeps): Array<{ kind: 'exact'; path: string; 
       kind: 'exact',
       path: '/api/dsh-codegraph/summary/remove',
       handler: async (req, res) => {
-        // 从项目名单移除记录：只动注册表，不删目录、不删 .codegraph/。
-        // 移除后自动来源不会把它带回来；显式使用（MCP / status / 重新设为当前项目）可恢复。
+        // 从项目名单移除记录（软删除）：记录进回收站并保留元数据，不删目录、不删 .codegraph/。
+        // 移除后自动来源不会把它带回来；显式使用、回收站恢复或撤销可恢复。
         if (!guard(req, res, 'POST')) return
         const body = await readPostBody(req, res)
         if (body === undefined) return
@@ -1695,7 +1699,52 @@ function makeRoutes(deps: MakeRoutesDeps): Array<{ kind: 'exact'; path: string; 
           writeJson(res, 404, { error: '这个项目还没被登记过: ' + target })
           return
         }
-        writeJson(res, 200, { ok: true, path: target, projects: projects.list() })
+        writeJson(res, 200, { ok: true, path: target, projects: projects.list(), trash: projects.trash() })
+      },
+    },
+    {
+      kind: 'exact',
+      path: '/api/dsh-codegraph/summary/restore',
+      handler: async (req, res) => {
+        // 从回收站恢复：保留自定义名称/描述，并让项目重新可见。目录必须存在。
+        if (!guard(req, res, 'POST')) return
+        const body = await readPostBody(req, res)
+        if (body === undefined) return
+        const target = typeof body.path === 'string' ? body.path.trim() : ''
+        if (target === '') {
+          writeJson(res, 400, { error: '缺少 path 参数' })
+          return
+        }
+        const result = projects.restore(target)
+        if (result === 'not-found') {
+          writeJson(res, 404, { error: '这个项目不在已移除记录里: ' + target })
+          return
+        }
+        if (result === 'missing') {
+          writeJson(res, 409, { error: '目录已不存在，无法恢复: ' + target })
+          return
+        }
+        writeJson(res, 200, { ok: true, path: target, projects: projects.list(), trash: projects.trash() })
+      },
+    },
+    {
+      kind: 'exact',
+      path: '/api/dsh-codegraph/summary/purge',
+      handler: async (req, res) => {
+        // 彻底清除回收站里的一条元数据；removed 路径墓碑保留，自动来源仍被拦截。
+        if (!guard(req, res, 'POST')) return
+        const body = await readPostBody(req, res)
+        if (body === undefined) return
+        const target = typeof body.path === 'string' ? body.path.trim() : ''
+        if (target === '') {
+          writeJson(res, 400, { error: '缺少 path 参数' })
+          return
+        }
+        if (!projects.purge(target)) {
+          writeJson(res, 404, { error: '回收站里没有这条记录: ' + target })
+          return
+        }
+        writeJson(res, 200, { ok: true, path: target, projects: projects.list(), trash: projects.trash() })
       },
     },
     {

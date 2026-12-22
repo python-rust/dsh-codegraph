@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.js'
-import { createProjectRegistry } from '../src/project-registry.js'
+import { createProjectRegistry, MISSING_ARCHIVE_MS, TRASH_LIMIT, TRASH_RETENTION_MS } from '../src/project-registry.js'
 
 
 /*
@@ -134,6 +134,15 @@ function indexedProject(prefix: string): string {
   writeFileSync(join(dir, '.codegraph', 'codegraph.db'), Buffer.concat([Buffer.from('SQLite format 3\0', 'binary'), Buffer.alloc(84)]))
   // 统一解析按真实路径返回索引根（macOS 的 /var → /private/var），列表键也随之规范化。
   return realpathSync(dir)
+}
+
+let storeCounter = 0
+/** 每个用例用自己的登记表文件，避免共享默认 store 里的 removed/trash 相互影响。 */
+function uniqueStore(name: string): string {
+  const dir = join(isolatedHome, 'storages')
+  mkdirSync(dir, { recursive: true })
+  storeCounter += 1
+  return join(dir, `${name}-${process.pid}-${storeCounter}.json`)
 }
 
 describe('P2 项目列表', () => {
@@ -323,5 +332,292 @@ describe('P2 项目列表', () => {
     // 用户仍然可以手动移除失效记录（不要求目录存在）。
     expect(registry.remove(realMissing)).toBe(true)
     expect(registry.list().find((entry) => entry.path === realMissing)).toBeUndefined()
+  })
+
+  it('回收站接口：list 带 trash；remove/restore/purge 往返；缺失目录 restore 返回 409', async () => {
+    const repo = indexedProject('cg-proj-trash-route-')
+    const missingPath = join(homedir(), '.cg-missing-restore-route-' + process.pid + '-' + Date.now())
+    const { call } = mount({ defaultPath: missingPath, sessions: [{ header: { cwd: repo } }] })
+
+    const list = await call('/api/dsh-codegraph/summary/list')
+    expect(list.status).toBe(200)
+    expect(Array.isArray(list.body?.trash)).toBe(true)
+    const projectsList = await call('/api/dsh-codegraph/projects')
+    expect(projectsList.status).toBe(200)
+    expect(Array.isArray(projectsList.body?.trash)).toBe(true)
+
+    const removed = await call('/api/dsh-codegraph/summary/remove', { method: 'POST', body: { path: repo } })
+    expect(removed.status).toBe(200)
+    expect((removed.body?.trash as Array<Record<string, unknown>>).find((item) => item.path === repo))
+      .toMatchObject({ reason: 'user' })
+
+    const restored = await call('/api/dsh-codegraph/summary/restore', { method: 'POST', body: { path: repo } })
+    expect(restored.status).toBe(200)
+    expect((restored.body?.projects as Array<{ path: string }>).map((item) => item.path)).toContain(repo)
+
+    // 彻底清除后，removed 墓碑仍在：会话与工作区自动 seed 不能回填；显式状态查询可以。
+    await call('/api/dsh-codegraph/summary/remove', { method: 'POST', body: { path: repo } })
+    const purged = await call('/api/dsh-codegraph/summary/purge', { method: 'POST', body: { path: repo } })
+    expect(purged.status).toBe(200)
+    expect((purged.body?.trash as Array<{ path: string }>).map((item) => item.path)).not.toContain(repo)
+    const afterPurge = await call('/api/dsh-codegraph/projects')
+    expect((afterPurge.body?.projects as Array<{ path: string }>).map((item) => item.path)).not.toContain(repo)
+    const status = await call('/api/dsh-codegraph/status', { url: `/api/dsh-codegraph/status?path=${encodeURIComponent(repo)}` })
+    expect(status.status).toBe(200)
+
+    // 默认项目目录不存在：移除后在回收站，但 restore 必须拒绝（不能恢复一个不存在的目录）。
+    const missingRemoved = await call('/api/dsh-codegraph/summary/remove', { method: 'POST', body: { path: missingPath } })
+    expect(missingRemoved.status).toBe(200)
+    const missingRestore = await call('/api/dsh-codegraph/summary/restore', { method: 'POST', body: { path: missingPath } })
+    expect(missingRestore.status).toBe(409)
+
+    expect((await call('/api/dsh-codegraph/summary/restore', { method: 'POST', body: {} })).status).toBe(400)
+    expect((await call('/api/dsh-codegraph/summary/purge', { method: 'POST', body: {} })).status).toBe(400)
+    expect((await call('/api/dsh-codegraph/summary/restore', { method: 'POST', body: { path: '/tmp/cg-no-such-removed' } })).status).toBe(404)
+    expect((await call('/api/dsh-codegraph/summary/purge', { method: 'POST', body: { path: '/tmp/cg-no-such-purged' } })).status).toBe(404)
+    expect((await call('/api/dsh-codegraph/summary/restore')).status).toBe(405)
+    expect((await call('/api/dsh-codegraph/summary/purge')).status).toBe(405)
+    rmStubDir(repo)
+  })
+
+  it('移除进回收站并保留元数据；恢复后隐藏状态清除、名称与摘要还原', () => {
+    const store = uniqueStore('trash-remove')
+    const dir = mkdtempSync(join(tmpdir(), 'cg-trash-remove-'))
+    const registry = createProjectRegistry(store)
+    registry.note(dir, 'MCP 调用')
+    expect(registry.setDisplayName(dir, '我的项目')).toBe(true)
+    expect(registry.setSummary(dir, {
+      text: '手写描述',
+      at: 1,
+      model: 'manual',
+      basis: { fileCount: 0, lastIndexed: '' },
+      source: 'manual',
+    })).toBe(true)
+    expect(registry.setHidden(dir, true)).toBe(true)
+
+    expect(registry.remove(dir)).toBe(true)
+    expect(registry.list().find((entry) => entry.path === dir)).toBeUndefined()
+    const trashed = registry.trash().find((entry) => entry.path === dir)
+    expect(trashed).toMatchObject({ path: dir, name: '我的项目', displayName: '我的项目', missing: false, reason: 'user' })
+    expect(trashed?.summary?.text).toBe('手写描述')
+
+    // 自动来源看到 removed 墓碑后不能复活；恢复后元数据仍在。
+    registry.note(dir, '宿主工作区', true)
+    expect(registry.list().find((entry) => entry.path === dir)).toBeUndefined()
+    expect(registry.restore(dir)).toBe('restored')
+    const restored = registry.list().find((entry) => entry.path === dir)
+    expect(restored).toMatchObject({ name: '我的项目', displayName: '我的项目', hidden: false, missing: false })
+    expect(restored?.summary?.text).toBe('手写描述')
+    expect(registry.trash().find((entry) => entry.path === dir)).toBeUndefined()
+
+    // 再次移除后不用 restore 按钮，显式使用（MCP / status / 设为当前项目）也能从回收站
+    // 取回元数据并重新可见。
+    expect(registry.remove(dir)).toBe(true)
+    registry.note(dir, 'MCP 调用')
+    const explicit = registry.list().find((entry) => entry.path === dir)
+    expect(explicit).toMatchObject({ displayName: '我的项目', hidden: false })
+    expect(explicit?.summary?.text).toBe('手写描述')
+    expect(registry.trash().find((entry) => entry.path === dir)).toBeUndefined()
+
+    registry.flush()
+    const saved = JSON.parse(readFileSync(store, 'utf8')) as { version: number; trash: Array<{ path: string }> }
+    expect(saved.version).toBe(2)
+    expect(saved.trash.find((entry) => entry.path === dir)).toBeUndefined()
+    rmStubDir(dir)
+  })
+
+  it('目录缺失的回收站记录不能恢复；purge 后仍阻止自动来源，显式使用可重新登记', () => {
+    const store = uniqueStore('trash-purge')
+    const base = mkdtempSync(join(tmpdir(), 'cg-trash-purge-'))
+    const missing = join(base, 'gone-project')
+    const registry = createProjectRegistry(store, { isEphemeral: () => false })
+    registry.note(missing, 'MCP 调用')
+    registry.setDisplayName(missing, '缺失项目')
+    expect(registry.remove(missing)).toBe(true)
+    expect(registry.restore(missing)).toBe('missing')
+    expect(registry.trash().find((entry) => entry.path === missing)).toMatchObject({ missing: true, reason: 'user' })
+
+    expect(registry.purge(missing)).toBe(true)
+    expect(registry.trash().find((entry) => entry.path === missing)).toBeUndefined()
+    registry.note(missing, '宿主工作区', true)
+    expect(registry.list().find((entry) => entry.path === missing)).toBeUndefined()
+    registry.note(missing, 'MCP 调用')
+    expect(registry.list().find((entry) => entry.path === missing)).toMatchObject({ missing: true })
+    rmStubDir(base)
+  })
+
+  it('非临时目录连续缺失 30 天进回收站（missingSince 落盘），目录回来清除计时，回收站 30 天后只清元数据', () => {
+    const store = uniqueStore('trash-grace')
+    const base = mkdtempSync(join(tmpdir(), 'cg-trash-grace-'))
+    const project = join(base, 'project')
+    const t0 = 1_800_000_000_000
+    let now = t0
+    const registry = createProjectRegistry(store, { isEphemeral: () => false, now: () => now })
+    registry.note(project, 'MCP 调用')
+    registry.setDisplayName(project, '外接盘项目')
+
+    expect(registry.list().find((entry) => entry.path === project)).toMatchObject({ missing: true })
+    registry.flush()
+    const persisted = JSON.parse(readFileSync(store, 'utf8')) as {
+      projects: Array<{ path: string; missingSince?: number }>
+      trash: unknown[]
+    }
+    expect(persisted.projects.find((entry) => entry.path === project)?.missingSince).toBe(t0)
+    expect(persisted.trash).toEqual([])
+
+    now = t0 + MISSING_ARCHIVE_MS - 1
+    const reloaded = createProjectRegistry(store, { isEphemeral: () => false, now: () => now })
+    expect(reloaded.list().find((entry) => entry.path === project)).toMatchObject({ missing: true })
+    expect(reloaded.list().find((entry) => entry.path === project)?.displayName).toBe('外接盘项目')
+    expect(reloaded.trash()).toHaveLength(0)
+
+    // 目录回来：缺失计时清除，仍是原项目且元数据不丢。
+    mkdirSync(project, { recursive: true })
+    expect(reloaded.list().find((entry) => entry.path === project)).toMatchObject({ missing: false, displayName: '外接盘项目' })
+    reloaded.flush()
+    const afterReturn = JSON.parse(readFileSync(store, 'utf8')) as {
+      projects: Array<{ path: string; missingSince?: number }>
+    }
+    expect(afterReturn.projects.find((entry) => entry.path === project)?.missingSince).toBeUndefined()
+
+    // 再次缺失：重新计时，29 天仍保留，满 30 天进回收站。
+    rmSync(project, { recursive: true, force: true })
+    expect(reloaded.list().find((entry) => entry.path === project)).toMatchObject({ missing: true })
+    now += MISSING_ARCHIVE_MS - 1
+    expect(reloaded.list().find((entry) => entry.path === project)).toBeDefined()
+    expect(reloaded.trash().find((entry) => entry.path === project)).toBeUndefined()
+    now += 1
+    expect(reloaded.list().find((entry) => entry.path === project)).toBeUndefined()
+    expect(reloaded.trash().find((entry) => entry.path === project)).toMatchObject({
+      missing: true,
+      reason: 'missing',
+      displayName: '外接盘项目',
+    })
+
+    // 回收站 30 天后元数据清理，removed 墓碑继续拦截自动来源。
+    now += TRASH_RETENTION_MS + 1
+    expect(reloaded.trash().find((entry) => entry.path === project)).toBeUndefined()
+    reloaded.note(project, '宿主工作区', true)
+    expect(reloaded.list().find((entry) => entry.path === project)).toBeUndefined()
+    rmStubDir(base)
+  })
+
+  it('系统临时目录缺失直接进回收站（ephemeral）并保留元数据，不是硬删', () => {
+    const store = uniqueStore('trash-ephemeral')
+    const project = join(tmpdir(), 'cg-ephemeral-trash-' + process.pid + '-' + Date.now())
+    const isEphemeral = (path: string) => path === project
+    const registry = createProjectRegistry(store, { isEphemeral })
+    registry.note(project, 'MCP 调用')
+    registry.setDisplayName(project, '临时登记')
+    registry.setSummary(project, {
+      text: '临时描述',
+      at: 1,
+      model: 'manual',
+      basis: { fileCount: 0, lastIndexed: '' },
+      source: 'manual',
+    })
+
+    expect(registry.list().find((entry) => entry.path === project)).toBeUndefined()
+    expect(registry.trash().find((entry) => entry.path === project)).toMatchObject({
+      path: project,
+      name: '临时登记',
+      missing: true,
+      reason: 'ephemeral',
+    })
+    expect(registry.trash().find((entry) => entry.path === project)?.summary?.text).toBe('临时描述')
+
+    registry.flush()
+    const reloaded = createProjectRegistry(store, { isEphemeral })
+    expect(reloaded.trash().find((entry) => entry.path === project)).toMatchObject({ reason: 'ephemeral', displayName: '临时登记' })
+    reloaded.note(project, '宿主工作区', true)
+    expect(reloaded.list().find((entry) => entry.path === project)).toBeUndefined()
+  })
+
+  it('v1 removed 迁移为 legacy 回收站；v2 清理后重载不会从 removed 重建', () => {
+    const store = uniqueStore('migrate-v1')
+    const removedPath = join(homedir(), '.cg-legacy-removed-' + process.pid + '-' + Date.now())
+    writeFileSync(store, JSON.stringify({ version: 1, projects: [], removed: [removedPath] }))
+    const registry = createProjectRegistry(store)
+    expect(registry.trash().find((entry) => entry.path === removedPath)).toMatchObject({
+      path: removedPath,
+      reason: 'legacy',
+      missing: true,
+    })
+
+    expect(registry.purge(removedPath)).toBe(true)
+    registry.flush()
+    const saved = JSON.parse(readFileSync(store, 'utf8')) as { version: number; removed: string[]; trash: unknown[] }
+    expect(saved.version).toBe(2)
+    expect(saved.removed).toContain(removedPath)
+
+    const reloaded = createProjectRegistry(store)
+    expect(reloaded.trash().find((entry) => entry.path === removedPath)).toBeUndefined()
+    reloaded.note(removedPath, '宿主工作区', true)
+    expect(reloaded.list().find((entry) => entry.path === removedPath)).toBeUndefined()
+  })
+
+  it('回收站超过上限时只保留最近的 200 条，removed 墓碑不受影响', () => {
+    const store = uniqueStore('trash-cap')
+    const paths = Array.from({ length: TRASH_LIMIT + 1 }, (_, index) => join(homedir(), `.cg-trash-cap-${process.pid}-${index}`))
+    writeFileSync(store, JSON.stringify({ version: 1, projects: [], removed: paths }))
+    const registry = createProjectRegistry(store)
+    expect(registry.trash()).toHaveLength(TRASH_LIMIT)
+    expect(registry.trash().every((entry) => entry.reason === 'legacy')).toBe(true)
+    const blocked = paths[0]
+    registry.note(blocked, '宿主工作区', true)
+    expect(registry.list().find((entry) => entry.path === blocked)).toBeUndefined()
+  })
+
+  it('v2 的坏 projects/trash 行逐条跳过，不影响有效记录', () => {
+    const store = uniqueStore('corrupt-v2')
+    const dir = mkdtempSync(join(tmpdir(), 'cg-registry-good-'))
+    writeFileSync(store, JSON.stringify({
+      version: 2,
+      projects: [
+        null,
+        { path: 42 },
+        { path: dir, via: 'MCP 调用', lastSeenAt: 123, hidden: false, missingSince: 'bad' },
+      ],
+      removed: ['/cg-legacy-bad-row'],
+      trash: [
+        null,
+        { path: 7 },
+        { path: '/cg-legacy-bad-row', removedAt: 'bad', reason: 'weird', via: 'MCP 调用' },
+      ],
+    }))
+    const registry = createProjectRegistry(store)
+    expect(registry.list().find((entry) => entry.path === dir)).toMatchObject({ missing: false, indexed: false })
+    expect(registry.trash().find((entry) => entry.path === '/cg-legacy-bad-row')).toMatchObject({
+      reason: 'legacy',
+      missing: true,
+    })
+    rmStubDir(dir)
+  })
+
+  it('version 2 的 trash 形状损坏时不从 removed 重建 legacy', () => {
+    const store = uniqueStore('v2-bad-trash')
+    const tombstone = join(homedir(), '.cg-v2-bad-trash-' + process.pid + '-' + Date.now())
+    writeFileSync(store, JSON.stringify({ version: 2, projects: [], removed: [tombstone], trash: {} }))
+    const registry = createProjectRegistry(store)
+    expect(registry.trash()).toEqual([])
+    registry.note(tombstone, '宿主工作区', true)
+    expect(registry.list().find((entry) => entry.path === tombstone)).toBeUndefined()
+  })
+
+  it('载入 v1 后无需其他操作会在防抖后写回 v2，legacy removedAt 不因重启重置', async () => {
+    const store = uniqueStore('autosave-v1')
+    const removedPath = join(homedir(), '.cg-autosave-removed-' + process.pid + '-' + Date.now())
+    writeFileSync(store, JSON.stringify({ version: 1, projects: [], removed: [removedPath] }))
+    const registry = createProjectRegistry(store)
+    expect(registry.trash().find((entry) => entry.path === removedPath)).toMatchObject({ reason: 'legacy' })
+    await new Promise((resolve) => setTimeout(resolve, 650))
+    const saved = JSON.parse(readFileSync(store, 'utf8')) as {
+      version: number
+      trash: Array<{ path: string; reason: string; removedAt: number }>
+    }
+    expect(saved.version).toBe(2)
+    const migrated = saved.trash.find((entry) => entry.path === removedPath)
+    expect(migrated).toMatchObject({ reason: 'legacy' })
+    expect(Number.isFinite(migrated?.removedAt)).toBe(true)
   })
 })

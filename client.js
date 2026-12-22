@@ -54,6 +54,40 @@ window.__ModuleLoader__.load({
         ?? entries[0]?.path ?? ''
     }
 
+    /**
+     * 把 /summary/list 以及 remove / restore / purge / visibility 的响应并入列表状态。
+     *
+     * 兼容边界（旧服务端）：
+     *   - `trash` 缺席时保留已有回收站列表；页面首次加载时退回 []。
+     *   - `projects` 不是数组时返回 null，让调用方回退到完整重新加载。
+     *   - 响应不带 effectivePath 时保留原值（remove/restore/purge 不带它）。
+     */
+    function mergeSummaryListState(prev, data) {
+      const payload = data && typeof data === 'object' ? data : {}
+      if (!Array.isArray(payload.projects)) return null
+      const previous = prev && prev.kind === 'ready' ? prev : null
+      const trash = Array.isArray(payload.trash)
+        ? payload.trash
+        : (previous !== null && Array.isArray(previous.trash) ? previous.trash : [])
+      const effectivePath = payload.effectivePath ?? payload.defaultPath
+        ?? (previous !== null ? previous.effectivePath : '')
+      return {
+        kind: 'ready',
+        projects: payload.projects,
+        trash,
+        effectivePath: String(effectivePath ?? ''),
+      }
+    }
+
+    /** 「已移除」视图的过滤：与可见性面板同口径（名字或路径包含关键词，忽略大小写）。 */
+    function filterTrashEntries(trash, query) {
+      const entries = Array.isArray(trash) ? trash : []
+      const keyword = String(query ?? '').trim().toLowerCase()
+      if (keyword === '') return entries
+      return entries.filter((entry) => String(entry?.name ?? entry?.displayName ?? '').toLowerCase().includes(keyword)
+        || String(entry?.path ?? '').toLowerCase().includes(keyword))
+    }
+
     function pendingFiles(status) {
       const changes = status?.pendingChanges ?? status?.index?.pendingChanges
       return ['added', 'modified', 'removed'].reduce((total, key) => {
@@ -1357,17 +1391,32 @@ window.__ModuleLoader__.load({
       'summary.diagnoseLoadFailed': '读取诊断信息失败：{error}',
       'summary.missingProject': '目录已不存在',
       'summary.missingTitle': '这个项目的目录已不存在',
-      'summary.missingHint': '它已从左侧主列表自动隐藏。如果目录只是暂时不可用（例如外接盘未挂载），重新可访问后会自动回来；确认不再需要时，可以从列表移除记录。',
+      'summary.missingHint': '它已从左侧主列表自动隐藏。如果目录只是暂时不可用（例如外接盘未挂载），重新可访问后会自动回来；从列表移除会进入「已移除」并保留 30 天，30 天后自动清理；目录恢复后可在「已移除」里恢复。',
       'summary.indexed': '已索引',
       'summary.notIndexed': '未索引',
       'summary.selectHint': '从左侧选一个项目，这里会显示它的全部信息。',
       'summary.settings': '全局设置',
       'summary.visibilityToggle': '已显示 {shown} / 共 {total}，点击选择要显示的项目',
-      'summary.visibilityPanelHint': '取消勾选即隐藏；目录已不存在的条目会自动隐藏，右侧按钮从列表移除记录',
+      'summary.visibilityPanelHint': '取消勾选即隐藏；目录已不存在的条目会自动隐藏，右侧按钮从列表移除并进入「已移除」；已移除的记录保留 30 天，30 天后自动清理',
       'summary.showAll': '全部显示',
       'summary.removeProject': '从列表移除',
       'summary.removeProjectConfirm': '确认移除',
-      'summary.removeProjectTitle': '从列表移除记录（不删除目录或索引）；之后用 MCP 访问会重新登记',
+      'summary.removeProjectTitle': '从列表移除记录（不删除目录或索引）；目录可用时可在「已移除」里恢复，保留 30 天后自动清理',
+      'summary.restore': '恢复',
+      'summary.restoreProjectTitle': '恢复到项目列表（名称、摘要等登记信息一并还原）',
+      'summary.restoreUnavailable': '目录已不存在，无法恢复',
+      'summary.purge': '彻底清除',
+      'summary.purgeConfirm': '确认彻底清除',
+      'summary.purgeProjectTitle': '彻底清除这条回收站记录（不删除磁盘目录或索引）',
+      'summary.purgeMissing': '目录已不存在，彻底清除只删除登记记录',
+      'summary.trashToggle': '已移除（{n}）',
+      'summary.trashBack': '返回项目',
+      'summary.trashEmpty': '没有已移除的项目',
+      'summary.trashHint': '已移除的记录保留 30 天，30 天后自动清理；目录已不存在的记录只能彻底清除',
+      'summary.trashRemovedAt': '移除于 {time}',
+      'summary.undoRemoved': '已从列表移除「{name}」',
+      'summary.removedMissingNotice': '已从列表移除「{name}」；目录已不存在，记录保留在「已移除」30 天',
+      'summary.undo': '撤销',
       'summary.visibilityEmpty': '没有匹配的项目',
       'summary.tabOverview': '概览',
       'summary.tabStructure': '结构',
@@ -1787,17 +1836,32 @@ window.__ModuleLoader__.load({
       'summary.diagnoseLoadFailed': 'Could not read diagnostics: {error}',
       'summary.missingProject': 'Directory missing',
       'summary.missingTitle': 'This project’s directory no longer exists',
-      'summary.missingHint': 'It is hidden from the main list automatically. If the directory is only temporarily unavailable (for example an unmounted external drive), it returns when accessible again; remove the record when you no longer need it.',
+      'summary.missingHint': 'It is hidden from the main list automatically. If the directory is only temporarily unavailable (for example an unmounted external drive), it returns when accessible again; removing the record moves it to “Removed”, where it is kept for 30 days and then cleaned up automatically; once the directory is available again it can be restored from “Removed”.',
       'summary.indexed': 'Indexed',
       'summary.notIndexed': 'Not indexed',
       'summary.selectHint': 'Pick a project on the left to see everything about it here.',
       'summary.settings': 'Global settings',
       'summary.visibilityToggle': 'Showing {shown} of {total}; click to choose',
-      'summary.visibilityPanelHint': 'Uncheck to hide; entries whose directory is missing are hidden automatically, and the button on the right removes the record',
+      'summary.visibilityPanelHint': 'Uncheck to hide; entries whose directory is missing are hidden automatically, and the button on the right removes the record and moves it to “Removed”; removed records are kept for 30 days and then cleaned up automatically',
       'summary.showAll': 'Show all',
       'summary.removeProject': 'Remove from list',
       'summary.removeProjectConfirm': 'Confirm removal',
-      'summary.removeProjectTitle': 'Remove this record from the list (directory and index are kept); using it again via MCP registers it again',
+      'summary.removeProjectTitle': 'Remove this record from the list (directory and index are kept); when the directory is available it can be restored from “Removed” and is cleaned up automatically after 30 days',
+      'summary.restore': 'Restore',
+      'summary.restoreProjectTitle': 'Restore to the project list (name, summary and other metadata are kept)',
+      'summary.restoreUnavailable': 'The directory no longer exists; it cannot be restored',
+      'summary.purge': 'Delete permanently',
+      'summary.purgeConfirm': 'Confirm permanent delete',
+      'summary.purgeProjectTitle': 'Permanently delete this removed record (the directory and index are kept)',
+      'summary.purgeMissing': 'The directory no longer exists; permanent delete only removes the record',
+      'summary.trashToggle': 'Removed ({n})',
+      'summary.trashBack': 'Back to projects',
+      'summary.trashEmpty': 'No removed projects',
+      'summary.trashHint': 'Removed records are kept for 30 days and then cleaned up automatically; records whose directory is missing can only be deleted permanently',
+      'summary.trashRemovedAt': 'Removed {time}',
+      'summary.undoRemoved': 'Removed “{name}” from the list',
+      'summary.removedMissingNotice': 'Removed “{name}” from the list; the directory is missing, so the record stays in “Removed” for 30 days',
+      'summary.undo': 'Undo',
       'summary.visibilityEmpty': 'No matching projects',
       'summary.tabOverview': 'Overview',
       'summary.tabStructure': 'Structure',
@@ -2295,6 +2359,12 @@ window.__ModuleLoader__.load({
       '.cgs_visFoot{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px 2px}',
       '.cgs_visHint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.cgs_visAll{flex:none;padding:0;background:0 0;border:0;color:var(--dsw-alias-state-business-primary);font-family:inherit;font-size:11px;line-height:16px;cursor:pointer}',
+      '.cgs_visAll:disabled{opacity:.4;cursor:not-allowed}',
+      '.cgs_visFootActions{flex:none;display:flex;align-items:center;gap:6px}',
+      // 回收站行：左侧名称/路径/移除时间可收缩，右侧恢复与彻底清除不换行。
+      '.cgs_visInfo{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}',
+      '.cgs_visTime{font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
+      '.cgs_visActions{flex:none;display:flex;align-items:center;gap:2px}',
       // 搜索框走宿主输入档：显式 height + token 圆角（否则与同排控件上下沿差 2px）。
       '.cgs_search{width:100%;height:30px;box-sizing:border-box;padding:0 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
       '.cgs_search:focus{border-color:var(--dsw-alias-state-business-primary)}',
@@ -2464,6 +2534,9 @@ window.__ModuleLoader__.load({
       '.cgs_pre{max-height:260px;overflow:auto;margin:0;padding:10px 12px;font-size:11px;line-height:16px;font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);white-space:pre-wrap;word-break:break-all}',
       '.cgs_msgOk{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-success-primary)}',
       '.cgs_msgErr{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary)}',
+      // 软删除后的撤销条：独立于设置页的 message，常驻项目主区顶部。
+      '.cgs_undo{display:flex;align-items:center;gap:8px;padding:8px 10px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md)}',
+      '.cgs_undoText{flex:1;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}',
       '.cgs_msgWarn{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-state-error-primary))}',
       // 行内隐藏按钮：默认透明，悬停或键盘聚焦时出现（不抢走「点这一行切换项目」的主操作）。
       '.cgs_itemMain{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:8px 10px;background:0 0;border:0;color:inherit;font-family:inherit;text-align:left;cursor:pointer}',
@@ -6035,6 +6108,12 @@ window.__ModuleLoader__.load({
       const [visQuery, setVisQuery] = React.useState('')
       // 点第一下进入确认态，第二下才真正从项目名单移除记录。
       const [removeConfirm, setRemoveConfirm] = React.useState('')
+      // 可见性面板的「已移除」视图；关闭或重开面板时回到项目视图。
+      const [showTrash, setShowTrash] = React.useState(false)
+      // 彻底清除也要两步确认：第一次点击进入确认态，第二次才真的发请求。
+      const [purgeConfirm, setPurgeConfirm] = React.useState('')
+      // 软删除后的可撤销提示：约 10 秒后自动消失。
+      const [undo, setUndo] = React.useState(null)
       const visibilityChipRef = React.useRef(null)
       const visibilityPanelRef = React.useRef(null)
       // 点面板外面就收起（作用域判定写在同一处理器里——client-lint 检查三的口径）。
@@ -6047,10 +6126,20 @@ window.__ModuleLoader__.load({
           if (visibilityChipRef.current !== null && visibilityChipRef.current.contains(target)) return
           setShowVisibility(false)
           setRemoveConfirm('')
+          setPurgeConfirm('')
+          setShowTrash(false)
         }
         document.addEventListener('click', onDocumentClick)
         return () => document.removeEventListener('click', onDocumentClick)
       }, [showVisibility])
+      // 「撤销」提示约 10 秒后自动消失；清理定时器，避免卸载后还 setState。
+      React.useEffect(() => {
+        if (undo === null) return undefined
+        const timer = window.setTimeout(() => {
+          setUndo((current) => (current !== null && current.path === undo.path ? null : current))
+        }, 10000)
+        return () => window.clearTimeout(timer)
+      }, [undo])
       const [tab, setTab] = React.useState('overview')
       const [detailState, setDetailState] = React.useState({ kind: 'idle' })
       // 维护页做完 sync/index 之后要重拉一次 status。
@@ -6101,11 +6190,12 @@ window.__ModuleLoader__.load({
         try {
           const data = await api('/api/dsh-codegraph/summary/list', { cache: 'no-store' })
           if (seq !== listSeq.current) return
-          const projects = Array.isArray(data.projects) ? data.projects : []
-          setListState({
-            kind: 'ready', projects,
-            effectivePath: String(data.effectivePath ?? data.defaultPath ?? ''),
+          const payload = data && typeof data === 'object' ? data : {}
+          const next = mergeSummaryListState(null, {
+            ...payload,
+            projects: Array.isArray(payload.projects) ? payload.projects : [],
           })
+          if (next !== null) setListState(next)
         } catch (error) {
           if (seq === listSeq.current) setListState((prev) => prev.kind === 'ready'
             ? { ...prev, error: summaryErrorText(error) }
@@ -6227,9 +6317,9 @@ window.__ModuleLoader__.load({
             // 接口已回整张名单，直接用它：不再二次拉取，也就没有「loading → 重挂 → 滚动归零」那一下抖动
             if (Array.isArray(data.projects)) {
               listSeq.current++
-              setListState((prev) => (prev.kind === 'ready'
-                ? { kind: 'ready', projects: data.projects, effectivePath: prev.effectivePath }
-                : { kind: 'ready', projects: data.projects, effectivePath: '' }))
+              // 只更新 projects：回收站视图仍由现有 trash 驱动。
+              setListState((prev) => mergeSummaryListState(prev, { projects: data.projects })
+                ?? { kind: 'ready', projects: data.projects, trash: [], effectivePath: '' })
             } else {
               loadList()
             }
@@ -6238,12 +6328,28 @@ window.__ModuleLoader__.load({
           .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
       }
 
+      /** remove / restore / purge 的响应：用响应里的 projects 与 trash 更新列表；缺 projects 时重新拉取。 */
+      const applyListMutation = (data) => {
+        if (Array.isArray(data.projects)) {
+          listSeq.current++
+          setListState((prev) => mergeSummaryListState(prev, data) ?? prev)
+        } else {
+          loadList()
+        }
+      }
+
       /**
-       * 从项目名单移除记录：只动注册表，不删目录和 .codegraph/。第一次点击进入确认态，
-       * 第二次才发请求；移除后自动来源不会把它带回来，显式用 MCP 访问会重新登记。
+       * 从项目名单移除记录：进回收站（软删除），只动注册表，不删目录和 .codegraph/。第一次
+       * 点击进入确认态，第二次才发请求；成功后可在项目主区撤销，或从「已移除」里恢复。
        */
       const removeProjectNow = (path) => {
         setMessage(undefined)
+        // 名字随移除从列表消失，撤销提示要在请求前先记下来。
+        const removedEntry = projects.find((entry) => entry.path === path)
+        const name = String(removedEntry?.name ?? path)
+        // 目录已不存在时服务端不允许恢复（恢复必须让用户看到一个可用项目），
+        // 所以这条提示只说明记录仍在「已移除」里，不提供点了必然失败的「撤销」。
+        const undoable = removedEntry?.missing !== true
         api('/api/dsh-codegraph/summary/remove', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -6251,14 +6357,10 @@ window.__ModuleLoader__.load({
         })
           .then((data) => {
             if (selectedPath === path) setSelectedPath('')
-            if (Array.isArray(data.projects)) {
-              listSeq.current++
-              setListState((prev) => (prev.kind === 'ready'
-                ? { kind: 'ready', projects: data.projects, effectivePath: prev.effectivePath }
-                : { kind: 'ready', projects: data.projects, effectivePath: '' }))
-            } else {
-              loadList()
-            }
+            applyListMutation(data)
+            // 软删除：约 10 秒内可在项目主区撤销（目录缺失时只提示已进入回收站）。
+            setUndo({ path, name, undoable })
+            setMessage(undefined)
             if (showSettings) loadGlobal()
           })
           .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
@@ -6272,6 +6374,58 @@ window.__ModuleLoader__.load({
         }
         setRemoveConfirm('')
         removeProjectNow(path)
+      }
+
+      /**
+       * 从回收站恢复：还原元数据并放回项目列表。目录不存在时服务端回 409，错误原样显示。
+       * 供「撤销」提示与可见性面板的恢复按钮共用；返回 Promise 以便撤销按钮直接调用。
+       */
+      const restoreProject = (path) => {
+        setMessage(undefined)
+        // 撤销按钮点下即收起，避免双击/慢请求期间重复 POST（第二次会 404）。
+        setUndo((current) => (current !== null && current.path === path ? null : current))
+        return api('/api/dsh-codegraph/summary/restore', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path }),
+        })
+          .then((data) => {
+            applyListMutation(data)
+            setUndo((current) => (current !== null && current.path === path ? null : current))
+            setPurgeConfirm((current) => (current === path ? '' : current))
+            if (showSettings) loadGlobal()
+            return data
+          })
+          .catch((error) => {
+            setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) })
+            return undefined
+          })
+      }
+
+      /** 彻底清除回收站记录的请求；只删登记元数据，不动磁盘目录或索引。两步确认在 purgeProject。 */
+      const purgeProjectNow = (path) => {
+        setMessage(undefined)
+        api('/api/dsh-codegraph/summary/purge', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path }),
+        })
+          .then((data) => {
+            applyListMutation(data)
+            setUndo((current) => (current !== null && current.path === path ? null : current))
+            if (showSettings) loadGlobal()
+          })
+          .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
+      }
+
+      const purgeProject = (path) => {
+        if (purgeConfirm !== path) {
+          setPurgeConfirm(path)
+          setMessage(undefined)
+          return
+        }
+        setPurgeConfirm('')
+        purgeProjectNow(path)
       }
 
       const openSettings = () => {
@@ -6440,6 +6594,9 @@ window.__ModuleLoader__.load({
         ? projects
         : projects.filter((entry) => String(entry.name ?? '').toLowerCase().includes(visKeyword)
           || String(entry.path ?? '').toLowerCase().includes(visKeyword))
+      // 回收站条目：旧服务端没有 trash 字段时按 [] 处理；过滤与项目面板同口径。
+      const trash = listState.kind === 'ready' && Array.isArray(listState.trash) ? listState.trash : []
+      const trashMatches = filterTrashEntries(trash, visQuery)
       const detail = detailState.path === selectedPath ? detailState : { kind: 'loading' }
       const needsInit = detail.kind === 'ready' && detail.status.initialized === false
       const shownIndexed = detail.kind === 'ready' ? detail.status.initialized ?? indexed : indexed
@@ -6463,7 +6620,7 @@ window.__ModuleLoader__.load({
           setEditingSummary(false)
           setRegenerateState({ kind: 'idle' })
         },
-        // 主区缺失态是明确的「移除记录」动作，单击即执行；面板里的垃圾桶仍保留两步确认。
+        // 主区缺失态是明确的「移除记录」动作（进回收站，可撤销），单击即执行；面板里的垃圾桶仍保留两步确认。
         onRemove: () => removeProjectNow(selectedPath),
       }
 
@@ -6543,6 +6700,8 @@ window.__ModuleLoader__.load({
                             setShowVisibility((value) => !value)
                             setVisQuery('')
                             setRemoveConfirm('')
+                            setPurgeConfirm('')
+                            setShowTrash(false)
                           },
                           children: [
                             jsx('span', { children: fmtNum(visible.length) + '/' + fmtNum(projects.length) }),
@@ -6575,15 +6734,49 @@ window.__ModuleLoader__.load({
                         jsxs('div', {
                           className: 'cgs_visFoot',
                           children: [
-                            jsx('span', { className: 'cgs_visHint', children: t('summary.visibilityPanelHint') }),
-                            hiddenCount > 0
-                              ? jsx('button', {
-                                type: 'button',
-                                className: 'cgs_visAll',
-                                onClick: restoreAll,
-                                children: t('summary.showAll'),
-                              })
-                              : null,
+                            jsx('span', {
+                              className: 'cgs_visHint',
+                              title: t(showTrash ? 'summary.trashHint' : 'summary.visibilityPanelHint'),
+                              children: t(showTrash ? 'summary.trashHint' : 'summary.visibilityPanelHint'),
+                            }),
+                            jsxs('span', {
+                              className: 'cgs_visFootActions',
+                              children: showTrash
+                                ? [jsx('button', {
+                                  type: 'button',
+                                  className: 'cgs_visAll',
+                                  onClick: () => {
+                                    setShowTrash(false)
+                                    setVisQuery('')
+                                    setRemoveConfirm('')
+                                    setPurgeConfirm('')
+                                  },
+                                  children: t('summary.trashBack'),
+                                }, 'back')]
+                                : [
+                                  trash.length > 0
+                                    ? jsx('button', {
+                                      type: 'button',
+                                      className: 'cgs_visAll',
+                                      onClick: () => {
+                                        setShowTrash(true)
+                                        setVisQuery('')
+                                        setRemoveConfirm('')
+                                        setPurgeConfirm('')
+                                      },
+                                      children: t('summary.trashToggle', { n: fmtNum(trash.length) }),
+                                    }, 'trash')
+                                    : null,
+                                  hiddenCount > 0
+                                    ? jsx('button', {
+                                      type: 'button',
+                                      className: 'cgs_visAll',
+                                      onClick: restoreAll,
+                                      children: t('summary.showAll'),
+                                    }, 'all')
+                                    : null,
+                                ],
+                            }),
                           ],
                         }),
                         jsx('input', {
@@ -6597,9 +6790,78 @@ window.__ModuleLoader__.load({
                         }),
                         jsx('div', {
                           className: 'cgs_visList',
-                          children: visMatches.length === 0
-                            ? jsx('div', { className: 'cgs_visEmpty', children: t('summary.visibilityEmpty') })
-                            : visMatches.map((entry) => {
+                          children: showTrash
+                            ? (trashMatches.length === 0
+                              ? jsx('div', {
+                                className: 'cgs_visEmpty',
+                                children: t(trash.length === 0 ? 'summary.trashEmpty' : 'summary.visibilityEmpty'),
+                              })
+                              : trashMatches.map((entry) => {
+                                const path = String(entry.path ?? '')
+                                const name = String(entry.name ?? path)
+                                const missing = entry.missing === true
+                                const confirming = purgeConfirm === path
+                                return jsxs('div', {
+                                  className: 'cgs_visRow',
+                                  title: path,
+                                  children: [
+                                    jsxs('span', {
+                                      className: 'cgs_visInfo',
+                                      children: [
+                                        jsx('span', { className: 'cgs_visName', children: name }),
+                                        missing
+                                          ? jsx('span', { className: 'cgs_visMissing', children: t('summary.missingProject') })
+                                          : null,
+                                        jsx('span', { className: 'cgs_visPath', children: path }),
+                                        jsx('span', {
+                                          className: 'cgs_visTime',
+                                          children: t('summary.trashRemovedAt', { time: fmtEpoch(entry.removedAt) }),
+                                        }),
+                                      ],
+                                    }),
+                                    jsxs('span', {
+                                      className: 'cgs_visActions',
+                                      children: [
+                                        jsx('button', {
+                                          type: 'button',
+                                          className: 'cgs_visAll',
+                                          disabled: missing,
+                                          title: missing ? t('summary.restoreUnavailable') : t('summary.restoreProjectTitle'),
+                                          'aria-label': (missing ? t('summary.restoreUnavailable') : t('summary.restore')) + ': ' + name,
+                                          onClick: () => { restoreProject(path) },
+                                          children: t('summary.restore'),
+                                        }),
+                                        jsx('button', {
+                                          type: 'button',
+                                          className: confirming ? 'cgs_visRemove cgs_visRemoveConfirm' : 'cgs_visRemove',
+                                          title: confirming
+                                            ? t('summary.purgeConfirm')
+                                            : (missing ? t('summary.purgeMissing') : t('summary.purgeProjectTitle')),
+                                          'aria-label': (confirming ? t('summary.purgeConfirm') : t('summary.purge')) + ': ' + name,
+                                          onClick: () => purgeProject(path),
+                                          children: confirming
+                                            ? t('summary.purgeConfirm')
+                                            : jsx('svg', {
+                                              width: 14, height: 14, viewBox: '0 0 24 24',
+                                              fill: 'none', stroke: 'currentColor',
+                                              strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+                                              'aria-hidden': 'true',
+                                              children: [
+                                                jsx('path', { d: 'M4 7h16' }, 'a'),
+                                                jsx('path', { d: 'M9 7V4.8h6V7' }, 'b'),
+                                                jsx('path', { d: 'M6.5 7l.9 12.2h9.2L17.5 7' }, 'c'),
+                                                jsx('path', { d: 'M10 11v5M14 11v5' }, 'd'),
+                                              ],
+                                            }),
+                                        }),
+                                      ],
+                                    }),
+                                  ],
+                                }, path)
+                              }))
+                            : (visMatches.length === 0
+                              ? jsx('div', { className: 'cgs_visEmpty', children: t('summary.visibilityEmpty') })
+                              : visMatches.map((entry) => {
                               const path = String(entry.path ?? '')
                               const missing = entry.missing === true
                               const shown = entry.hidden !== true && !missing
@@ -6654,7 +6916,7 @@ window.__ModuleLoader__.load({
                                   }),
                                 ],
                               }, path)
-                            }),
+                            })),
                         }),
                       ],
                     })
@@ -6782,8 +7044,34 @@ window.__ModuleLoader__.load({
           }),
           jsxs('div', {
             className: 'cgs_main',
-            children: showSettings
-              ? [
+            children: [
+              // 撤销提示在项目视图与设置页顶部都出现（设置只盖住主区，左栏仍可移除项目）；
+              // 错误信息只在项目视图顶部出现，设置页底部保留原有 message 展示。
+              undo !== null
+                ? jsxs('div', {
+                  className: 'cgs_undo',
+                  role: 'status',
+                  children: [
+                    jsx('span', {
+                      className: 'cgs_undoText',
+                      children: t(undo.undoable === false ? 'summary.removedMissingNotice' : 'summary.undoRemoved', { name: undo.name }),
+                    }),
+                    undo.undoable === false
+                      ? null
+                      : jsx('button', {
+                        type: 'button',
+                        className: 'cgs_footBtn',
+                        onClick: () => { restoreProject(undo.path) },
+                        children: t('summary.undo'),
+                      }),
+                  ],
+                }, 'undo')
+                : null,
+              !showSettings && message !== undefined && message.ok !== true
+                ? jsx('p', { className: 'cgs_msgErr', children: message.text }, 'message')
+                : null,
+              ...(showSettings
+                ? [
                 jsx('div', {
                   className: 'cgs_head',
                   children: jsxs('div', {
@@ -6907,7 +7195,8 @@ window.__ModuleLoader__.load({
                               onRefresh: refreshProject,
                             }, 'maintenance'),
                 }, 'body'),
-              ],
+              ]),
+            ],
           }),
         ],
       })

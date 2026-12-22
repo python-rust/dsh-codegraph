@@ -133,8 +133,9 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 
 - `GET /default-path` 返回 GUI 当前项目（`defaultPath` / `effectivePath`）、索引状态、CLI 探测、`command`、`autoIndex`、`indexMaintenance`、三个开关、`bridge`、`mcpTools`、`migration`、`watchedRoots`（当前 checkout watcher 监听数）与可选 `blockedReason`；会等待首次迁移完成，但不等待 bridge 启动或 env 就绪。若当前项目已索引会按门禁装配 checkout watcher。
 - `POST /default-path` 只读取 `path`（trim 后非空且必须是已存在目录；允许未索引目录；其它键忽略），更新 settings 的 `defaultPath` 与 GUI 当前项目内存值；**不触发迁移、不启停 bridge、不装配/撤销生命周期**。响应包含 `persisted` 与当前最小状态（不含 `cliAvailable` / `cliProbeAt` / `indexMaintenance` / `autoIndex` / `command`，但含 `watchedRoots`；需要完整元信息请再 `GET /default-path`）。
-- `GET /projects` 与 `GET /summary/list` 返回相同形状 `{ ok, projects, indexedCount, effectivePath, defaultPath }`；候选来自宿主工作区、活跃会话目录与插件观察到的路径（含 GUI 当前项目，`via` 标为「GUI 当前项目」），每次现算索引状态，monorepo 子目录归并到索引根。刻意不读 `~/.dsh/sessions/`（DSH 内部存储格式，改格式即静默失效），不运行 CLI 探测；`effectivePath` / `defaultPath` 永远只是 GUI 当前项目。`/summary/list` 用于汇总左栏，每条带目录名 `name`。
-- 每条项目记录还带 `missing`（目录当前不存在）。缺失**不是**列表错误：`/projects` / `/summary/list` 仍返回 200，界面把缺失项从主列表自动隐藏（保留在「显示/全部」面板里供移除），既不自动选中它也不为它发 `/status`。系统临时目录（`os.tmpdir()`、`/tmp`、`/private/tmp`、`/var/tmp`）下的失效记录在打开列表时自动清理并写入 `removed`，避免工作区/会话等自动来源回填；其它目录（例如暂时未挂载的外接盘）只标 `missing`，目录回来即恢复可选。
+- `GET /projects` 与 `GET /summary/list` 返回相同形状 `{ ok, projects, indexedCount, effectivePath, defaultPath, trash }`；候选来自宿主工作区、活跃会话目录与插件观察到的路径（含 GUI 当前项目，`via` 标为「GUI 当前项目」），每次现算索引状态，monorepo 子目录归并到索引根。刻意不读 `~/.dsh/sessions/`（DSH 内部存储格式，改格式即静默失效），不运行 CLI 探测；`effectivePath` / `defaultPath` 永远只是 GUI 当前项目。`/summary/list` 用于汇总左栏，每条带目录名 `name`；`trash` 是已移除项目（见下）。
+- 每条项目记录还带 `missing`（目录当前不存在）。缺失**不是**列表错误：`/projects` / `/summary/list` 仍返回 200，界面把缺失项从主列表自动隐藏（保留在「显示/全部」面板里），既不自动选中它也不为它发 `/status`。缺失起始时间会落盘：普通目录连续缺失 30 天后自动进入回收站（`reason: missing`）；系统临时目录（`os.tmpdir()`、`/tmp`、`/private/tmp`、`/var/tmp`）下的失效记录直接进入回收站（`reason: ephemeral`）；目录在 30 天内回来会清除缺失状态并恢复可选。
+- 移除是软删除：记录进入回收站并保留自定义名称、摘要、隐藏状态等元数据，不删目录与 `.codegraph/`。移除后主区显示约 10 秒的「撤销」；「显示/全部」面板的「已移除（n）」视图可恢复（目录必须存在，否则 409）或两步确认彻底清除。回收站保留 30 天后只清元数据；`removed` 路径墓碑继续阻止工作区/会话/GUI 当前项目等自动来源回填，只有显式使用（MCP 调用、status 查询、重新设为当前项目）或恢复/撤销才会重新登记。
 - 面板可见时每 8 秒刷新项目列表，窗口重新获得焦点时也会刷新。子仓库自动建好索引后，列表会把子目录归到子仓库根，选中项目的索引状态随之更新。点标题旁的刷新按钮可立即重读列表和当前项目状态。
 - 「一键同步」逐个检查当前搜索结果中可见的已索引项目。只有文件发生增删改、引用待解析或文件符号待补全时，才会运行 `sync`，不会初始化或重建索引；索引未完整完成（`partial` / `failed`）或边界不一致时按跳过处理。可以中途停止，跳过和失败原因可在结果中展开；某项同步成功但桥接未恢复时仍计为已同步，并单独列出警告。
 - CodeGraph 右栏页签：概览、结构、功能（下钻的功能树）、构成、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；同步与重建可取消）。功能归类全部是写死在 `client-src/pure.js` 的规则（特征文件 + 目录 + 文件名，见 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型；第三方库、测试、一次性脚本、备份与临时目录、构建产物与静态资源默认折叠且不计入功能统计；模块类型看特征文件而不是目录名，漏归类的文件不会被藏起来，模块卡片上直接写「未归类 N」。项目描述是面板里唯一的 AI 内容（`summaryAi`，默认开），手改后不再被自动校准覆盖。索引状态区把 `worktreeMismatch` 当作边界问题展示（带工作树与索引根，维护按钮禁用、主按钮不指向重建）；`busy` 只显示状态提示、不自动写盘，`partial` / `failed` 只有带明确重建信号（`reindexRecommended` / 提取器落后）时才按重建需求展示并可由自动维护重建，否则只显示提示、不自动重建或同步。写操作成功但桥接未恢复时，成功提示下方会单独显示警告。
@@ -173,10 +174,12 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 | `/api/dsh-codegraph/context` | GET | 任务上下文 `{ path, task, output }`（`codegraph context`，markdown）；旋钮 `maxNodes` |
 | `/api/dsh-codegraph/uninit` | POST | **删除 `.codegraph/`** `{ path }`（`codegraph uninit -f`）；写入根为解析到的索引根；走单写者队列 / 桥接维护窗口；未索引目录回 409；成功后摘掉该根 watcher 并清缓存；撤销的是索引所在的**根**；成功响应带 `indexed: false`，可带 `bridgeWarning` |
 | `/api/dsh-codegraph/telemetry` | GET | 只读转达上游匿名用量统计状态 `{ enabled, output }` |
-| `/api/dsh-codegraph/projects` | GET | 项目候选 `{ projects, indexedCount, effectivePath, defaultPath }`；含宿主工作区、活跃会话、观察到的路径与 GUI 当前项目；每条现算索引态，目录不存在时带 `missing: true`（仍 200） |
-| `/api/dsh-codegraph/summary/list` | GET | CodeGraph 左栏候选，响应形状与 `/projects` 相同（每条另带 `name`） |
+| `/api/dsh-codegraph/projects` | GET | 项目候选 `{ projects, indexedCount, effectivePath, defaultPath, trash }`；含宿主工作区、活跃会话、观察到的路径与 GUI 当前项目；每条现算索引态，目录不存在时带 `missing: true`（仍 200）；`trash` 为回收站元数据 |
+| `/api/dsh-codegraph/summary/list` | GET | CodeGraph 左栏候选，响应形状与 `/projects` 相同（每条另带 `name`，并带 `trash`） |
 | `/api/dsh-codegraph/summary/visibility` | POST | 项目显示/隐藏 `{ path, hidden }` |
-| `/api/dsh-codegraph/summary/remove` | POST | 从项目列表移除记录 `{ path }`（不要求目录存在；不删除目录或 `.codegraph/`；自动来源不会回填，显式使用会重新登记） |
+| `/api/dsh-codegraph/summary/remove` | POST | 从项目列表移除记录 `{ path }`，软删除进回收站并保留元数据（不要求目录存在；不删除目录或 `.codegraph/`；自动来源不回填，显式使用、恢复或撤销会重新登记）；响应带 `projects` 与 `trash` |
+| `/api/dsh-codegraph/summary/restore` | POST | 从回收站恢复项目 `{ path }`；目录必须仍存在，否则 409；成功还原自定义名与摘要并重新可见；响应带 `projects` 与 `trash` |
+| `/api/dsh-codegraph/summary/purge` | POST | 彻底清除回收站元数据 `{ path }`；不删目录或索引，`removed` 墓碑保留，自动来源仍不会回填；响应带 `projects` 与 `trash` |
 | `/api/dsh-codegraph/summary/rename` | POST | 项目自定义显示名 `{ path, name }`（≤60 字符；空串恢复目录名） |
 | `/api/dsh-codegraph/summary/describe` | POST | 手写项目描述 `{ path, text }`（≤500 字符；空串交回自动校准） |
 | `/api/dsh-codegraph/summary/generate` | POST | 手动重新生成项目描述 `{ path }` |

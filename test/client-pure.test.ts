@@ -10,11 +10,13 @@ import {
   buildFunctionTree,
   buildQuery,
   featureRuleOf,
+  filterTrashEntries,
   fmtBytes,
   fmtNum,
   fmtTime,
   indexStateNotice,
   indexStatusNotice,
+  mergeSummaryListState,
   moduleAnchorOf,
   moduleKindEvidence,
   moduleKindOf,
@@ -1891,5 +1893,56 @@ describe('阶段 4：前端索引决策、边界提示与部分成功反馈守�
     expect(pureSrc).toContain("t('status.worktreeInitPaths'")
     expect(pureSrc).toContain("t('status.worktreeInit'")
     expect(pureSrc).toContain("t('status.busyNotice')")
+  })
+})
+
+describe('项目回收站：列表状态合并与已移除条目过滤', () => {
+  const ready = {
+    kind: 'ready',
+    projects: [{ path: '/a' }],
+    trash: [{ path: '/old', name: 'old' }],
+    effectivePath: '/a',
+  }
+
+  it('旧服务端缺 trash 时退回 []；已有回收站遇到缺字段响应时保留', () => {
+    expect(mergeSummaryListState({ kind: 'loading' }, { projects: [{ path: '/a' }] })).toEqual({
+      kind: 'ready', projects: [{ path: '/a' }], trash: [], effectivePath: '',
+    })
+    const next = mergeSummaryListState(ready, { projects: [{ path: '/a' }, { path: '/b' }] })
+    expect(next?.projects).toHaveLength(2)
+    expect(next?.trash).toEqual(ready.trash)
+    expect(next?.effectivePath).toBe('/a')
+  })
+
+  it('remove / restore / purge 用响应里的 trash 更新，并保留原当前项目', () => {
+    const responseTrash = [{ path: '/removed', name: 'removed', missing: false, removedAt: 5, reason: 'user' }]
+    const next = mergeSummaryListState(ready, { projects: [], trash: responseTrash })
+    expect(next?.trash).toEqual(responseTrash)
+    expect(next?.projects).toEqual([])
+    expect(next?.effectivePath).toBe('/a')
+  })
+
+  it('首次加载读 effectivePath / defaultPath；projects 不是数组时返回 null', () => {
+    expect(mergeSummaryListState(null, { projects: [], effectivePath: '/x' })?.effectivePath).toBe('/x')
+    expect(mergeSummaryListState({ kind: 'loading' }, { projects: [], defaultPath: '/y' })?.effectivePath).toBe('/y')
+    expect(mergeSummaryListState(ready, { trash: [] })).toBeNull()
+    expect(mergeSummaryListState(ready, null)).toBeNull()
+    expect(mergeSummaryListState(ready, { projects: 'bad' })).toBeNull()
+  })
+
+  it('已移除条目按 name / path 过滤，空查询返回全部，非法输入安全', () => {
+    const trash = [
+      { path: '/work/alpha', name: 'Alpha' },
+      { path: '/work/beta', name: 'Beta' },
+      { path: '/work/gamma', displayName: 'Gamma Display' },
+    ]
+    expect(filterTrashEntries(trash, '')).toBe(trash)
+    expect(filterTrashEntries(trash, '  ')).toBe(trash)
+    expect(filterTrashEntries(trash, 'ALP')).toEqual([trash[0]])
+    expect(filterTrashEntries(trash, '/work/b')).toEqual([trash[1]])
+    expect(filterTrashEntries(trash, 'display')).toEqual([trash[2]])
+    expect(filterTrashEntries(trash, 'nope')).toEqual([])
+    expect(filterTrashEntries(undefined, 'a')).toEqual([])
+    expect(filterTrashEntries('bad', 'a')).toEqual([])
   })
 })

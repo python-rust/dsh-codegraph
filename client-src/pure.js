@@ -31,6 +31,40 @@ export function preferredProjectPath(projects, effectivePath, previousPath) {
     ?? entries[0]?.path ?? ''
 }
 
+/**
+ * 把 /summary/list 以及 remove / restore / purge / visibility 的响应并入列表状态。
+ *
+ * 兼容边界（旧服务端）：
+ *   - `trash` 缺席时保留已有回收站列表；页面首次加载时退回 []。
+ *   - `projects` 不是数组时返回 null，让调用方回退到完整重新加载。
+ *   - 响应不带 effectivePath 时保留原值（remove/restore/purge 不带它）。
+ */
+export function mergeSummaryListState(prev, data) {
+  const payload = data && typeof data === 'object' ? data : {}
+  if (!Array.isArray(payload.projects)) return null
+  const previous = prev && prev.kind === 'ready' ? prev : null
+  const trash = Array.isArray(payload.trash)
+    ? payload.trash
+    : (previous !== null && Array.isArray(previous.trash) ? previous.trash : [])
+  const effectivePath = payload.effectivePath ?? payload.defaultPath
+    ?? (previous !== null ? previous.effectivePath : '')
+  return {
+    kind: 'ready',
+    projects: payload.projects,
+    trash,
+    effectivePath: String(effectivePath ?? ''),
+  }
+}
+
+/** 「已移除」视图的过滤：与可见性面板同口径（名字或路径包含关键词，忽略大小写）。 */
+export function filterTrashEntries(trash, query) {
+  const entries = Array.isArray(trash) ? trash : []
+  const keyword = String(query ?? '').trim().toLowerCase()
+  if (keyword === '') return entries
+  return entries.filter((entry) => String(entry?.name ?? entry?.displayName ?? '').toLowerCase().includes(keyword)
+    || String(entry?.path ?? '').toLowerCase().includes(keyword))
+}
+
 export function pendingFiles(status) {
   const changes = status?.pendingChanges ?? status?.index?.pendingChanges
   return ['added', 'modified', 'removed'].reduce((total, key) => {

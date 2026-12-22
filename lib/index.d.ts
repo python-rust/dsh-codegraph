@@ -20,7 +20,7 @@ export { findGitWorktreeRoot } from './project-resolution.js';
 export { indexArgs, initArgs, pendingChangeCount, staleReasonsFromStatus, syncArgs, unlockArgs, uninitArgs, };
 export { bucketToolCall, describeAdoption, emptyCounts, foldToolCall, summarizeAdoption } from './adoption.js';
 export type { AdoptionCounts, AdoptionSummary, AdoptionTable, MetricsAccess, ToolCallBucket } from './adoption.js';
-export type { ProjectEntry, ProjectSummary } from './project-registry.js';
+export type { ProjectEntry, ProjectSummary, RestoreResult, TrashEntry } from './project-registry.js';
 export { buildSummaryMessages, readProjectFacts } from './project-summary.js';
 export type { ProjectFacts } from './project-summary.js';
 export { indexState, locateIndex, resolveIndexedRoot } from './project-resolution.js';

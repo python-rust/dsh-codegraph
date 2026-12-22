@@ -39,10 +39,11 @@ export interface ProjectEntry {
    * 目录当前不存在（被删除、移动，或外接盘/网络盘暂时不可用）。
    *
    * 列表接口**不**因此报错——缺失只是列表项的一个属性：前端据此把它从主列表隐藏、
-   * 不用它自动选中、也不为它发 `/status`；记录仍留在可见性面板里，等目录回来或用户移除。
+   * 不用它自动选中、也不为它发 `/status`；记录仍留在登记表里，30 天内目录回来会
+   * 自动恢复，之后转入回收站（元数据再保留 30 天）。
    */
   missing: boolean
-  /** 最近一次是**怎么**被看到的（排障用，也解释它为何在列表里）。 */
+  /** **首次**登记来源（排障用，也解释它为何在列表里）；后续访问只更新时间。 */
   via: string
   /**
    * 用户手动隐藏（PS1 列表项级开关）。
@@ -85,6 +86,61 @@ export interface ProjectSummary {
   source: 'ai' | 'manual'
 }
 
+/** 项目进入回收站的原因：用户移除、长期缺失、临时目录失效、旧版本 removed 迁移。 */
+export type ProjectRemovalReason = 'user' | 'missing' | 'ephemeral' | 'legacy'
+
+/** 回收站里的一条记录（对外）：保留重新登记所需的元数据。 */
+export interface TrashEntry {
+  /** 登记时的路径键（索引根或原路径）。 */
+  path: string
+  /** 显示名：自定义名优先，否则目录名。 */
+  name: string
+  displayName?: string
+  /** 目录当前是否仍存在；目录不存在时不能恢复，只能彻底清除。 */
+  missing: boolean
+  /** 首次登记来源（与 ProjectEntry.via 同义，移入回收站时保留）。 */
+  via: string
+  lastSeenAt: number
+  /** 进入回收站的时刻。 */
+  removedAt: number
+  reason: ProjectRemovalReason
+  /** AI 或手写的项目描述。 */
+  summary?: ProjectSummary
+}
+
+/** restore 的结果：区分“没这条记录”和“记录在但目录已不存在”。 */
+export type RestoreResult = 'restored' | 'not-found' | 'missing'
+
+/** 非临时目录连续缺失多久后自动转入回收站。 */
+export const MISSING_ARCHIVE_MS = 30 * 24 * 60 * 60 * 1000
+/** 回收站元数据保留时长；过期只清元数据，removed 路径墓碑仍在。 */
+export const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+/** 回收站最多保留的元数据条数，超出淘汰最旧。 */
+export const TRASH_LIMIT = 200
+
+/** 内存里的活跃/缺失记录。 */
+interface SeenRecord {
+  at: number
+  firstVia: string
+  hidden: boolean
+  summary?: ProjectSummary
+  displayName?: string
+  /** 目录连续缺失的起点；目录回来时清除。 */
+  missingSince?: number
+}
+
+/** 内存里的回收站记录（含路径与元数据）。 */
+interface TrashRecord {
+  path: string
+  via: string
+  at: number
+  hidden: boolean
+  summary?: ProjectSummary
+  displayName?: string
+  removedAt: number
+  reason: ProjectRemovalReason
+}
+
 /**
  * 有界登记表：容量固定，避免长期运行无限增长。
  *
@@ -96,9 +152,9 @@ const REGISTRY_LIMIT = 200
 /**
  * 系统临时目录根：落在这些目录下的路径生命周期由系统/测试决定，不是用户项目。
  *
- * 失效的临时项目记录在 list() 时直接清理，而不是像真实项目那样留着等「外接盘/网络盘
- * 回来」。macOS 的 /tmp → /private/tmp 与 os.tmpdir()（/var/folders/...）是两套根，
- * 两份都收，否则 /tmp 下的失效记录会漏网。
+ * 失效的临时项目记录在 list() 时直接转入回收站（不是硬删，元数据仍可恢复/清理），
+ * 而不是像真实项目那样留着等「外接盘/网络盘回来」。macOS 的 /tmp → /private/tmp 与
+ * os.tmpdir()（/var/folders/...）是两套根，两份都收，否则 /tmp 下的失效记录会漏网。
  */
 const EPHEMERAL_ROOTS: string[] = (() => {
   const roots = new Set<string>()
@@ -183,6 +239,8 @@ function parseProjectSummary(raw: unknown): ProjectSummary | undefined {
 export interface ProjectRegistryOptions {
   /** 判断路径是否属于系统临时目录；默认用 {@link isEphemeralPath}（测试可注入）。 */
   isEphemeral?: (path: string) => boolean
+  /** 时钟注入（测试推进 30 天窗口用）；默认 Date.now。 */
+  now?: () => number
 }
 
 export function createProjectRegistry(
@@ -193,11 +251,21 @@ export function createProjectRegistry(
   note(path: unknown, via: string, onlyIfNew?: boolean): void
   /** 列出候选并刷新索引根及索引状态。 */
   list(): ProjectEntry[]
+  /** 回收站条目（按移除时间倒序）；目录是否仍存在在读取时现算。 */
+  trash(): TrashEntry[]
   /**
-   * 从名单移除一条记录；返回是否命中。路径会记入 removed，自动来源（工作区 / 活跃会话 /
-   * GUI 当前项目）不会把它带回来；显式使用（MCP 调用、status 查询、重新设为当前项目）可恢复。
+   * 从名单移除一条记录（软删除：进回收站，保留元数据）；返回是否命中。路径会记入 removed，
+   * 自动来源（工作区 / 活跃会话 / GUI 当前项目）不会把它带回来；显式使用或 restore 可恢复。
    */
   remove(path: unknown): boolean
+  /**
+   * 从回收站恢复（或重新登记只剩 removed 墓碑的路径）：只有目录仍存在时允许；
+   * 回收站元数据还原并令 hidden=false。返回 'missing' 表示记录存在但目录已不存在
+   * （路由据此给出 409）。
+   */
+  restore(path: unknown): RestoreResult
+  /** 彻底清除回收站元数据；removed 路径墓碑保留，自动来源仍不能回填。 */
+  purge(path: unknown): boolean
   /** 把挂起的写入立刻落盘（插件卸载 / 宿主退出前调用）。 */
   flush(): void
   /**
@@ -213,15 +281,13 @@ export function createProjectRegistry(
   setDisplayName(path: unknown, displayName: string | undefined): boolean
 } {
   const ephemeral = options.isEphemeral ?? isEphemeralPath
-  const seen = new Map<string, {
-    at: number
-    firstVia: string
-    hidden: boolean
-    summary?: ProjectSummary
-    displayName?: string
-  }>()
-  /** 用户从名单移除过的路径；只在自动登记（onlyIfNew）时拦截，显式使用会解除。 */
+  const clock = options.now ?? Date.now
+  const seen = new Map<string, SeenRecord>()
+  const trash = new Map<string, TrashRecord>()
+  /** 用户/自动清理移除过的路径；只在自动登记（onlyIfNew）时拦截，显式使用会解除。 */
   const removed = new Set<string>()
+  /** 载入时若发生迁移、裁剪或不变量修复，主动落盘（v1 的 legacy removedAt 不能每次重启重置）。 */
+  let loadedNeedsSave = false
 
   // 载入：文件不存在 / JSON 损坏 / 形状不符一律当空表，**不抛错**——注册表是展示用的
   // 辅助数据，一份坏文件不该让整个插件起不来（那会把用户锁在「插件加载失败」里）。
@@ -229,15 +295,23 @@ export function createProjectRegistry(
     try {
       if (existsSync(storePath)) {
         const raw: unknown = JSON.parse(readFileSync(storePath, 'utf8'))
-        const rawRemoved: unknown[] = Array.isArray((raw as { removed?: unknown } | null)?.removed)
-          ? ((raw as { removed: unknown[] }).removed)
-          : []
+        const root = (typeof raw === 'object' && raw !== null ? raw : {}) as {
+          version?: unknown
+          removed?: unknown
+          projects?: unknown
+          trash?: unknown
+        }
+        const hasTrashArray = Array.isArray(root.trash)
+        // 用 version/字段形状一起判定 v2：v2 文件里的 trash 若被手改成对象/空值，仍不能
+        // 当作 v1 从 removed 反向重建 legacy（否则已 purge 的路径会重新出现在回收站）。
+        const isV2 = root.version === 2 || hasTrashArray
+        if (!hasTrashArray || root.version !== 2) loadedNeedsSave = true
+        const loadedAt = clock()
+        const rawRemoved: unknown[] = Array.isArray(root.removed) ? root.removed : []
         for (const value of rawRemoved) {
           if (typeof value === 'string' && value.trim() !== '') removed.add(value.trim())
         }
-        const rows: unknown[] = Array.isArray((raw as { projects?: unknown } | null)?.projects)
-          ? ((raw as { projects: unknown[] }).projects)
-          : []
+        const rows: unknown[] = Array.isArray(root.projects) ? root.projects : []
         for (const row of rows) {
           if (typeof row !== 'object' || row === null) continue
           const entry = row as {
@@ -247,14 +321,17 @@ export function createProjectRegistry(
             hidden?: unknown
             summary?: unknown
             displayName?: unknown
+            missingSince?: unknown
           }
-          if (typeof entry.path !== 'string' || entry.path.trim() === '') continue
+          if (typeof entry.path !== 'string') continue
+          const projectPath = entry.path.trim()
+          if (projectPath === '') continue
           const at = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt)
             ? entry.lastSeenAt
-            : Date.now()
+            : loadedAt
           // 同一个路径既被移除又在旧记录里时，以移除标记为准，避免把自己带回来。
-          if (removed.has(entry.path)) continue
-          seen.set(entry.path, {
+          if (removed.has(projectPath)) continue
+          seen.set(projectPath, {
             at,
             firstVia: typeof entry.via === 'string' && entry.via !== '' ? entry.via : '历史记录',
             hidden: entry.hidden === true,
@@ -262,12 +339,84 @@ export function createProjectRegistry(
             ...(typeof entry.displayName === 'string' && entry.displayName.trim() !== ''
               ? { displayName: entry.displayName.trim() }
               : {}),
+            ...(typeof entry.missingSince === 'number' && Number.isFinite(entry.missingSince)
+              ? { missingSince: entry.missingSince }
+              : {}),
           })
+        }
+        if (hasTrashArray) {
+          for (const row of root.trash as unknown[]) {
+            if (typeof row !== 'object' || row === null) continue
+            const rec = row as {
+              path?: unknown
+              via?: unknown
+              lastSeenAt?: unknown
+              hidden?: unknown
+              summary?: unknown
+              displayName?: unknown
+              removedAt?: unknown
+              reason?: unknown
+            }
+            if (typeof rec.path !== 'string' || rec.path.trim() === '') continue
+            const path = rec.path.trim()
+            const rawReason = rec.reason
+            const reason: ProjectRemovalReason = rawReason === 'user' || rawReason === 'missing'
+              || rawReason === 'ephemeral' || rawReason === 'legacy'
+              ? rawReason
+              : 'legacy'
+            const removedAt = typeof rec.removedAt === 'number' && Number.isFinite(rec.removedAt)
+              ? rec.removedAt
+              : loadedAt
+            const at = typeof rec.lastSeenAt === 'number' && Number.isFinite(rec.lastSeenAt)
+              ? rec.lastSeenAt
+              : removedAt
+            trash.set(path, {
+              path,
+              via: typeof rec.via === 'string' && rec.via !== '' ? rec.via : '历史移除',
+              at,
+              hidden: rec.hidden === true,
+              summary: parseProjectSummary(rec.summary),
+              ...(typeof rec.displayName === 'string' && rec.displayName.trim() !== ''
+                ? { displayName: rec.displayName.trim() }
+                : {}),
+              removedAt,
+              reason,
+            })
+          }
+        }
+        // v1 只有 removed 字符串、没有回收站元数据：补成 legacy 回收站记录，给用户一个
+        // 彻底清除/至少可见的入口。v2 里 removed 还包含已清理的墓碑，不能反向造回回收站。
+        if (!isV2) {
+          for (const path of removed) {
+            if (!trash.has(path)) {
+              trash.set(path, {
+                path,
+                via: '历史移除',
+                at: loadedAt,
+                hidden: false,
+                removedAt: loadedAt,
+                reason: 'legacy',
+              })
+              loadedNeedsSave = true
+            }
+          }
+        }
+        // 不变量：回收站里的路径一定也在 removed 里，防止自动来源把它带回来。
+        for (const path of trash.keys()) {
+          if (!removed.has(path)) {
+            removed.add(path)
+            loadedNeedsSave = true
+          }
+        }
+        // 同一个路径同时出现在 projects 与 removed/trash 时以墓碑为准（包括 v2 手改冲突）。
+        for (const path of removed) {
+          if (seen.delete(path)) loadedNeedsSave = true
         }
       }
     } catch {
       seen.clear()
       removed.clear()
+      trash.clear()
     }
   }
 
@@ -286,8 +435,26 @@ export function createProjectRegistry(
           hidden: info.hidden,
           ...(info.summary === undefined ? {} : { summary: info.summary }),
           ...(info.displayName === undefined ? {} : { displayName: info.displayName }),
+          ...(info.missingSince === undefined ? {} : { missingSince: info.missingSince }),
         }))
-      writeFileAtomic(storePath, JSON.stringify({ version: 1, projects, removed: [...removed].sort() }, null, 2))
+      const trashRows = [...trash.values()]
+        .sort((a, b) => b.removedAt - a.removedAt)
+        .map((record) => ({
+          path: record.path,
+          via: record.via,
+          lastSeenAt: record.at,
+          hidden: record.hidden,
+          ...(record.summary === undefined ? {} : { summary: record.summary }),
+          ...(record.displayName === undefined ? {} : { displayName: record.displayName }),
+          removedAt: record.removedAt,
+          reason: record.reason,
+        }))
+      writeFileAtomic(storePath, JSON.stringify({
+        version: 2,
+        projects,
+        removed: [...removed].sort(),
+        trash: trashRows,
+      }, null, 2))
     } catch {
       // 落盘失败不影响内存态：下一次 note 会再试
     }
@@ -303,6 +470,51 @@ export function createProjectRegistry(
     ;(timer as { unref?: () => void }).unref?.()
   }
 
+  const pruneTrash = (): void => {
+    const cutoff = clock() - TRASH_RETENTION_MS
+    let changed = false
+    for (const [path, record] of [...trash]) {
+      // 过期的只是可恢复元数据；removed 里的路径墓碑继续保留，自动来源仍然被拦截。
+      if (record.removedAt < cutoff) {
+        trash.delete(path)
+        changed = true
+      }
+    }
+    if (changed) scheduleSave()
+  }
+
+  const evictTrashOverflow = (): boolean => {
+    if (trash.size <= TRASH_LIMIT) return false
+    const oldest = [...trash.entries()]
+      .sort((a, b) => a[1].removedAt - b[1].removedAt)
+      .slice(0, trash.size - TRASH_LIMIT)
+    for (const [path] of oldest) trash.delete(path)
+    return true
+  }
+
+  // 旧文件（尤其 v1 迁移）可能已经超过上限；创建时先收口，避免首次写入继续膨胀。
+  if (evictTrashOverflow()) loadedNeedsSave = true
+  // 迁移/裁剪/不变量修复后的首次落盘不等用户操作；否则 legacy 的 removedAt 会在每次
+  // 重启时被重置，30 天回收站保留期就永远走不完。
+  if (loadedNeedsSave) scheduleSave()
+
+  const moveToTrash = (key: string, info: SeenRecord, reason: ProjectRemovalReason): void => {
+    trash.set(key, {
+      path: key,
+      via: info.firstVia,
+      at: info.at,
+      hidden: info.hidden,
+      ...(info.summary === undefined ? {} : { summary: info.summary }),
+      ...(info.displayName === undefined ? {} : { displayName: info.displayName }),
+      removedAt: clock(),
+      reason,
+    })
+    seen.delete(key)
+    removed.add(key)
+    evictTrashOverflow()
+    scheduleSave()
+  }
+
   const note = (path: unknown, via: string, onlyIfNew = false): void => {
     if (typeof path !== 'string') return
     const trimmed = path.trim()
@@ -311,22 +523,38 @@ export function createProjectRegistry(
     // 未索引目录也记（用户会想知道「这个项目还没索引」），但键用原路径。
     const key = resolveIndexedRoot(trimmed) ?? trimmed
     const existing = seen.get(key)
+    // 显式使用会取回收站元数据；先按 30 天窗口清理，不能绕过保留期把旧名称/摘要捞回来。
+    if (!onlyIfNew) pruneTrash()
+    const restored = trash.get(key)
     // 用户删掉的记录不该被自动来源（宿主工作区 / 活跃会话 / GUI 当前项目）重新带回来；
     // 显式使用（MCP 调用、status 查询、重新设为当前项目）会解除 removed 并恢复登记。
-    if (removed.has(key)) {
+    if (removed.has(key) || restored !== undefined) {
       if (onlyIfNew === true) return
       removed.delete(key)
+      if (restored !== undefined) trash.delete(key)
     }
     // 自动刷新列表不代表用户访问过每个工作区，也不应反复重写登记文件。
     if (onlyIfNew && existing !== undefined) return
+    const now = clock()
+    const base = existing ?? (restored === undefined
+      ? undefined
+      : {
+        at: now,
+        firstVia: restored.via,
+        hidden: false,
+        ...(restored.summary === undefined ? {} : { summary: restored.summary }),
+        ...(restored.displayName === undefined ? {} : { displayName: restored.displayName }),
+      })
     // `hidden` / `summary` 是用户与 AI 的既有结果，note() 绝不能重置——否则用户隐藏过的
     // 项目会自己冒出来、已经写好的描述会在下次状态刷新时被抹掉。
     seen.set(key, {
-      at: Date.now(),
-      firstVia: existing?.firstVia ?? via,
-      hidden: existing?.hidden === true,
-      ...(existing?.summary === undefined ? {} : { summary: existing.summary }),
-      ...(existing?.displayName === undefined ? {} : { displayName: existing.displayName }),
+      at: now,
+      firstVia: base?.firstVia ?? via,
+      // 显式使用回收站里的项目视同“恢复”：让它重新可见；普通 note 仍保留原隐藏状态。
+      hidden: restored === undefined ? base?.hidden === true : false,
+      ...(base?.summary === undefined ? {} : { summary: base.summary }),
+      ...(base?.displayName === undefined ? {} : { displayName: base.displayName }),
+      ...(base?.missingSince === undefined ? {} : { missingSince: base.missingSince }),
     })
     if (seen.size > REGISTRY_LIMIT) {
       // 淘汰最久未见的；至少保留一个，避免集合被清空
@@ -337,33 +565,54 @@ export function createProjectRegistry(
   }
 
   const list = (): ProjectEntry[] => {
-    const now = Date.now()
+    pruneTrash()
+    const now = clock()
     const items = new Map<string, ProjectEntry>()
     for (const [path, info] of [...seen]) {
       // MCP 在自动 init 之前就登记 projectPath。索引出现后把旧子目录键归到实际根，
       // 否则会有两行指向同一份索引，改名和隐藏还会查不到原来的记录。
       const root = resolveIndexedRoot(path)
       const key = root ?? path
+      if (key !== path && removed.has(key)) {
+        // 根已经进回收站/被移除时，不要把旧子目录记录归并回来。
+        seen.delete(path)
+        scheduleSave()
+        continue
+      }
       let entry = seen.get(key) ?? info
       if (key !== path) {
+        const missingSince = entry.missingSince === undefined
+          ? info.missingSince
+          : info.missingSince === undefined
+            ? entry.missingSince
+            : Math.min(entry.missingSince, info.missingSince)
         entry = {
           ...entry,
           at: Math.max(entry.at, info.at),
           displayName: entry.displayName ?? info.displayName,
           hidden: entry.hidden || info.hidden,
           summary: entry.summary?.source === 'manual' ? entry.summary : info.summary ?? entry.summary,
+          ...(missingSince === undefined ? {} : { missingSince }),
         }
         seen.delete(path)
         seen.set(key, entry)
         scheduleSave()
       }
-      // 目录不存在的项目不是错误：记录它、让前端自动隐藏即可。系统临时目录下的失效
-      // 记录不会再回来，直接清理并记入 removed，避免自动来源（工作区/会话）把它带回。
+      // 目录不存在的项目不是错误：记录它、让前端自动隐藏即可。临时目录下的失效记录
+      // 立即进回收站；其它目录连续缺失 30 天后进回收站。两者都保留元数据，可恢复/清理。
       if (!existsSync(key)) {
         if (ephemeral(key)) {
-          seen.delete(key)
-          removed.add(key)
+          moveToTrash(key, entry, 'ephemeral')
+          continue
+        }
+        const missingSince = entry.missingSince ?? now
+        if (entry.missingSince === undefined) {
+          entry = { ...entry, missingSince }
+          seen.set(key, entry)
           scheduleSave()
+        }
+        if (now - missingSince >= MISSING_ARCHIVE_MS) {
+          moveToTrash(key, entry, 'missing')
           continue
         }
         items.set(key, {
@@ -378,6 +627,12 @@ export function createProjectRegistry(
           summary: entry.summary,
         })
         continue
+      }
+      if (entry.missingSince !== undefined) {
+        entry = { ...entry }
+        delete entry.missingSince
+        seen.set(key, entry)
+        scheduleSave()
       }
       items.set(key, {
         path: key,
@@ -422,11 +677,68 @@ export function createProjectRegistry(
     const trimmed = path.trim()
     if (trimmed === '') return false
     const key = resolveIndexedRoot(trimmed) ?? trimmed
-    if (!seen.has(key)) return false
-    seen.delete(key)
-    removed.add(key)
+    const existing = seen.get(key)
+    if (existing === undefined) return false
+    moveToTrash(key, existing, 'user')
+    return true
+  }
+
+  const restore = (path: unknown): RestoreResult => {
+    if (typeof path !== 'string') return 'not-found'
+    const trimmed = path.trim()
+    if (trimmed === '') return 'not-found'
+    const key = resolveIndexedRoot(trimmed) ?? trimmed
+    pruneTrash()
+    if (!trash.has(key) && !removed.has(key)) return 'not-found'
+    // 恢复必须让用户看到一个真实可用的项目：目录不在就只允许彻底清除，避免“恢复了
+    // 又立刻被自动判定缺失/临时目录”循环。
+    if (!existsSync(key)) return 'missing'
+    const record = trash.get(key)
+    const existing = seen.get(key)
+    removed.delete(key)
+    trash.delete(key)
+    const now = clock()
+    const summary = existing?.summary ?? record?.summary
+    const displayName = existing?.displayName ?? record?.displayName
+    seen.set(key, {
+      at: now,
+      firstVia: existing?.firstVia ?? record?.via ?? '恢复',
+      // 用户主动恢复/再次使用：重新变成可见项目，仍保留名称与描述。
+      hidden: false,
+      ...(summary === undefined ? {} : { summary }),
+      ...(displayName === undefined ? {} : { displayName }),
+    })
+    scheduleSave()
+    return 'restored'
+  }
+
+  const purge = (path: unknown): boolean => {
+    if (typeof path !== 'string') return false
+    const trimmed = path.trim()
+    if (trimmed === '') return false
+    const key = resolveIndexedRoot(trimmed) ?? trimmed
+    pruneTrash()
+    if (!trash.has(key)) return false
+    trash.delete(key)
     scheduleSave()
     return true
+  }
+
+  const listTrash = (): TrashEntry[] => {
+    pruneTrash()
+    return [...trash.values()]
+      .sort((a, b) => b.removedAt - a.removedAt)
+      .map((record) => ({
+        path: record.path,
+        name: record.displayName ?? basename(record.path),
+        ...(record.displayName === undefined ? {} : { displayName: record.displayName }),
+        missing: !existsSync(record.path),
+        via: record.via,
+        lastSeenAt: record.at,
+        removedAt: record.removedAt,
+        reason: record.reason,
+        ...(record.summary === undefined ? {} : { summary: record.summary }),
+      }))
   }
 
   const setSummary = (path: unknown, summary: ProjectSummary | undefined): boolean => {
@@ -453,5 +765,5 @@ export function createProjectRegistry(
     return true
   }
 
-  return { note, list, flush, remove, setHidden, setSummary, setDisplayName }
+  return { note, list, trash: listTrash, flush, remove, restore, purge, setHidden, setSummary, setDisplayName }
 }
