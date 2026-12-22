@@ -212,15 +212,31 @@ const PROJECT_PATH_ERROR =
   + 'The bridge has no default project and does not resolve relative paths against a session.'
 
 /**
- * 追加在 codegraph_explore 返回文本末尾的路径提示。上游 1.6.7 的 projectPath 只用来
- * 解析索引根，不会按子目录过滤结果；真正能聚焦的是把路径落到独立 Git 工作树
- * （嵌套仓库 / 子模块 / linked worktree，由本插件在该根自动 init）或在 query 里写文件路径。
+ * explore 路径提示。上游 1.6.7 的 projectPath 只用来解析索引根，不会按子目录过滤结果；
+ * 真正能聚焦的是把路径落到独立 Git 工作树（嵌套仓库 / 子模块 / linked worktree，由本插件
+ * 在该根自动 init）或在 query 里写文件路径。
  */
 const EXPLORE_PATH_HINT = '> If the returned file paths are not the ones you need, pass a more specific path: '
   + '`projectPath` selects the index root and is not a directory filter; '
   + 'use a nested repository (or worktree) directory as `projectPath` so its own root is indexed '
   + '(auto-init applies only when enabled), '
   + 'or include the target file path in `query` (e.g. `src/foo/bar.ts`) to pin it.'
+
+/**
+ * 路径提示只随 MCP 服务器说明（system prompt）注入一次，不再追加到每次 codegraph_explore 返回：
+ * 每次重复同一段提示的 token 成本高于收益，实测模型不会因为只出现一次就忘记它。
+ */
+const EXPLORE_PATH_HINT_SECTION = '\n\n## Explore result paths\n\n'
+  + EXPLORE_PATH_HINT + '\n\n'
+  + '_This tip is stated once here instead of at the end of every `codegraph_explore` response: '
+  + 'repeating it per call costs tokens, and testing showed the tip is not forgotten when it appears only here '
+  + '— the earlier per-response copy was just a guard against that._'
+
+/** 把 explore 路径提示合成到复制到宿主的 server instructions 末尾；上游已带同一提示时不重复追加。 */
+export function composeBridgeInstructions(instructions: string): string {
+  if (instructions.includes(EXPLORE_PATH_HINT)) return instructions
+  return instructions + EXPLORE_PATH_HINT_SECTION
+}
 
 const DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000]
 const MAX_ATTEMPTS = 4
@@ -337,36 +353,11 @@ export function validateBridgeProjectPath(args: unknown): void {
 }
 
 /**
- * 把路径提示追加到 MCP 结果最后一个 text 块末尾。只改 canonical MCP 结果
- * `{ content: [...] }`；其它形状（单测里的字符串假结果、纯图片结果、错误结果）原样返回。
- */
-export function appendExplorePathHint(result: unknown): unknown {
-  if (!isRecord(result) || !Array.isArray(result.content) || result.isError === true) return result
-  const content = result.content
-  let textIndex = -1
-  for (let index = content.length - 1; index >= 0; index -= 1) {
-    const block = content[index]
-    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
-      textIndex = index
-      break
-    }
-  }
-  if (textIndex === -1) return result
-  const block = content[textIndex] as Record<string, unknown>
-  const text = block.text as string
-  if (text.includes(EXPLORE_PATH_HINT)) return result
-  const nextContent = content.slice()
-  nextContent[textIndex] = { ...block, text: text === '' ? EXPLORE_PATH_HINT : text + '\n\n' + EXPLORE_PATH_HINT }
-  return { ...result, content: nextContent }
-}
-
-/**
  * 创建桥接层。宿主的 tools 服务与 mcp-client/scope 都由调用方注入；这里不缓存在模块级，
  * 让每个插件实例拥有自己的生命周期（符合插件注册 effect 的归属规则）。
  */
 export function createBridge(deps: BridgeDeps): BridgeService {
   const prefix = 'mcp__' + deps.serverName + '__'
-  const exploreToolName = prefix + 'codegraph_explore'
   let state: BridgeState = 'stopped'
   let connection: BridgeConnection | undefined
   let unclosedRuntime: McpRuntime | undefined
@@ -816,7 +807,7 @@ export function createBridge(deps: BridgeDeps): BridgeService {
     }
     const result = registerCopiedInstructions(prompt, {
       serverName: deps.serverName,
-      text: () => cachedInstructions ?? '',
+      text: () => composeBridgeInstructions(cachedInstructions ?? ''),
     })
     if (result.kind === 'registered') {
       rootInstructionsDispose = result.dispose
@@ -1058,8 +1049,7 @@ export function createBridge(deps: BridgeDeps): BridgeService {
             }
             const upstream = connection.runtime.current()
             if (upstream.state !== 'connected') throw bridgeUnavailableError(name)
-            const result = await current.execute(args, exec)
-            return name === exploreToolName ? appendExplorePathHint(result) : result
+            return await current.execute(args, exec)
           } finally {
             releaseCall()
           }

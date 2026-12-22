@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
-  appendExplorePathHint,
+  composeBridgeInstructions,
   createBridge,
   DEFAULT_TOOL_CALL_TIMEOUT_MS,
   MAX_TOOL_CALL_TIMEOUT_MS,
@@ -58,6 +58,9 @@ async function flush(): Promise<void> {
 async function nextMacrotask(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0))
 }
+
+/** root section 的期望文本：上游 instructions + 桥接追加的路径提示段。 */
+const withHint = (instructions: string): string => composeBridgeInstructions(instructions)
 
 function privateDefinitions(
   connection: number,
@@ -467,44 +470,23 @@ describe('桥接层纯函数', () => {
     expect(() => validateBridgeProjectPath({ projectPath: '/cross/repo' })).not.toThrow()
   })
 
-  it('appendExplorePathHint：只在最后一个 text 块末尾追加提示，幂等且不修改原结果', () => {
-    const original = {
-      content: [
-        { type: 'text', text: 'answer' },
-        { type: 'image', data: 'x' },
-        { type: 'text', text: 'footer' },
-      ],
-      structuredContent: { ok: true },
-    }
-    const decorated = appendExplorePathHint(original) as {
-      content: Array<Record<string, unknown>>
-      structuredContent?: unknown
-    }
-    expect(decorated).not.toBe(original)
-    expect(decorated.structuredContent).toBe(original.structuredContent)
-    expect(decorated.content).toHaveLength(3)
-    expect(decorated.content[0]).toBe(original.content[0])
-    expect(decorated.content[1]).toBe(original.content[1])
-    const text = decorated.content[2]?.text as string
-    expect(text.startsWith('footer\n\n> If the returned file paths are not the ones you need')).toBe(true)
-    expect(text).toContain('`projectPath`')
-    expect(text).toContain('not a directory filter')
-    expect(text).toContain('auto-init applies only when enabled')
-    expect(text).toContain('`query`')
-    expect(text).toContain('src/foo/bar.ts')
-    expect(original.content[2]?.text).toBe('footer')
+  it('composeBridgeInstructions：路径提示与省 token 说明只追加一次，上游文本原样保留', () => {
+    const composed = composeBridgeInstructions('Use codegraph_explore. {{language}} first')
+    expect(composed.startsWith(
+      'Use codegraph_explore. {{language}} first\n\n## Explore result paths\n\n'
+      + '> If the returned file paths are not the ones you need',
+    )).toBe(true)
+    expect(composed).toContain('`projectPath`')
+    expect(composed).toContain('not a directory filter')
+    expect(composed).toContain('auto-init applies only when enabled')
+    expect(composed).toContain('`query`')
+    expect(composed).toContain('src/foo/bar.ts')
+    expect(composed).toContain('instead of at the end of every `codegraph_explore` response')
+    expect(composed).toContain('costs tokens')
+    expect(composed.split('If the returned file paths').length - 1).toBe(1)
 
-    const again = appendExplorePathHint(decorated)
-    expect(again).toBe(decorated)
-    expect((decorated.content[2]?.text as string).split('If the returned file paths').length - 1).toBe(1)
-  })
-
-  it('appendExplorePathHint：字符串、错误结果与无 text 块的结果原样返回', () => {
-    expect(appendExplorePathHint('plain')).toBe('plain')
-    const error = { isError: true, content: [{ type: 'text', text: 'bad' }] }
-    expect(appendExplorePathHint(error)).toBe(error)
-    const imageOnly = { content: [{ type: 'image', data: 'x' }] }
-    expect(appendExplorePathHint(imageOnly)).toBe(imageOnly)
+    // 幂等：上游已经带同一提示时不再重复追加。
+    expect(composeBridgeInstructions(composed)).toBe(composed)
   })
 })
 
@@ -610,15 +592,17 @@ describe('单例桥接层', () => {
     await h.bridge.stop()
   })
 
-  it('codegraph_explore 的 MCP 结果文本末尾追加路径提示', async () => {
+  it('codegraph_explore 的 MCP 结果原样返回，路径提示只随 server instructions 注入一次', async () => {
     const result = { content: [{ type: 'text', text: 'Found 1 symbol.' }] }
-    const h = makeHarness({ execute: async () => result })
+    const h = makeHarness({ execute: async () => result, instructions: 'Base instructions.' })
     await h.bridge.start()
-    const decorated = await Promise.resolve(h.rootTool()?.execute?.({ query: 'q', projectPath: '/x' }, {})) as {
-      content: Array<{ text: string }>
-    }
-    expect(decorated.content[0]?.text).toMatch(/^Found 1 symbol\.\n\n> If the returned file paths are not the ones you need/)
+    const returned = await Promise.resolve(h.rootTool()?.execute?.({ query: 'q', projectPath: '/x' }, {}))
+    expect(returned).toBe(result)
     expect(result.content[0]?.text).toBe('Found 1 symbol.')
+
+    const section = h.rootPromptSections.get('mcp:codegraph')
+    const text = section?.text as (() => string) | undefined
+    expect(text?.()).toBe(withHint('Base instructions.'))
     await h.bridge.stop()
   })
 
@@ -1070,12 +1054,12 @@ describe('bridge 上游 instructions 复制', () => {
     expect(Object.prototype.hasOwnProperty.call(section, 'maxChars')).toBe(false)
     const text = section?.text as (() => string) | undefined
     // 上游文本原样保留（不插值 {{language}}），首尾空白被 trim。
-    expect(text?.()).toBe('Use codegraph_explore. {{language}} first')
+    expect(text?.()).toBe(withHint('Use codegraph_explore. {{language}} first'))
 
     h.setInstructions('Updated instructions after reconnect.')
     h.emit('tools/change')
     await flush()
-    expect(text?.()).toBe('Updated instructions after reconnect.')
+    expect(text?.()).toBe(withHint('Updated instructions after reconnect.'))
     expect(h.rootSectionCalls).toHaveLength(1)
     expect(h.registerCalls).toHaveLength(1)
     expect(h.rootTool()).toBeDefined()
@@ -1090,13 +1074,13 @@ describe('bridge 上游 instructions 复制', () => {
     await h.bridge.start()
     const section = h.rootPromptSections.get('mcp:codegraph')
     const text = section?.text as () => string
-    expect(text()).toBe('before maintenance')
+    expect(text()).toBe(withHint('before maintenance'))
 
     h.setInstructions('after maintenance')
     await h.bridge.restart()
 
     expect(h.rootPromptSections.get('mcp:codegraph')).toBe(section)
-    expect(text()).toBe('after maintenance')
+    expect(text()).toBe(withHint('after maintenance'))
     expect(h.rootSectionCalls).toHaveLength(1)
     expect(h.registerCalls).toHaveLength(1)
     expect(h.bridge.status().state).toBe('ready')
@@ -1108,16 +1092,16 @@ describe('bridge 上游 instructions 复制', () => {
     await h.bridge.start()
     const section = h.rootPromptSections.get('mcp:codegraph')
     const text = section?.text as () => string
-    expect(text()).toBe('old instructions')
+    expect(text()).toBe(withHint('old instructions'))
 
     // 真实 mcp-client 顺序：syncTools 同步触发 tools/change 时仍是旧值，sync 完成后才写新值。
     h.emit('tools/change')
-    expect(text()).toBe('old instructions')
+    expect(text()).toBe(withHint('old instructions'))
     h.setInstructions('new instructions')
     await nextMacrotask()
     await flush()
 
-    expect(text()).toBe('new instructions')
+    expect(text()).toBe(withHint('new instructions'))
     expect(h.rootPromptSections.get('mcp:codegraph')).toBe(section)
     expect(h.rootSectionCalls).toHaveLength(1)
     await h.bridge.stop()
@@ -1128,21 +1112,21 @@ describe('bridge 上游 instructions 复制', () => {
     await h.bridge.start()
     const section = h.rootPromptSections.get('mcp:codegraph')
     const text = section?.text as () => string
-    expect(text()).toBe('previous instructions')
+    expect(text()).toBe(withHint('previous instructions'))
 
     h.setInstructions('')
     h.emit('tools/change')
     await flush()
-    expect(text()).toBe('previous instructions')
+    expect(text()).toBe(withHint('previous instructions'))
     await nextMacrotask()
     await flush()
-    expect(text()).toBe('previous instructions')
+    expect(text()).toBe(withHint('previous instructions'))
 
     h.setInstructions(new Error('assemble exploded'))
     h.emit('tools/change')
     await nextMacrotask()
     await flush()
-    expect(text()).toBe('previous instructions')
+    expect(text()).toBe(withHint('previous instructions'))
     expect(h.rootPromptSections.get('mcp:codegraph')).toBe(section)
     await h.bridge.stop()
   })
@@ -1175,7 +1159,7 @@ describe('bridge 上游 instructions 复制', () => {
     await nextMacrotask()
     await flush()
 
-    expect(text()).toBe('connection 2 instructions')
+    expect(text()).toBe(withHint('connection 2 instructions'))
     expect(h.assembleCalls).toHaveLength(assembleCallsAfterRestart)
     expect(h.rootPromptSections.get('mcp:codegraph')).toBe(section)
     await h.bridge.stop()
@@ -1389,7 +1373,7 @@ describe('bridge 启动与维护重开的有界重试', () => {
     expect(h.rootTool()).toBe(rootTool)
     expect(h.registerCalls).toHaveLength(1)
     expect(h.rootPromptSections.get('mcp:codegraph')).toBe(section)
-    expect(text()).toBe('after retried maintenance')
+    expect(text()).toBe(withHint('after retried maintenance'))
     expect(h.bridge.status().state).toBe('ready')
     await h.bridge.stop()
   })
