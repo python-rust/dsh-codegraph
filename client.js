@@ -40,9 +40,11 @@ window.__ModuleLoader__.load({
     /** 关系列表一次最多渲染多少条（CG17：超出时给截断计数，不再静默丢）。 */
     const REL_LIMIT = 30
 
-    /** 旧子目录登记被归并后，优先选最近的索引根；绝不自动选中隐藏项。 */
+    /** 旧子目录登记被归并后，优先选最近的索引根；绝不自动选中隐藏项或目录已不存在的项。 */
     function preferredProjectPath(projects, effectivePath, previousPath) {
-      const entries = projects.filter((entry) => !entry.hidden)
+      // 目录已不存在的记录由服务端标记 missing：它仍留在可见性面板里供移除，但不能
+      // 进入主列表、不能自动选中，也不该触发一次注定失败的 /status。
+      const entries = projects.filter((entry) => !entry.hidden && entry.missing !== true)
       const indexed = entries.filter((entry) => entry.indexed === true)
       const requested = previousPath || effectivePath || ''
       const owner = indexed.filter(({ path }) => requested === path
@@ -1349,12 +1351,19 @@ window.__ModuleLoader__.load({
       'summary.empty': '还没有登记任何项目。在任意项目里用过 codegraph 之后，它会自动出现在这里。',
       'summary.loading': '正在读取项目列表…',
       'summary.loadFailed': '读取项目列表失败：{error}',
+      'summary.detailLoadFailed': '读取项目状态失败：{error}',
+      'summary.actionFailed': '操作失败：{error}',
+      'summary.settingsLoadFailed': '读取设置失败：{error}',
+      'summary.diagnoseLoadFailed': '读取诊断信息失败：{error}',
+      'summary.missingProject': '目录已不存在',
+      'summary.missingTitle': '这个项目的目录已不存在',
+      'summary.missingHint': '它已从左侧主列表自动隐藏。如果目录只是暂时不可用（例如外接盘未挂载），重新可访问后会自动回来；确认不再需要时，可以从列表移除记录。',
       'summary.indexed': '已索引',
       'summary.notIndexed': '未索引',
       'summary.selectHint': '从左侧选一个项目，这里会显示它的全部信息。',
       'summary.settings': '全局设置',
       'summary.visibilityToggle': '已显示 {shown} / 共 {total}，点击选择要显示的项目',
-      'summary.visibilityPanelHint': '取消勾选即隐藏；右侧按钮从列表移除',
+      'summary.visibilityPanelHint': '取消勾选即隐藏；目录已不存在的条目会自动隐藏，右侧按钮从列表移除记录',
       'summary.showAll': '全部显示',
       'summary.removeProject': '从列表移除',
       'summary.removeProjectConfirm': '确认移除',
@@ -1772,12 +1781,19 @@ window.__ModuleLoader__.load({
       'summary.empty': 'No projects registered yet. Any project that has used codegraph shows up here automatically.',
       'summary.loading': 'Reading the project list…',
       'summary.loadFailed': 'Could not read the project list: {error}',
+      'summary.detailLoadFailed': 'Could not read project status: {error}',
+      'summary.actionFailed': 'Action failed: {error}',
+      'summary.settingsLoadFailed': 'Could not read settings: {error}',
+      'summary.diagnoseLoadFailed': 'Could not read diagnostics: {error}',
+      'summary.missingProject': 'Directory missing',
+      'summary.missingTitle': 'This project’s directory no longer exists',
+      'summary.missingHint': 'It is hidden from the main list automatically. If the directory is only temporarily unavailable (for example an unmounted external drive), it returns when accessible again; remove the record when you no longer need it.',
       'summary.indexed': 'Indexed',
       'summary.notIndexed': 'Not indexed',
       'summary.selectHint': 'Pick a project on the left to see everything about it here.',
       'summary.settings': 'Global settings',
       'summary.visibilityToggle': 'Showing {shown} of {total}; click to choose',
-      'summary.visibilityPanelHint': 'Uncheck to hide; the button on the right removes the record',
+      'summary.visibilityPanelHint': 'Uncheck to hide; entries whose directory is missing are hidden automatically, and the button on the right removes the record',
       'summary.showAll': 'Show all',
       'summary.removeProject': 'Remove from list',
       'summary.removeProjectConfirm': 'Confirm removal',
@@ -2272,6 +2288,7 @@ window.__ModuleLoader__.load({
       '.cgs_visText{display:flex;flex-direction:column;gap:1px;min-width:0}',
       '.cgs_visName{font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.cgs_visPath{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code)}',
+      '.cgs_visMissing{flex:none;font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
       '.cgs_visRemove{flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;background:0 0;border:0;border-radius:var(--dsw-radius-sm);color:var(--dsw-alias-label-tertiary);cursor:pointer;font-family:inherit;font-size:11px;line-height:16px}',
       '.cgs_visRemove:hover,.cgs_visRemove:focus-visible{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}',
       '.cgs_visRemoveConfirm{width:auto;padding:0 6px;color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent);font-weight:500}',
@@ -4435,11 +4452,32 @@ window.__ModuleLoader__.load({
      * 底部那行 `summary.note` 明确写了它不是 AI 判断。
      */
     function summaryOverview(detailState, project, actions) {
+      // 目录已不存在：不再发 /status（它只会回 400「路径不存在」，还会被误读成
+      // 「读取项目列表失败」）。这里直接给出可操作的空态，并允许把记录从列表移除。
+      if (project?.missing === true) {
+        return jsxs('div', {
+          className: 'cgs_emptyState',
+          children: [
+            jsx('p', { className: 'cgs_emptyTitle', children: t('summary.missingTitle') }),
+            jsx('p', { className: 'cgs_emptyHint', children: t('summary.missingHint') }),
+            jsx('div', {
+              className: 'cgs_foot',
+              children: jsx('button', {
+                type: 'button',
+                className: 'cgs_footBtn',
+                onClick: actions.onRemove,
+                title: t('summary.removeProjectTitle'),
+                children: t('summary.removeProject'),
+              }),
+            }),
+          ],
+        })
+      }
       if (detailState.kind === 'idle' || detailState.kind === 'loading') {
         return jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
       }
       if (detailState.kind === 'failed') {
-        return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: detailState.error }) })
+        return jsx('div', { className: 'cgs_empty', children: t('summary.detailLoadFailed', { error: detailState.error }) })
       }
       const status = detailState.status ?? {}
       const languages = Array.isArray(status.languages) ? status.languages : []
@@ -4530,7 +4568,7 @@ window.__ModuleLoader__.load({
                 }),
                 actions.error === undefined
                   ? null
-                  : jsx('p', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: actions.error }) }),
+                  : jsx('p', { className: 'cgs_msgErr', children: t('summary.actionFailed', { error: actions.error }) }),
               ],
             })
             : jsxs('div', {
@@ -4575,7 +4613,7 @@ window.__ModuleLoader__.load({
                 }),
                 actions.error === undefined
                   ? null
-                  : jsx('p', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: actions.error }) }),
+                  : jsx('p', { className: 'cgs_msgErr', children: t('summary.actionFailed', { error: actions.error }) }),
               ],
             }), 'what'),
           summarySection(t('summary.languages'), jsx('div', {
@@ -5843,7 +5881,7 @@ window.__ModuleLoader__.load({
         return jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
       }
       if (state.kind === 'failed') {
-        return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: state.error }) })
+        return jsx('div', { className: 'cgs_empty', children: t('summary.settingsLoadFailed', { error: state.error }) })
       }
       const data = state.data ?? {}
       // bridge-only 只读状态：状态行 + 问题说明都来自新合同字段（bridge / mcpTools / blockedReason）。
@@ -5967,7 +6005,7 @@ window.__ModuleLoader__.load({
                 ? jsx('p', { className: 'cgs_muted', children: t('summary.loading') })
                 : null,
               diagnoseState.kind === 'failed'
-                ? jsx('p', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: diagnoseState.error }) })
+                ? jsx('p', { className: 'cgs_msgErr', children: t('summary.diagnoseLoadFailed', { error: diagnoseState.error }) })
                 : null,
               diagnoseState.kind === 'ready'
                 ? jsx('pre', { className: 'cgs_pre', children: String(diagnoseState.report ?? '') })
@@ -6204,13 +6242,7 @@ window.__ModuleLoader__.load({
        * 从项目名单移除记录：只动注册表，不删目录和 .codegraph/。第一次点击进入确认态，
        * 第二次才发请求；移除后自动来源不会把它带回来，显式用 MCP 访问会重新登记。
        */
-      const removeProject = (path) => {
-        if (removeConfirm !== path) {
-          setRemoveConfirm(path)
-          setMessage(undefined)
-          return
-        }
-        setRemoveConfirm('')
+      const removeProjectNow = (path) => {
         setMessage(undefined)
         api('/api/dsh-codegraph/summary/remove', {
           method: 'POST',
@@ -6230,6 +6262,16 @@ window.__ModuleLoader__.load({
             if (showSettings) loadGlobal()
           })
           .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
+      }
+
+      const removeProject = (path) => {
+        if (removeConfirm !== path) {
+          setRemoveConfirm(path)
+          setMessage(undefined)
+          return
+        }
+        setRemoveConfirm('')
+        removeProjectNow(path)
       }
 
       const openSettings = () => {
@@ -6284,6 +6326,7 @@ window.__ModuleLoader__.load({
       const projects = listState.kind === 'ready' ? listState.projects : []
       const selected = projects.find((entry) => entry.path === selectedPath && !entry.hidden)
       const indexed = selected?.indexed
+      const selectedMissing = selected?.missing === true
       // 保留当前选择；旧子目录归并后优先选回所属索引根。
       React.useEffect(() => {
         if (listState.kind !== 'ready' || selected !== undefined) return
@@ -6292,6 +6335,12 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (selectedPath === '' || indexed === undefined) return undefined
+        // 目录已不存在时不去叫 /status：服务端只会回 400「路径不存在」，而缺失本身
+        // 已经由 /summary/list 的 missing 标记说清楚了。
+        if (selectedMissing) {
+          setDetailState({ kind: 'missing', path: selectedPath })
+          return undefined
+        }
         let cancelled = false
         setDetailState({ kind: 'loading' })
         api('/api/dsh-codegraph/status' + qs({ path: selectedPath }), { cache: 'no-store' })
@@ -6301,10 +6350,14 @@ window.__ModuleLoader__.load({
             if (data.status?.initialized !== indexed) loadList()
           })
           .catch((error) => {
-            if (!cancelled) setDetailState({ kind: 'failed', path: selectedPath, error: summaryErrorText(error) })
+            if (cancelled) return
+            const message = summaryErrorText(error)
+            setDetailState({ kind: 'failed', path: selectedPath, error: message })
+            // 选中期间目录被删/外接盘被拔：刷新列表拿到 missing 标记，让界面切到「缺失」态。
+            if (message.includes('路径不存在')) loadList()
           })
         return () => { cancelled = true }
-      }, [selectedPath, indexed, statusReload, loadList])
+      }, [selectedPath, indexed, selectedMissing, statusReload, loadList])
 
       /** 手动保存描述：空字符串 = 清除，交回自动校准。 */
       const saveSummaryText = (text) => {
@@ -6374,12 +6427,13 @@ window.__ModuleLoader__.load({
         }).catch(() => undefined))).then(() => loadList())
       }
       const keyword = query.trim().toLowerCase()
-      // 左栏只列未隐藏的项目；全局设置页用的 state.projects 才是完整列表（那里要能勾回来）。
+      // 左栏只列未隐藏的项目；目录已不存在的记录（missing）自动不进主列表，只留在
+      // 可见性面板里供移除；全局设置页用的 state.projects 才是完整列表。
       const visible = (keyword === ''
         ? projects
         : projects.filter((entry) => String(entry.name ?? '').toLowerCase().includes(keyword)
           || String(entry.path ?? '').toLowerCase().includes(keyword))
-      ).filter((entry) => entry.hidden !== true)
+      ).filter((entry) => entry.hidden !== true && entry.missing !== true)
       // 可见性面板的过滤：与左栏搜索同一口径（名字或路径包含），空串就全量。
       const visKeyword = visQuery.trim().toLowerCase()
       const visMatches = visKeyword === ''
@@ -6391,6 +6445,27 @@ window.__ModuleLoader__.load({
       const shownIndexed = detail.kind === 'ready' ? detail.status.initialized ?? indexed : indexed
       const locked = operation !== null || initState === 'running' || syncing
       const indexViewKey = selectedPath + ':' + indexed + ':' + statusReload
+      const overviewActions = {
+        running: regenerateState.kind === 'running',
+        error: regenerateState.kind === 'failed' ? regenerateState.error : undefined,
+        onRegenerate: regenerateSummary,
+        // 手动编辑描述。
+        editing: editingSummary,
+        draft: summaryDraft,
+        onEditStart: () => {
+          setSummaryDraft(String(selected?.summary?.text ?? ''))
+          setEditingSummary(true)
+        },
+        onEditChange: setSummaryDraft,
+        onEditSave: () => saveSummaryText(summaryDraft),
+        onEditClear: () => saveSummaryText(''),
+        onEditCancel: () => {
+          setEditingSummary(false)
+          setRegenerateState({ kind: 'idle' })
+        },
+        // 主区缺失态是明确的「移除记录」动作，单击即执行；面板里的垃圾桶仍保留两步确认。
+        onRemove: () => removeProjectNow(selectedPath),
+      }
 
       const targets = visible.filter((entry) => entry.indexed === true)
       const syncHint = targets.length ? t('summary.allSyncHint', { n: targets.length }) : t('summary.noSyncTargets')
@@ -6526,7 +6601,8 @@ window.__ModuleLoader__.load({
                             ? jsx('div', { className: 'cgs_visEmpty', children: t('summary.visibilityEmpty') })
                             : visMatches.map((entry) => {
                               const path = String(entry.path ?? '')
-                              const shown = entry.hidden !== true
+                              const missing = entry.missing === true
+                              const shown = entry.hidden !== true && !missing
                               const confirming = removeConfirm === path
                               return jsxs('div', {
                                 className: 'cgs_visRow',
@@ -6539,12 +6615,16 @@ window.__ModuleLoader__.load({
                                         type: 'checkbox',
                                         className: 'cgs_checkboxInput',
                                         checked: shown,
+                                        disabled: missing,
                                         onChange: (event) => toggleVisibility(path, !event.target.checked),
                                       }),
                                       jsxs('span', {
                                         className: 'cgs_visText',
                                         children: [
                                           jsx('span', { className: 'cgs_visName', children: String(entry.name ?? path) }),
+                                          missing
+                                            ? jsx('span', { className: 'cgs_visMissing', children: t('summary.missingProject') })
+                                            : null,
                                           jsx('span', { className: 'cgs_visPath', children: path }),
                                         ],
                                       }),
@@ -6755,8 +6835,10 @@ window.__ModuleLoader__.load({
                       children: [
                         jsx('h2', { className: 'cgs_headTitle', children: String(selected.name ?? selected.path ?? '') }),
                         jsx('span', {
-                          className: shownIndexed ? 'cgs_badge cgs_badgeOn' : 'cgs_badge',
-                          children: shownIndexed ? t('summary.indexed') : t('summary.notIndexed'),
+                          className: selectedMissing ? 'cgs_badge' : (shownIndexed ? 'cgs_badge cgs_badgeOn' : 'cgs_badge'),
+                          children: selectedMissing
+                            ? t('summary.missingProject')
+                            : (shownIndexed ? t('summary.indexed') : t('summary.notIndexed')),
                         }),
                         // 未索引时页头直接给「初始化」：不用先切到维护页（那是**唯一**能让
                         // 这个项目跑起来的动作，其余动作在此之前都是死路）。两步确认。
@@ -6790,37 +6872,21 @@ window.__ModuleLoader__.load({
                       }),
                   ],
                 }, 'head'),
-                jsx('div', {
-                  className: 'cgs_tabs',
-                  children: SUMMARY_TABS.map((item) => jsx('button', {
-                    type: 'button',
-                    className: item.key === tab ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
-                    onClick: () => setTab(item.key),
-                    children: item.label(),
-                  }, item.key)),
-                }, 'tabs'),
+                selectedMissing
+                  ? null
+                  : jsx('div', {
+                    className: 'cgs_tabs',
+                    children: SUMMARY_TABS.map((item) => jsx('button', {
+                      type: 'button',
+                      className: item.key === tab ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
+                      onClick: () => setTab(item.key),
+                      children: item.label(),
+                    }, item.key)),
+                  }, 'tabs'),
                 jsx('div', {
                   className: 'cgs_tabPanel',
-                  children: tab === 'overview'
-                    ? summaryOverview(detail, selected, {
-                      running: regenerateState.kind === 'running',
-                      error: regenerateState.kind === 'failed' ? regenerateState.error : undefined,
-                      onRegenerate: regenerateSummary,
-                      // 手动编辑描述。
-                      editing: editingSummary,
-                      draft: summaryDraft,
-                      onEditStart: () => {
-                        setSummaryDraft(String(selected?.summary?.text ?? ''))
-                        setEditingSummary(true)
-                      },
-                      onEditChange: setSummaryDraft,
-                      onEditSave: () => saveSummaryText(summaryDraft),
-                      onEditClear: () => saveSummaryText(''),
-                      onEditCancel: () => {
-                        setEditingSummary(false)
-                        setRegenerateState({ kind: 'idle' })
-                      },
-                    })
+                  children: selectedMissing || tab === 'overview'
+                    ? summaryOverview(detail, selected, overviewActions)
                     : tab === 'structure'
                       ? jsx(SummaryStructure, { projectPath: String(selected.path ?? '') }, 'structure:' + indexViewKey)
                       : tab === 'features'

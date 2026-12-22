@@ -45,6 +45,12 @@ describe('CodeGraph 项目选择和按需同步', () => {
     const hidden = projects.map((item) => ({ ...item, hidden: true }))
     expect(preferredProjectPath(hidden, '/app', '')).toBe('')
     expect(preferredProjectPath([...hidden, { path: '/b', indexed: false }], '/app', '')).toBe('/b')
+    // 目录已不存在的项（missing）也不能被自动选中；即使它是唯一的已索引项。
+    expect(preferredProjectPath([
+      { path: '/gone', indexed: true, missing: true },
+      { path: '/ok', indexed: false },
+    ], '/gone', '')).toBe('/ok')
+    expect(preferredProjectPath([{ path: '/gone', indexed: true, missing: true }], '/gone', '')).toBe('')
   })
 
   it('索引决策与宿主 index-policy 对齐：只删除文件也要 sync，busy/partial/boundary 保守处理', () => {

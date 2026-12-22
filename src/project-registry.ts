@@ -1,6 +1,7 @@
 import { dshHome, writeFileAtomic } from '@hyzyn/dsh-kit'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { resolveIndexedRoot } from './project-resolution.js'
 
 /* ------------------------------------------------------------------ *
@@ -34,6 +35,13 @@ export interface ProjectEntry {
   indexed: boolean
   /** 距上次使用的毫秒数；已索引的项目在前，两组内分别按最近使用排序。 */
   seenAgoMs: number
+  /**
+   * 目录当前不存在（被删除、移动，或外接盘/网络盘暂时不可用）。
+   *
+   * 列表接口**不**因此报错——缺失只是列表项的一个属性：前端据此把它从主列表隐藏、
+   * 不用它自动选中、也不为它发 `/status`；记录仍留在可见性面板里，等目录回来或用户移除。
+   */
+  missing: boolean
   /** 最近一次是**怎么**被看到的（排障用，也解释它为何在列表里）。 */
   via: string
   /**
@@ -84,6 +92,41 @@ export interface ProjectSummary {
  * 50 条时工作区+会话一挤，最近没打开过的项目会被淘汰出列表、看起来像「凭空消失」。
  */
 const REGISTRY_LIMIT = 200
+
+/**
+ * 系统临时目录根：落在这些目录下的路径生命周期由系统/测试决定，不是用户项目。
+ *
+ * 失效的临时项目记录在 list() 时直接清理，而不是像真实项目那样留着等「外接盘/网络盘
+ * 回来」。macOS 的 /tmp → /private/tmp 与 os.tmpdir()（/var/folders/...）是两套根，
+ * 两份都收，否则 /tmp 下的失效记录会漏网。
+ */
+const EPHEMERAL_ROOTS: string[] = (() => {
+  const roots = new Set<string>()
+  for (const candidate of [tmpdir(), '/tmp', '/private/tmp', '/var/tmp']) {
+    if (typeof candidate !== 'string' || candidate.trim() === '') continue
+    const resolved = resolve(candidate)
+    roots.add(resolved)
+    try {
+      roots.add(realpathSync(resolved))
+    } catch {
+      // 根目录不存在（例如非 POSIX 平台上的 /tmp）：保留 resolve 后的形态即可
+    }
+  }
+  return [...roots]
+})()
+
+function isEphemeralPath(target: string): boolean {
+  const variants = new Set<string>([resolve(target)])
+  try {
+    variants.add(realpathSync(target))
+  } catch {
+    // 不存在的路径没有 realpath；raw/resolve 形态已经够与根比对
+  }
+  // 不存在的路径若写的是 /tmp/...，raw 形态能命中 /tmp 根；若写的是 /private/tmp/...，
+  // raw 形态能命中 /private/tmp 根。路径存在时 realpath 也会补上别名形态。
+  return [...variants].some((variant) => EPHEMERAL_ROOTS.some((root) => variant === root
+    || variant.startsWith(root.endsWith(sep) ? root : root + sep)))
+}
 
 /**
  * 项目注册表的落盘位置（PS1「项目汇总」）。
@@ -137,7 +180,15 @@ function parseProjectSummary(raw: unknown): ProjectSummary | undefined {
   }
 }
 
-export function createProjectRegistry(storePath: string | undefined = projectsStorePath()): {
+export interface ProjectRegistryOptions {
+  /** 判断路径是否属于系统临时目录；默认用 {@link isEphemeralPath}（测试可注入）。 */
+  isEphemeral?: (path: string) => boolean
+}
+
+export function createProjectRegistry(
+  storePath: string | undefined = projectsStorePath(),
+  options: ProjectRegistryOptions = {},
+): {
   /** 记一笔「这个目录被看到过」。非字符串 / 空串忽略。 */
   note(path: unknown, via: string, onlyIfNew?: boolean): void
   /** 列出候选并刷新索引根及索引状态。 */
@@ -161,6 +212,7 @@ export function createProjectRegistry(storePath: string | undefined = projectsSt
   /** 设置自定义项目名；`undefined` = 恢复目录名。返回是否命中。 */
   setDisplayName(path: unknown, displayName: string | undefined): boolean
 } {
+  const ephemeral = options.isEphemeral ?? isEphemeralPath
   const seen = new Map<string, {
     at: number
     firstVia: string
@@ -305,11 +357,34 @@ export function createProjectRegistry(storePath: string | undefined = projectsSt
         seen.set(key, entry)
         scheduleSave()
       }
+      // 目录不存在的项目不是错误：记录它、让前端自动隐藏即可。系统临时目录下的失效
+      // 记录不会再回来，直接清理并记入 removed，避免自动来源（工作区/会话）把它带回。
+      if (!existsSync(key)) {
+        if (ephemeral(key)) {
+          seen.delete(key)
+          removed.add(key)
+          scheduleSave()
+          continue
+        }
+        items.set(key, {
+          path: key,
+          name: entry.displayName ?? basename(key),
+          displayName: entry.displayName,
+          indexed: false,
+          missing: true,
+          seenAgoMs: Math.max(0, now - entry.at),
+          via: entry.firstVia,
+          hidden: entry.hidden,
+          summary: entry.summary,
+        })
+        continue
+      }
       items.set(key, {
         path: key,
         name: entry.displayName ?? basename(key),
         displayName: entry.displayName,
         indexed: root !== undefined,
+        missing: false,
         seenAgoMs: Math.max(0, now - entry.at),
         via: entry.firstVia,
         hidden: entry.hidden,

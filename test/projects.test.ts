@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { rmStubDir, writeStubCli } from './stub-cli.js'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.js'
+import { createProjectRegistry } from '../src/project-registry.js'
 
 
 /*
@@ -273,5 +274,54 @@ describe('P2 项目列表', () => {
     })
     expect(unknown.status).toBe(404)
     expect((await call('/api/dsh-codegraph/summary/remove')).status).toBe(405)
+  })
+
+  it('目录不存在的项目带 missing 标记，列表接口仍 200 而不是报错', async () => {
+    const missingPath = join(homedir(), '.cg-missing-project-' + process.pid + '-' + Date.now())
+    const { call } = mount({ defaultPath: missingPath })
+    const out = await call('/api/dsh-codegraph/projects')
+    expect(out.status).toBe(200)
+    const row = (out.body?.projects as Array<Record<string, unknown>>).find((p) => p.path === missingPath)
+    expect(row).toMatchObject({ missing: true, indexed: false })
+  })
+
+  it('系统临时目录下失效的登记在打开列表时自动清理，不留在 UI 里', async () => {
+    const missingTemp = join(tmpdir(), 'cg-missing-ephemeral-' + process.pid + '-' + Date.now())
+    const { call } = mount({ defaultPath: '/tmp', sessions: [{ header: { cwd: missingTemp } }] })
+    const out = await call('/api/dsh-codegraph/projects')
+    expect(out.status).toBe(200)
+    const paths = (out.body?.projects as Array<{ path: string }>).map((p) => p.path)
+    expect(paths).not.toContain(missingTemp)
+  })
+
+  it('失效目录：missing 不阻断手动移除；临时目录清理落盘后自动来源不回填', () => {
+    const store = join(isolatedHome, 'storages', 'missing-projects.json')
+    mkdirSync(join(isolatedHome, 'storages'), { recursive: true })
+    const realMissing = join(homedir(), '.cg-missing-registry-' + process.pid + '-' + Date.now())
+    const tempMissing = join(tmpdir(), 'cg-missing-registry-temp-' + process.pid + '-' + Date.now())
+    writeFileSync(store, JSON.stringify({
+      version: 1,
+      projects: [
+        { path: realMissing, via: 'MCP 调用', lastSeenAt: Date.now(), hidden: false },
+        { path: tempMissing, via: 'MCP 调用', lastSeenAt: Date.now(), hidden: false },
+      ],
+      removed: [],
+    }))
+    const registry = createProjectRegistry(store, { isEphemeral: (path) => path === tempMissing })
+    const first = registry.list()
+    expect(first.find((entry) => entry.path === realMissing)).toMatchObject({ missing: true, indexed: false })
+    expect(first.find((entry) => entry.path === tempMissing)).toBeUndefined()
+    registry.flush()
+    const saved = JSON.parse(readFileSync(store, 'utf8')) as { removed: string[] }
+    expect(saved.removed).toContain(tempMissing)
+
+    // 清理标记落盘后，重新加载也不能被「工作区」这类自动来源带回来。
+    const reloaded = createProjectRegistry(store, { isEphemeral: () => false })
+    reloaded.note(tempMissing, '宿主工作区', true)
+    expect(reloaded.list().find((entry) => entry.path === tempMissing)).toBeUndefined()
+
+    // 用户仍然可以手动移除失效记录（不要求目录存在）。
+    expect(registry.remove(realMissing)).toBe(true)
+    expect(registry.list().find((entry) => entry.path === realMissing)).toBeUndefined()
   })
 })

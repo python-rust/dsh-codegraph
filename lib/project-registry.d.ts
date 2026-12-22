@@ -8,6 +8,13 @@ export interface ProjectEntry {
     indexed: boolean;
     /** 距上次使用的毫秒数；已索引的项目在前，两组内分别按最近使用排序。 */
     seenAgoMs: number;
+    /**
+     * 目录当前不存在（被删除、移动，或外接盘/网络盘暂时不可用）。
+     *
+     * 列表接口**不**因此报错——缺失只是列表项的一个属性：前端据此把它从主列表隐藏、
+     * 不用它自动选中、也不为它发 `/status`；记录仍留在可见性面板里，等目录回来或用户移除。
+     */
+    missing: boolean;
     /** 最近一次是**怎么**被看到的（排障用，也解释它为何在列表里）。 */
     via: string;
     /**
@@ -52,7 +59,11 @@ export interface ProjectSummary {
      */
     source: 'ai' | 'manual';
 }
-export declare function createProjectRegistry(storePath?: string | undefined): {
+export interface ProjectRegistryOptions {
+    /** 判断路径是否属于系统临时目录；默认用 {@link isEphemeralPath}（测试可注入）。 */
+    isEphemeral?: (path: string) => boolean;
+}
+export declare function createProjectRegistry(storePath?: string | undefined, options?: ProjectRegistryOptions): {
     /** 记一笔「这个目录被看到过」。非字符串 / 空串忽略。 */
     note(path: unknown, via: string, onlyIfNew?: boolean): void;
     /** 列出候选并刷新索引根及索引状态。 */

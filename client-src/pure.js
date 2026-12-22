@@ -17,9 +17,11 @@
 /** 关系列表一次最多渲染多少条（CG17：超出时给截断计数，不再静默丢）。 */
 export const REL_LIMIT = 30
 
-/** 旧子目录登记被归并后，优先选最近的索引根；绝不自动选中隐藏项。 */
+/** 旧子目录登记被归并后，优先选最近的索引根；绝不自动选中隐藏项或目录已不存在的项。 */
 export function preferredProjectPath(projects, effectivePath, previousPath) {
-  const entries = projects.filter((entry) => !entry.hidden)
+  // 目录已不存在的记录由服务端标记 missing：它仍留在可见性面板里供移除，但不能
+  // 进入主列表、不能自动选中，也不该触发一次注定失败的 /status。
+  const entries = projects.filter((entry) => !entry.hidden && entry.missing !== true)
   const indexed = entries.filter((entry) => entry.indexed === true)
   const requested = previousPath || effectivePath || ''
   const owner = indexed.filter(({ path }) => requested === path
