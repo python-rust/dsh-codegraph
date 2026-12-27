@@ -292,21 +292,24 @@ function makeHarness(options: HarnessOptions = {}) {
     createScope: (hostCtx: unknown, key: unknown) => {
       const keyObject = key as object
       createScopeCalls.push({ ctx: hostCtx, key: keyObject })
-      const scopeCtx: Record<string, unknown> = {
-        systemPrompt: {
-          assemble: async (context?: { scope?: unknown }) => {
-            assembleCalls.push(context ?? {})
-            const value = instructionsValue
-            if (value instanceof Error) throw value
-            if (value === undefined || value === '') return { sections: [] }
-            return {
-              sections: [
-                { name: 'other:section', text: 'decoy' },
-                { name: 'mcp:codegraph', text: '\n  ' + value + '  \n' },
-              ],
-            }
-          },
+      const scopePrompt = {
+        assemble: async (context?: { scope?: unknown }) => {
+          assembleCalls.push(context ?? {})
+          const value = instructionsValue
+          if (value instanceof Error) throw value
+          if (value === undefined || value === '') return { sections: [] }
+          return {
+            sections: [
+              { name: 'other:section', text: 'decoy' },
+              { name: 'mcp:codegraph', text: '\n  ' + value + '  \n' },
+            ],
+          }
         },
+      }
+      const scopeCtx: Record<string, unknown> = {
+        systemPrompt: scopePrompt,
+        // 0.4 的 scope 上下文是 cordis Context：systemPrompt 经 ctx.get 读取（见 mcp-instructions.promptOfContext）
+        get: (name: string) => (name === 'systemPrompt' ? scopePrompt : undefined),
         isolate: function isolate(this: Record<string, unknown>, name: string) {
           isolates.push({ key: keyObject, name })
           void this

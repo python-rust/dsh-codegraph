@@ -69,7 +69,7 @@ export interface Config {
     autoIndex?: boolean;
 }
 /**
- * 运行时 Config schema——DSH ≥0.1.7 起它**同时就是本插件的 settings 存储**：
+ * 运行时 Config schema——它**同时就是本插件的 settings 存储**：
  * `settings.describe()` 读的就是它解析出的值，`settings.update(entryId, patch)` 把
  * 用户在卡片上的改动合并进当前 profile 的 patch 用户层。
  *

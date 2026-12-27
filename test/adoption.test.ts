@@ -271,7 +271,18 @@ describe('P1 采纳率：session/event 接线', () => {
       // 只声明本用例真正会走到的服务：`inject` 收到没实现的名单时**不回调**，
       // 这样插件里对应那段 effect 就整体跳过（真实宿主里服务缺失也是这个效果），
       // 而不是拿到一个空对象、在 `settings.register` 上炸掉。
+      // settings 恒提供：0.4 的 base 组合必有 dsh-settings，插件不再有无 settings 的兜底启动路径。
       inject(names: string[], callback: (sub: unknown) => void) {
+        if (names.includes('settings')) {
+          callback({
+            ...base,
+            settings: {
+              describe: () => [{ ns: 'codegraph', value: {} }],
+              update: async () => {},
+              configure: () => () => {},
+            },
+          })
+        }
         if (!names.includes('webServer')) return
         callback({
           ...base,
@@ -472,6 +483,17 @@ describe('P1 采纳率：session/event 接线', () => {
         return () => {}
       },
       inject(names: string[], callback: (sub: unknown) => void) {
+        if (names.includes('settings')) {
+          // 0.4 的 base 组合恒有 dsh-settings：诊断包要等迁移落地，settings 一挂上它才会跑。
+          callback({
+            ...base,
+            settings: {
+              describe: () => [{ ns: 'codegraph', value: {} }],
+              update: async () => {},
+              configure: () => () => {},
+            },
+          })
+        }
         if (!names.includes('webServer')) return
         callback({
           ...base,

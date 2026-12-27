@@ -74,10 +74,18 @@ process.stdout.write(JSON.stringify({ initialized: true, index: { reindexRecomme
   const ctx = {
     ...base,
     inject(names: string[], callback: (sub: unknown) => void) {
-      // sessions 只在提供时才注入，否则那段 effect 整体跳过（真实宿主缺服务也是这个效果）
-      const delivered = names.filter((n) => n === 'webServer' || (n === 'sessions' && opts.sessions !== undefined))
+      // sessions 只在提供时才注入，否则那段 effect 整体跳过（真实宿主缺服务也是这个效果）。
+      // settings 恒提供：0.4 的 base 组合必有 dsh-settings，插件不再有"无 settings"的兜底启动路径。
+      const delivered = names.filter((n) => n === 'webServer' || n === 'settings' || (n === 'sessions' && opts.sessions !== undefined))
       if (delivered.length === 0) return
       const sub: Record<string, unknown> = { ...base }
+      if (delivered.includes('settings')) {
+        sub.settings = {
+          describe: () => [{ ns: 'codegraph', value: { defaultPath: opts.defaultPath } }],
+          update: async () => {},
+          configure: () => () => {},
+        }
+      }
       if (delivered.includes('webServer')) {
         sub.webServer = {
           register(route: { path: string; handler: (req: unknown, res: unknown) => Promise<unknown> }) {

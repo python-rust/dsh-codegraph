@@ -174,7 +174,7 @@ const CLI_PROBE_TIMEOUT_MS = 5_000
 const PROBE_RETRY_DELAYS_MS = [10_000, 30_000]
 
 /**
- * 运行时 Config schema——DSH ≥0.1.7 起它**同时就是本插件的 settings 存储**：
+ * 运行时 Config schema——它**同时就是本插件的 settings 存储**：
  * `settings.describe()` 读的就是它解析出的值，`settings.update(entryId, patch)` 把
  * 用户在卡片上的改动合并进当前 profile 的 patch 用户层。
  *
@@ -2010,20 +2010,35 @@ const plugin = definePlugin<Config>({
      * 宿主「工作区」（侧栏那一列）优先并入项目列表：那些目录是用户**已经加过**的，
      * 再让他到 codegraph 里选一次纯属重复劳动。服务是内存缓存（`list()` 同步返回），
      * 所以路由每次打开时重新同步一次即可——新加的工作区不用重启。
+     *
+     * DSH 0.4 起工作区不再自带目录：`Workspace.path` 已移除，目录挂在它拥有的
+     * environment 上（`environments.get(defaultEnvironmentId).resources`，首个是主目录）。
+     * 一个工作区可以有多目录（侧栏「编辑工作区 → 添加文件夹」），全部并入候选——
+     * 用户看到几个文件夹，项目列表就该认出几个。
      */
+    interface WorkspaceResourceLike { readonly path?: unknown }
+    interface WorkspaceEnvironmentLike { readonly resources?: readonly WorkspaceResourceLike[] }
+    interface WorkspaceLike { readonly defaultEnvironmentId?: unknown }
+    interface WorkspaceRegistryLike {
+      list?: () => readonly WorkspaceLike[]
+      environments?: { get?: (id: unknown) => WorkspaceEnvironmentLike | undefined }
+    }
     let workspacePaths = (): string[] => []
     const syncWorkspaces = (): void => {
       for (const path of workspacePaths()) projectRegistry.note(path, '宿主工作区', true)
     }
     ctx.inject(['workspaceRegistry'], (wsCtx: Context) => {
       try {
-        const registry = (wsCtx as unknown as { workspaceRegistry?: { list?: () => unknown[] } }).workspaceRegistry
-        workspacePaths = () => (registry?.list?.() ?? [])
-          .map((workspace) => (workspace as { path?: unknown } | undefined)?.path)
-          .filter((path): path is string => typeof path === 'string' && path.trim() !== '')
+        const registry = (wsCtx as unknown as { workspaceRegistry?: WorkspaceRegistryLike }).workspaceRegistry
+        workspacePaths = () => (registry?.list?.() ?? []).flatMap((workspace) => {
+          const environment = registry?.environments?.get?.(workspace.defaultEnvironmentId)
+          return (environment?.resources ?? [])
+            .map((resource) => resource.path)
+            .filter((path): path is string => typeof path === 'string' && path.trim() !== '')
+        })
         syncWorkspaces()
       } catch (error) {
-        // 服务形状随版本可能变：拿不到就少几个候选，不影响其余功能
+        // registry 状态未就绪时 list() 会抛：拿不到就少几个候选，不影响其余功能
         console.warn('[dsh-codegraph] 读取宿主工作区失败（项目列表仍会随会话增长）：'
           + (error instanceof Error ? error.message : String(error)))
       }
@@ -2414,13 +2429,7 @@ const plugin = definePlugin<Config>({
       const cancel = (): void => { finish(false) }
       cancelToolsWait = cancel
       try {
-        const inject = (ctx as unknown as { inject?: (names: string[], callback: () => void) => unknown }).inject
-        if (typeof inject !== 'function') {
-          console.warn('[dsh-codegraph] 宿主不提供 ctx.inject，无法等待 tools 服务；bridge 暂不启动')
-          finish(false)
-          return
-        }
-        inject.call(ctx, ['tools'], () => { finish(generation === refreshGeneration) })
+        ctx.inject(['tools'], () => { finish(generation === refreshGeneration) })
       } catch (error) {
         console.warn('[dsh-codegraph] 等待宿主 tools 服务失败：'
           + (error instanceof Error ? error.message : String(error)))
@@ -3193,13 +3202,17 @@ const plugin = definePlugin<Config>({
       refreshGuidanceNow()
     }
 
-    // settings：DSH ≥0.1.7 起存储就是本插件 entry 的 Config（可写字段是 volatile）。
+    // settings：存储就是本插件 entry 的 Config（可写字段是 volatile）。
     // scope.get() 给 resolved 值，onChanged 订阅 loader 的 volatile 更新；所有变化都走
     // syncRuntime → 串行 refreshBridge。旧字段（mcpScope 等）由 schema 忽略，不参与解析。
+    //
+    // 0.4 是唯一运行环境：宿主 base 组合恒挂 dsh-settings，`ctx.settings` 必有
+    // describe/update，因此不再保留"settings 不可达时用 config 兜底"的第二条启动路径——
+    // 那条路径只在 0.3 及更早的最小宿主上才可能走到。
     ctx.inject(['settings'], (settingsCtx: Context) => {
       settingsCtx.effect(() => {
         const scope = settingsEntryScope(settingsCtx, 'codegraph')
-        // 服务形态不符（老宿主 / 最小宿主）时不装 scope，留给下面的 config 兜底 effect。
+        // settingsEntryScope 只在服务形状不符时返回 undefined（0.4 不会发生）；这里只做类型收窄。
         if (scope === undefined) return () => {}
         // 卡片是自定义页（plugins.row.config），别再让 DSH 为本 entry 自动生成一份。
         const offAutoPage = suppressAutoSettingsPage(settingsCtx, ctx)
@@ -3223,26 +3236,6 @@ const plugin = definePlugin<Config>({
         }
       }, 'dsh-codegraph: settings')
     })
-
-    // settings 服务不可达时的兜底：用 config 构造同一份 runtime，迁移与 bridge 启停仍走
-    // 同一个串行 refreshBridge，不再有第二套旧同步逻辑。
-    ctx.effect(() => {
-      if (runtimeRef !== undefined) return () => {}
-      const runtime: RuntimeSync = {
-        current: resolveStored(undefined),
-        bridge: bridgeService,
-        sync: (stored, options) => syncRuntime(runtime, stored, options),
-        updateDefaultPath: (path) => updateRuntimeDefaultPath(runtime, path),
-      }
-      runtimeRef = runtime
-      void runtime.sync(undefined, { force: true })
-      return () => {
-        if (runtimeRef === runtime) runtimeRef = undefined
-        deactivateBridgeLifecycle()
-        operations.cancelAll()
-        return stopBridgeQuietly('设置兜底卸载时')
-      }
-    }, 'dsh-codegraph: mcp fallback')
 
     ctx.inject(['systemPrompt'], (promptCtx: Context) => {
       promptApi = (promptCtx as unknown as { systemPrompt: PromptSectionApi }).systemPrompt

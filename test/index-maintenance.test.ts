@@ -1887,7 +1887,8 @@ function mountBridgeApp(
     ...base,
     get: (name: string) => (name === 'settings' ? settings : undefined),
     inject(names: string[], callback: (sub: unknown) => void) {
-      if (options.withSettings === true && names.includes('settings')) {
+      // 默认提供 settings：0.4 的 base 组合恒有 dsh-settings，插件不再有"无 settings"的 config 兜底启动路径。
+      if (options.withSettings !== false && names.includes('settings')) {
         callback({
           ...base,
           get: (name: string) => (name === 'settings' ? settings : undefined),

@@ -4,7 +4,7 @@
  * mcp-client 把 server instructions 注册在它自己的私有 scope 的 systemPrompt 里
  * （section 名 `mcp:<serverName>`）。bridge 把上游连接放在私有
  * scope 中，root / agent scope 看不到这段说明；这里收口两处共用的口径：
- *   - promptOfContext：兼容 `ctx.systemPrompt` 与 `ctx.get('systemPrompt')`；
+ *   - promptOfContext：经 `ctx.get('systemPrompt')` 读宿主 systemPrompt 服务；
  *   - readServerInstructions：`assemble({ scope: key })` 后取同名 section 并 trim；
  *   - registerCopiedInstructions：经 @hyzyn/dsh-kit 的 registerLiteralSection 复制同名
  *     section（固定 interpolate:false），预算与 mcp-client 对齐（32768）。
@@ -30,16 +30,17 @@ const asPromptService = (candidate: unknown): SystemPromptLike | undefined => {
   return typeof service.section === 'function' || typeof service.assemble === 'function' ? service : undefined
 }
 
-/** 取上下文上的 systemPrompt 服务（直接属性或 get，形状不符按没有处理）。 */
+/**
+ * 取上下文上的 systemPrompt 服务。
+ *
+ * 只走 `ctx.get('systemPrompt')`：cordis 4.3 里未声明 inject 的服务属性访问会直接抛，
+ * 而 `get` 是"问有没有"的合法通道（与 @hyzyn/dsh-kit 的 services.getService 同口径）。
+ * 早先还读过 `ctx.systemPrompt` 直接属性作为第一条路径，那条路径只在宿主把服务挂成
+ * 普通属性（0.3 线的最小宿主 / 单测桩）时才命中，0.4 恒有服务，故删除。
+ */
 export function promptOfContext(context: unknown): SystemPromptLike | undefined {
   if (context === null || typeof context !== 'object') return undefined
-  const ctx = context as { systemPrompt?: unknown; get?: (name: string) => unknown }
-  try {
-    const direct = asPromptService(ctx.systemPrompt)
-    if (direct !== undefined) return direct
-  } catch {
-    /* 服务不可用时按没有处理 */
-  }
+  const ctx = context as { get?: (name: string) => unknown }
   try {
     return asPromptService(ctx.get?.('systemPrompt'))
   } catch {

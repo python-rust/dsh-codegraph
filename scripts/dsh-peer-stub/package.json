@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh",
-  "version": "0.3.0-rc.4",
+  "version": "0.4.0-rc.1",
   "private": true,
-  "description": "pnpm override 用的占位包：本地开发不需要装完整的 DSH CLI 依赖树；版本取当前最低档 cohort，满足插件声明的 peer 范围。"
+  "description": "pnpm override 用的占位包：本地开发不需要装完整的 DSH CLI 依赖树；版本与目标 DSH 运行时 cohort 一致（0.4.0-rc.1），满足插件声明的 peer 范围。"
 }

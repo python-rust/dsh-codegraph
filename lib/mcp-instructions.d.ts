@@ -13,7 +13,14 @@ export interface SystemPromptLike {
 }
 /** 与 mcp-client 的 server instructions 预算对齐（DEFAULT_MAX_INSTRUCTION_BYTES=32768）。 */
 export declare const SERVER_INSTRUCTIONS_MAX_CHARS = 32768;
-/** 取上下文上的 systemPrompt 服务（直接属性或 get，形状不符按没有处理）。 */
+/**
+ * 取上下文上的 systemPrompt 服务。
+ *
+ * 只走 `ctx.get('systemPrompt')`：cordis 4.3 里未声明 inject 的服务属性访问会直接抛，
+ * 而 `get` 是"问有没有"的合法通道（与 @hyzyn/dsh-kit 的 services.getService 同口径）。
+ * 早先还读过 `ctx.systemPrompt` 直接属性作为第一条路径，那条路径只在宿主把服务挂成
+ * 普通属性（0.3 线的最小宿主 / 单测桩）时才命中，0.4 恒有服务，故删除。
+ */
 export declare function promptOfContext(context: unknown): SystemPromptLike | undefined;
 /** 上游 mcp-client 在私有 scope 里注册的 server instructions section 名。 */
 export declare function instructionsSectionName(serverName: string): string;

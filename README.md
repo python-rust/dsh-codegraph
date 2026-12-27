@@ -53,7 +53,7 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 
 - 仅当 bridge 生命周期允许（`enabled && mcpIntegration`）时订阅宿主 `worktree/cleanup`；兼容 `{sessionId?, path, cleanup:{revision?, status}}` 与平铺形状，畸形事件 warn 并忽略。`scheduled` 立即登记 pending（阻断该路径及子路径的 `beforeCall`，抛「正在清理」错误）并启动共享窗口 timer（默认 30s；每个新 scheduled 都重置超时）；首个 scheduled 打开 `bridge.runMaintenance(work)`，工作等待 pending 全部进入终态；提前到达的 final、重复事件与迟到 final 都能收敛。窗口启动失败/被拒（bridge starting/failed 或队列拒绝）不会丢窗口：按 `windowRetryMs`（默认 1s，可注入）有界重试，后台 `start()` 成功/失败后也会补触发，30s 超时仍兜底。
 - `removed` 清 pending、`unwatchWithin`、`forget`，并只递归删除该 worktree 的 `<path>/.codegraph`（拒绝根/home/非绝对路径、path 或 `.codegraph` 为符号链接、非目录；不跟随符号链接）。若清理窗口已存在但尚未取得维护窗口（上游可能仍开着），删除先排队、取得维护窗口后先执行；窗口 work 已开始（上游已关闭）时同步删除。窗口启动失败/重试不丢待删队列；bridge 不可用、超时或 dispose 时回退直接删除并告警记录。`retained` / `failed` 只清 pending、不删文件。
-- 限制：`scheduled` 不能阻止 DSH 随后删除目录，removal 仍可能与窗口并发；没有清理窗口时（例如从未收到 scheduled，或 bridge 停止且窗口从未活动）`removed` 仍同步删除，可能与在途的自动索引 / HEAD 维护并发；缺 `sessionId` / `revision` 的扁平事件按 path+status fallback 键永久去重（真实 DSH 0.3.0-rc.4 始终带这两项）。真实宿主 `worktree/cleanup` 事件时序未在本轮验证。
+- 限制：`scheduled` 不能阻止 DSH 随后删除目录，removal 仍可能与窗口并发；没有清理窗口时（例如从未收到 scheduled，或 bridge 停止且窗口从未活动）`removed` 仍同步删除，可能与在途的自动索引 / HEAD 维护并发；缺 `sessionId` / `revision` 的扁平事件按 path+status fallback 键永久去重（真实 DSH 始终带这两项）。真实宿主 `worktree/cleanup` 事件时序未在本轮验证。
 
 ### 开关与门禁
 
@@ -217,7 +217,7 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 
 ## 兼容性（DSH / codegraph CLI）
 
-- **DSH**：`^0.3.0-rc.4`——`package.json` 的 `dsh.engines.dsh` 与 `peerDependencies` 的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-mcp-client` / `@deepseek-ai/dsh-scope` 均声明该范围。旧版本档位不再列为支持；兼容性声明以 `package.json` 为准。
+- **DSH**：`^0.4.0-rc.1`——**仅支持 DSH >= 0.4**。`package.json` 的顶层 `engines.dsh`（DSH 版本校验的**唯一**依据，`manifestVersion 1` 的 `dsh.engines.dsh` 不被读取，仅作冗余声明保留）与 `peerDependencies` 的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-mcp-client` / `@deepseek-ai/dsh-scope` 均声明该范围。0.3 及更早版本不再支持，代码里也不再保留面向它们的降级分支；兼容性声明以 `package.json` 为准。
 - **codegraph CLI**：`>=1.6.3`（实测 1.6.7）。自动与手动 init 统一使用 `init --yes --local-only -- <path>`；`--yes` / `--local-only` 等旗标与版本相关，升级 CLI 后请重验。用到的主要子命令：`status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index` / `init` / `uninit` / `explore` / `context` / `files` / `unlock` / `telemetry`；`codegraph serve --mcp` 仍可用（顶层 help 不列，`codegraph serve --help` 有）。
 - **真实宿主验证边界**：**真实 DSH 宿主行为未在本轮验证。** 阶段 4 按用户决定跳过真实宿主 smoke（未启动真实 DSH 宿主、未读写真实 `~/.dsh`、未新增 bridge 真机脚本）。因此以下真实宿主项仍未验证：root 代理工具对所有会话与子代理可见、root systemPrompt 含 `mcp:codegraph` instructions、上游断线后的真实自动重连与维护重开、真实 profile 升级与启动迁移时序、真实 `worktree/cleanup` 事件时序、卸载后无孤儿 codegraph MCP 子进程、3 秒同名工具冲突的真实行为，以及真实 `~/.dsh/cordis.patch.yml` 逐字节未变。核心行为由假 host / 假 CLI 单测、隔离临时 `DSH_HOME` 的迁移与生命周期测试覆盖；阶段 2/3 使用真实 codegraph CLI 1.6.7 与临时 Git 仓库 / linked worktree（隔离 HOME）验证了自动 init、过期重建、HEAD 变化同步与 worktree 清理，证据保存在工作区 Trellis 任务记录中（不随包分发）。本轮架构改造同样未运行真实宿主或真机脚本，新增的解析边界、操作队列与取消、watcher 回收、校验缓存与官方托管契约由假宿主 / 假 CLI 与隔离临时仓库测试覆盖。
 - **操作系统**：Windows / macOS / Linux 按同一份代码走，CI 为三平台矩阵（`pnpm build` + `typecheck` + `test`）。

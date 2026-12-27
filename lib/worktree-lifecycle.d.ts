@@ -1,7 +1,7 @@
 /**
  * 阶段 3：DSH worktree 清理生命周期（worktree/cleanup 事件）。
  *
- * DSH 0.3.0-rc.4 的 worktree/cleanup 事件形状（dsh-experimental-worktree）：
+ * worktree/cleanup 事件形状（@deepseek-ai/dsh-experimental-worktree）：
  *   { sessionId?, path, cleanup: { revision, status } }
  * status ∈ { scheduled, removed, retained, failed }。DSH 用同步 emit，不 await 监听器；
  * scheduled 之后的 worktree removal 与插件关闭上游是并发的——插件只能在收到 scheduled
@@ -28,7 +28,7 @@
  *   - final 后若 bridge state=failed 且仍被允许，后台 start() 恢复；超时清 pending、
  *     记录错误并让窗口返回以恢复上游；迟到 final 仍按事件语义处理。
  *   - 重复事件按 sessionId + revision（缺失时 path + status）去重，状态维度参与 key，
- *     所以同一 attempt 的 scheduled 与 removed 各自只处理一次。真实 DSH 0.3.0-rc.4 的
+ *     所以同一 attempt 的 scheduled 与 removed 各自只处理一次。真实 DSH 发出的
  *     worktree/cleanup 始终带 sessionId 与全局递增的 revision；缺字段的 fallback 键只
  *     按 path+status 永久去重，同一路径第二次清理会被当作重复事件忽略（已知限制）。
  */

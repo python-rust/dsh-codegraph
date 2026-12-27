@@ -26,7 +26,7 @@ function makeTempHost(): { hostRoot: string; installDir: string } {
   mkdirSync(join(scopeDir, 'lib'), { recursive: true })
   writeFileSync(join(scopeDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh-scope',
-    version: '0.3.0-rc.4',
+    version: '0.4.0-rc.1',
     type: 'module',
     exports: { '.': { types: './lib/types/index.d.ts', default: './lib/index.js' } },
   }))
@@ -36,7 +36,7 @@ function makeTempHost(): { hostRoot: string; installDir: string } {
   mkdirSync(join(clientDir, 'lib'), { recursive: true })
   writeFileSync(join(clientDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh-mcp-client',
-    version: '0.3.0-rc.4',
+    version: '0.4.0-rc.1',
     type: 'module',
     main: 'lib/index.js',
     exports: { '.': { types: './lib/types/index.d.ts', default: './lib/index.js' } },

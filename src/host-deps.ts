@@ -4,7 +4,7 @@
  * 为什么不能只靠普通 `import('@deepseek-ai/dsh-scope')`：
  * 本插件以本地路径（profile `link:`）加载时，Node 的裸说明符解析从插件真实路径向上找
  * `node_modules`；桌面版 DSH 的包在 `app.asar` 里，不在插件祖先目录中，于是会落到
- * 仓库自己安装的旧版 devDependency 副本。`dsh-scope` 的 scope 身份是**模块内局部 Symbol**，
+ * 仓库 devDependency 里那份副本。`dsh-scope` 的 scope 身份是**模块内局部 Symbol**，
  * 两份副本各有一个 Symbol：mcp-client 用宿主那份，插件用旧那份时 `scopeOf()` 会静默返回
  * undefined，按 agent/工作区隔离退化成全局共享。这里改为显式解析宿主包的文件 URL 再
  * `import(fileUrl)`，保证与宿主 mcp-client 内部 import 的是同一个模块实例。

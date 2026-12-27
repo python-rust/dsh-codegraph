@@ -358,7 +358,7 @@ function fakeRes(onEvent?: (event: string, listener: () => void) => void): { rea
   }
 }
 
-/** 只提供 webServer 的假宿主上下文；settings / systemPrompt 刻意不给。 */
+/** 假宿主上下文：提供 webServer / settings / workspaceRegistry；systemPrompt 故意不给（验证提示段被跳过）。 */
 function mountRoutes(
   command: string,
   extra: Record<string, unknown> = {},
@@ -369,11 +369,34 @@ function mountRoutes(
   const ctx = {
     inject(names: string[], callback: (sub: unknown) => void) {
       if (names.includes('workspaceRegistry')) {
-        callback({ workspaceRegistry: { list: () => workspaces.map((path) => ({ path })) } })
+        // 0.4：工作区不再自带目录，目录挂在它拥有的 environment 上（environments.get(mainDirectory)）。
+        const environments = new Map(workspaces.map((path, index) => [
+          'env-' + String(index),
+          { id: 'env-' + String(index), resources: [{ kind: 'dir', path }] },
+        ]))
+        callback({
+          workspaceRegistry: {
+            list: () => [...environments.keys()].map((id) => ({ id, defaultEnvironmentId: id })),
+            environments: { get: (id: unknown) => environments.get(String(id)) },
+          },
+        })
+      }
+      if (names.includes('settings')) {
+        // 0.4 的 base 组合恒有 dsh-settings：插件不再有"无 settings"的 config 兜底启动路径。
+        callback({
+          effect: (fn: () => unknown) => fn(),
+          on: () => () => {},
+          settings: {
+            describe: () => [{ ns: 'codegraph', value: {} }],
+            update: async () => {},
+            configure: () => () => {},
+          },
+        })
       }
       if (!names.includes('webServer')) return
       callback({
         effect: (fn: () => unknown) => fn(),
+        on: () => () => {},
         webServer: {
           register(route: CapturedRoute) {
             routes.set(route.path, route)
@@ -568,7 +591,7 @@ describe('宿主路由（stub CLI）', () => {
 /* ------------------------------------------------------------------ *
  * 提示词注入门禁的测试脚手架
  *
- * 假上下文照抄真实 cordis 的形状：`on` 挂在 ctx 自身。DSH ≥0.1.7 的 settings 是
+ * 假上下文照抄真实 cordis 的形状：`on` 挂在 ctx 自身。0.4 的 settings 是
  * `SettingsForms`（describe / update / configure），插件经 kit 的 settingsEntryScope
  * 订阅 `loader/volatile-update`（loader 检出 volatile-only 变更后发的事件）；这里把
  * 这个服务与事件一起假掉，`dispatch` 模拟「外部改了本 entry 的 profile 配置」。

@@ -12,8 +12,9 @@
 
 ## 环境与命令
 
-需要 Node ≥ 22.19 与 pnpm 10（`.npmrc` 开了 `engine-strict`）。兼容性基线：DSH `^0.3.0-rc.4`
-（`package.json` 的 `dsh.engines.dsh` 与 `peerDependencies`），codegraph CLI `>=1.6.3`（实测 1.6.7）。
+需要 Node ≥ 22.19 与 pnpm 10（`.npmrc` 开了 `engine-strict`）。兼容性基线：DSH `^0.4.0-rc.1`
+（**仅支持 DSH >= 0.4**；以 `package.json` 顶层 `engines.dsh` 为准，`dsh.engines.dsh` 与 `peerDependencies` 同步声明该范围），
+codegraph CLI `>=1.6.3`（实测 1.6.7）。0.3 及更早版本不再支持，代码中不保留面向它们的降级分支。
 
 ```sh
 pnpm install

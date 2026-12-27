@@ -9,11 +9,11 @@
  * 纯逻辑（无 DOM / React 依赖的判定）放 client-src/pure.js，因为那边能进 vitest；
  * 本文件里剩下的都是 React 组件与宿主交互，没有测试底座。新增纯判定请加到 pure.js，
  * 不要写回这里的闭包。
- * 设置面：0.2.0-rc.1 起挂 plugins.bundle.config（插件详情页「说明」下方内联），
- * 旧宿主回退到 0.1.6 线的 plugins.row.config / ≤0.1.5 的 settings.plugin.item，跨版本兼容。
+ * 设置面：挂 plugins.bundle.config（插件详情页「说明」下方内联）；插件管理器缺席的组合里
+ * 由 plugins.row.config 承载（聚合包 @hyzyn/dsh-all 安装时那是唯一入口）。
+ * 仅支持 DSH >= 0.4。
  * 纯前端 React 卡片，宿主经 client-modules 的 combo 路由（/plugins/??<id>/client.js&rev=…）
- * 按 boot graph 下发的 URL 提供；单包直链 /plugins/@hyzyn/dsh-codegraph/client.js 在
- * 当前 DSH（0.1.5-rc.2）上不再直接可用。
+ * 按 boot graph 下发的 URL 提供；单包直链 /plugins/@hyzyn/dsh-codegraph/client.js 不可用。
  */
 import {
   REL_LIMIT,
@@ -962,12 +962,16 @@ window.__ModuleLoader__.load({
       return String(text).replace(/\{(\w+)\}/g, (_match, name) => (params[name] === undefined ? '' : String(params[name])))
     }
 
-    /** 中文兜底：老宿主（DSH ≤0.1.5）没有 locale 服务时，界面不能变成一串键名。 */
-    function i18nFallback(key, params) {
-      return i18nFormat(I18N_ZH[key] !== undefined ? I18N_ZH[key] : key, params)
-    }
+    /**
+     * locale 服务缺席时的中性占位（原样回显键名）。
+     *
+     * 早先这里回落到中文目录（locale 服务缺席的老组合）；那条路径随
+     * "仅支持 DSH >= 0.4" 删除：0.4 的 Web 组合恒挂 @deepseek-ai/dsh-client-locale，
+     * `installI18n` 的回调必定跑到，`t` 会被绑定成真正的翻译函数。
+     */
+    const passthroughT = (key, _params) => String(key)
 
-    let t = i18nFallback
+    let t = passthroughT
 
     /**
      * 写操作成功但桥接未恢复时的警告：路由把 bridge.status().recoveryError 平铺成
@@ -979,8 +983,12 @@ window.__ModuleLoader__.load({
       : '')
 
     /**
-     * 注册目录并绑定翻译函数。**动态 inject**：老宿主上回调永不触发、`t` 保持中文兜底；
-     * 写成静态 `inject: ['locale']` 会让整张卡片在老宿主上根本不挂。
+     * 注册目录并绑定翻译函数。
+     *
+     * 仍用 `ctx.inject(['locale'])`（cordis 的"服务出现后再跑"通道）而不是声明式
+     * `inject: ['locale']`：后者会让 locale 缺席的极简组合里整张卡片不挂，而本卡片
+     * 的其余功能（路由、状态、诊断）不依赖 locale。0.4 的 Web 组合恒有 locale，
+     * 该回调必定执行。
      */
     function installI18n(ctx) {
       ctx.inject(['locale'], (i18nCtx) => {
@@ -990,7 +998,7 @@ window.__ModuleLoader__.load({
         return () => {
           disposeEn()
           disposeZh()
-          t = i18nFallback
+          t = passthroughT
         }
       })
     }
@@ -1128,7 +1136,7 @@ window.__ModuleLoader__.load({
       '.cg_sectionHeadText{font-size:11px;font-weight:500;line-height:16px;letter-spacing:.08em;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
       '.cg_sectionRule{flex:1;height:1px;background:var(--dsw-alias-border-l1)}',
       // 「索引维护 / 搜索与查询已搬到项目汇总」这条说明行（2026-12 分工调整）。
-      // 只在**新宿主**（汇总页挂得上）出现，老宿主上卡片仍是全量。
+      // 只在汇总页挂得上时出现，缺席时卡片仍是全量。
       '.cg_movedRow{display:flex;align-items:center;gap:10px;padding:10px 12px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md)}',
       '.cg_movedText{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}',
       '.cg_movedTitle{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}',
@@ -1533,7 +1541,7 @@ window.__ModuleLoader__.load({
       '@media (prefers-reduced-motion:reduce){.cgs_treeCard{transition:none}.cgs_treeCard:hover{transform:none}.cgs_treeCard:hover .cgs_treeGo{transform:none}}',
     ].join('\n')
 
-    // CG08/CG37：样式引用计数。同一次挂载会把这张卡片注册进多个插槽（0.1.6 上
+    // CG08/CG37：样式引用计数。同一次挂载会把这张卡片注册进多个插槽（聚合/内联/row 上
     // plugins.row.config 与 settings.kit.item 会同时命中），「任一实例卸载即 remove」
     // 会让另一张还在显示的卡片瞬间全裸。且**计数必须挂在元素上**（dataset）、不能
     // 挂在闭包里：同一份 client.js 可能被宿主再次执行（HMR / 重载不换 document 的
@@ -1579,8 +1587,8 @@ window.__ModuleLoader__.load({
      *
      * **为什么卡片要关心这个**：2026-12 的分工调整把「索引维护」「搜索与查询」两组搬到了
      * 汇总页——但汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`）。
-     * 老宿主（没有这两个槽）上它根本不存在，那时卡片必须**原样**保留全部功能，否则用户
-     * 连入口都没有。所以卡片的渲染按这个布尔分流：新宿主瘦身，老宿主不变。
+     * 组合里缺这两个槽时它根本不存在，那时卡片必须**原样**保留全部功能，否则用户连入口都
+     * 没有。所以卡片的渲染按这个布尔分流：槽在位时瘦身，缺席时全量。
      *
      * 用 useSyncExternalStore 而不是读普通变量：槽位是**异步**就绪的，卡片可能先渲染
      * （用户在设置页点开它时，main 槽的回调未必已经跑过）。
@@ -1611,7 +1619,7 @@ window.__ModuleLoader__.load({
     /**
      * 宿主布局服务（`ctx.get('layout')`，与 tty / docker 同一套）。
      *
-     * 有它就能把「索引维护已搬走」这句话做成**可点的入口**；没有（老宿主 / 单测）就
+     * 有它就能把「索引维护已搬走」这句话做成**可点的入口**；没有（组合未挂 ui-layout / 单测）就
      * 只显示说明文字，绝不编造一个点了没反应的按钮。
      */
     let layoutService = null
@@ -1844,15 +1852,15 @@ window.__ModuleLoader__.load({
     })
 
     function CodegraphSettingsCard(props) {
-      // DSH ≥0.1.6 的插件配置页把同一条目按 view 渲染两次：summary 一句话摘要、page 完整表单。
-      // 旧版（≤0.1.5）的 settings.plugin.item 卡片不带 view，走原有可折叠卡片分支。
+      // 0.4 的插件配置页把同一条目按 view 渲染两次：summary 一句话摘要、page 完整表单。
+      // 缺 view 时按 summary 处理（可折叠卡片）——这是 0.4 两个槽的既有行为。
       const view = props && props.view
       const pageView = view === 'page'
       /*
-       * 汇总页是否已经挂上（新宿主 / 老宿主的分水岭）。
+       * 汇总页是否已经挂上（决定卡片瘦身还是全量）。
        *
        * 为 true 时：卡片只留「接线 + 状态 + 诊断」，索引维护与符号查询让给汇总页，
-       * 并在最上面给一行可点的说明；为 false 时（老宿主、汇总页挂不上）：**全量**照旧。
+       * 并在最上面给一行可点的说明；为 false 时（组合缺槽、汇总页挂不上）：**全量**照旧。
        */
       const summaryLive = useSummaryPageLive()
       // CG08：样式跟着卡片实例走（引用计数，见 ensureStyle/releaseStyle）
@@ -2594,7 +2602,7 @@ window.__ModuleLoader__.load({
                       : null,
                   ],
                 }),
-                // 新宿主上，索引维护与符号查询两组已经搬到「项目汇总」页。这条说明放在
+                // 「索引维护」与符号查询两组已经搬到「项目汇总」页。这条说明放在
                 // **最上面**：找 Sync / 搜索的人第一眼就该知道它们去哪了，而不是滚到
                 // 底部发现按钮没了。
                 summaryLive ? summaryMovedRow() : null,
@@ -2724,7 +2732,7 @@ window.__ModuleLoader__.load({
                 // 解锁、破坏性的撤销索引完全同样式混排（用户看到的「乱」主要在这里）。
                 // 现在按「动作性质」分三行并给 Sync 主按钮样式：
                 //   生命周期（会写索引）→ 查看与诊断（只读）→ 危险（删数据，视觉隔开）。
-                // 新宿主上「索引维护」只剩诊断类动作，组名跟着改（否则一个标题下只剩
+                // 汇总页在位时「索引维护」只剩诊断类动作，组名跟着改（否则一个标题下只剩
                 // 「查看与诊断」一行，读起来像组没加载完）。
                 group(summaryLive ? t('panel.groupDiagnostics') : t('panel.groupMaintenance'), [
                   // 生命周期：改索引的动作。Sync 是这张卡片最高频的安全操作，给主按钮样式
@@ -2904,7 +2912,7 @@ window.__ModuleLoader__.load({
                 // 「搜索 / 探索 / 上下文」是符号查询（吃同一个关键词），「文件」是单独一个
                 // 工作流（看索引里的文件结构），所以在下面单列一行小标题。原「改动文件 + 影响面」
                 // 那块已整块下架（口径错配，见 ROADMAP）。
-                // 老宿主没有汇总页，这里必须保持原样，否则符号查询彻底没入口。
+                // 汇总页缺席时这里必须保持原样，否则符号查询彻底没入口。
                 !summaryLive && group(t('panel.groupSearch'), [
                   jsx('div', {
                     className: 'cg_row',
@@ -3194,7 +3202,7 @@ window.__ModuleLoader__.load({
     exports.inject = ['slots']
 
     /**
-     * DSH ≥0.1.6-alpha.2 的行配置 key：`<bundle 包名>#<行 id>`，行 id 取自 bundle 的
+     * 行配置 key（0.4 的 plugins.row.config）：`<bundle 包名>#<行 id>`，行 id 取自 bundle 的
      * cordis.patch.yml。独立安装时 bundle 是本包，装全家桶时是 @hyzyn/dsh-all —— 两个都注册，
      * 未命中的那个只是躺在 ledger 里，不会渲染。
      */
@@ -6097,7 +6105,7 @@ window.__ModuleLoader__.load({
 
     exports.apply = (ctx) => {
       installI18n(ctx)
-      // 布局服务：卡片上「去项目汇总」的入口要用它切主区页（老宿主没有就退化成说明文字）。
+      // 布局服务：卡片上「去项目汇总」的入口要用它切主区页（组合里没挂 ui-layout 就退化成说明文字）。
       try {
         layoutService = typeof ctx.get === 'function' ? ctx.get('layout') ?? null : null
       } catch {
@@ -6106,7 +6114,7 @@ window.__ModuleLoader__.load({
       // 样式由卡片实例自管（ensureStyle/releaseStyle 引用计数，CG08）——这里不再全局
       // 注入一次又随插件卸载摘掉，那会让另一张还在显示的卡片全裸。
       /*
-       * 设置面：0.2.0-rc.1 起挂 `plugins.bundle.config`——key 是 **bundle 包名**，管理器的插件
+       * 设置面：挂 `plugins.bundle.config`——key 是 **bundle 包名**，管理器的插件
        * 详情页把它渲染在「说明」正下方；`plugins.row.config` 是 per-row 的「>」子页。
        *
        * 两条硬约束（第一条踩过坑，见下）：
@@ -6116,8 +6124,10 @@ window.__ModuleLoader__.load({
        *      启动页直接变「Failed to load plugins」）（D158）。聚合包 `@hyzyn/dsh-all` 是所有插件共用的
        *      bundle，**不能**挂 bundle.config —— 它没有内联位，设置面走它自己的 row 入口。
        *   ② 内联位可用时，**本包自己的** bundle 不再注册 row 槽（同一份表单两个入口会让人以为
-       *      有两套设置）；聚合包那份 row 入口**保留**（那是它在聚合安装下的唯一入口）。旧宿主
-       *      （bundle 槽不存在，0.1.6 线）回退注册全部 row 槽，功能一点不减。
+       *      有两套设置）；聚合包那份 row 入口**保留**（那是它在聚合安装下的唯一入口）。
+       *      两个槽都由 @deepseek-ai/dsh-client-ui-plugin-manager 声明（0.4 实测
+       *      slot-contract.ts:333/347）；管理器缺席的组合里 bundle 槽不出现，row 槽兜底，
+       *      功能一点不减——这不是版本兼容分支，是两个槽各自独立的可用性。
        * 就绪顺序不敏感：任一侧先到都收敛到「内联优先」（后到的本包 row 注册会被撤掉）。
        */
       const AGGREGATE_BUNDLE = '@hyzyn/dsh-all'
@@ -6150,20 +6160,13 @@ window.__ModuleLoader__.load({
           return disposeRow
         })
       }
-      // DSH ≥0.1.6：设置里与「通用设置」平级的「插件配置」页（子 slot 由
-      // @hyzyn/dsh-kit-settings 声明）。不传 view，卡片走各自原有的可折叠形态。
+      // 设置里与「通用设置」平级的「插件配置」页（子 slot 由 @hyzyn/dsh-kit-settings 声明）。
+      // 该 slot 不属于 DSH 本体，kit 缺席时 inject 回调不跑，卡片仍能从 bundle/row 槽进入。
       ctx.slots.inject('settings.kit.item', () => ctx.slots.register({
         name: 'settings.kit.item',
         id: 'codegraph',
         order: 60,
         label: () => t('summary.title'),
-      }, CodegraphSettingsCard))
-      // DSH ≤0.1.5：设置 → 插件 的「插件配置」标签页，keyed 插槽按 settings 命名空间派发。
-      ctx.slots.inject('settings.plugin.item', () => ctx.slots.register({
-        name: 'settings.plugin.item',
-        // settings.plugin.item 是 keyed 插槽：key 必须是该卡片所编辑的 settings 命名空间
-        key: 'codegraph',
-        order: 104,
       }, CodegraphSettingsCard))
       // PS1「项目汇总」：左侧栏入口（与「上下文洞察」「记忆系统」并列）+ 主区整页。
       // 两处用同一个 id/key 配对——`sidebar.panellist` 的 id 决定按钮，keyed `main` 的 key
@@ -6175,7 +6178,7 @@ window.__ModuleLoader__.load({
         label: () => t('summary.title'),
       }, SummaryPanelIcon))
       // 这里**必须**先标记「汇总页已挂上」再注册：卡片按这个布尔决定要不要把
-      // 「索引维护 / 搜索与查询」两组让给汇总页（老宿主上它永远为 false，卡片保持全量）。
+      // 「索引维护 / 搜索与查询」两组让给汇总页（这两个槽缺席的组合里它为 false，卡片保持全量）。
       ctx.slots.inject('main', () => {
         markSummaryPageLive()
         return ctx.slots.register({

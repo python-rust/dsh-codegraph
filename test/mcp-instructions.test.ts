@@ -28,12 +28,12 @@ function rootPrompt(over: Partial<SystemPromptLike> = {}) {
 }
 
 describe('promptOfContext', () => {
-  it('兼容直接属性与 ctx.get("systemPrompt")，形状不符或取服务抛错按没有处理', () => {
+  it('只走 ctx.get("systemPrompt")；形状不符或取服务抛错按没有处理', () => {
     const direct = rootPrompt().prompt
-    expect(promptOfContext({ systemPrompt: direct })).toBe(direct)
     expect(promptOfContext({ get: (name: string) => (name === 'systemPrompt' ? direct : undefined) })).toBe(direct)
-    expect(promptOfContext({ systemPrompt: {} })).toBeUndefined()
+    expect(promptOfContext({ get: () => ({}) })).toBeUndefined()
     expect(promptOfContext({ get: () => { throw new Error('service unavailable') } })).toBeUndefined()
+    expect(promptOfContext({})).toBeUndefined()
     expect(promptOfContext(null)).toBeUndefined()
     expect(promptOfContext(undefined)).toBeUndefined()
   })

@@ -154,16 +154,30 @@ describe('runCodegraph（真实子进程 stub）', () => {
       'setInterval(() => {}, 1000)',
       `fs.writeFileSync(${JSON.stringify(ready)}, 'ready')`,
     ].join('\n'))
+    // 超时档必须大于子进程的**最坏启动时间**：stub 是新 tmpdir 里的新文件，首次冷启动
+    // （ESM 编译 + FS 缓存未热）实测可到 0.6–1.2s。档位小于启动时间时 SIGTERM 会按默认
+    // 行为直接杀掉子进程——ready 写不出来（waitFor 必然超时）、"延迟退出"也无从验证。
+    const timeoutMs = 4_000
     const started = Date.now()
-    const running = runCodegraph(cli, [], dir, 500)
-    await waitFor(() => existsSync(ready))
-    await expect(running).rejects.toMatchObject({
+    // 立刻挂上 rejection 处理：后续 waitFor 若失败，超时拒绝也不会变成 unhandled rejection
+    // （旧写法 `await expect(running).rejects` 在 waitFor 抛错后才挂 handler，就是这个坑）。
+    let failure: unknown
+    let resolvedUnexpectedly = false
+    const settled = runCodegraph(cli, [], dir, timeoutMs).then(
+      () => { resolvedUnexpectedly = true },
+      (error: unknown) => { failure = error },
+    )
+    await waitFor(() => existsSync(ready), 15_000)
+    await settled
+    expect(resolvedUnexpectedly).toBe(false)
+    expect(failure).toMatchObject({
       timedOut: true,
       killed: true,
       signal: 'SIGTERM',
     })
-    expect(Date.now() - started).toBeGreaterThanOrEqual(650)
-  })
+    // SIGTERM → stub 延迟 200ms 退出：结算必须发生在 close 之后，而非 SIGTERM 一到就拒绝。
+    expect(Date.now() - started).toBeGreaterThanOrEqual(timeoutMs + 180)
+  }, 30_000)
 
   it.skipIf(!POSIX)('stdout 超限后保留 maxBuffer 错误，且升级链未被后续 data 清掉（忽略 SIGTERM 的 stub 不会挂起）', async () => {
     const dir = makeDir()

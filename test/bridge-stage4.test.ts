@@ -892,20 +892,18 @@ describe('阶段 4：bridge-only 装配与旧托管行迁移', () => {
     }
   })
 
-  it('config fallback（无 settings 服务）：仍走同一 refreshBridge 完成迁移并启动', async () => {
-    const home = createHome('fallback')
+  // 0.4 的 base 组合恒挂 dsh-settings，settings 不可达不属于支持面：插件为这种组合
+  // 保留了"不崩、不改盘"的静默形态（不再有第二条 config 兜底启动路径）。
+  it('无 settings 服务：插件照常挂载但不迁移、不启动 bridge', async () => {
+    const home = createHome('no-settings')
     const patchFile = join(home, 'cordis.patch.yml')
     writeFileSync(patchFile, ['# profile', ...OWN_BLOCK_LINES, ''].join('\n'))
     const mount = mountStage4({ home, withSettings: false })
     try {
-      let body: Record<string, unknown> | undefined
-      await waitFor(async () => {
-        body = (await call(mount, '/api/dsh-codegraph/default-path')).body
-        return body?.migration?.status === 'migrated' && stage4.bridge.starts >= 1
-      })
-      expect(body?.migration).toMatchObject({ status: 'migrated' })
-      expect(readFileSync(patchFile, 'utf8')).not.toContain(OWN_START)
-      expect(stage4.bridge.status.state).toBe('ready')
+      await sleep(80)
+      expect(stage4.bridge.starts).toBe(0)
+      // 迁移没跑：旧托管区块原样留在补丁文件里，不会出现"半迁移"状态。
+      expect(readFileSync(patchFile, 'utf8')).toContain(OWN_START)
     } finally {
       mount.cleanup()
     }
