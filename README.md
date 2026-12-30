@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-> 本仓库从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取而来，保留该目录的 git 历史；历史文档中提到的 monorepo 级脚本、文档与旧 commit 哈希以原仓库为准。
+> 本仓库从 `dsh-plugin-kit` monorepo 的 `packages/codegraph` 抽取而来，保留该目录的 git 历史；历史文档中提到的 monorepo 级脚本、文档与旧 commit 哈希以原仓库为准。npm 上的同名包与本仓库分别维护；从本仓库安装请使用下面的 GitHub 地址。
 >
 > DSH 的「Codegraph」卡片：在 GUI 里展示代码图谱状态、索引维护、符号搜索、调用链与项目汇总，并通过插件宿主进程内的**单例 MCP bridge** 向所有会话与子代理提供 codegraph MCP 工具（每次调用显式传绝对 `projectPath`）。
 
@@ -227,10 +227,31 @@ MCP 只有 bridge 一种模式：由插件宿主进程维护**唯一一条** cod
 
 ## 安装到 DSH
 
-需要 Node >= 22.19 与 pnpm 10（`.npmrc` 开启 `engine-strict`）。
+需要 Node >= 22.19、pnpm 10（`.npmrc` 开启 `engine-strict`），以及 PATH 上可用的 codegraph CLI（>= 1.6.3）。
+
+本仓库已提交 `lib/` 与 `client.js` 构建产物，可以直接从 GitHub 安装，不需要构建步骤，也不要求批准安装脚本。
+
+### 在 DSH 应用里
+
+1. 打开侧栏的 **插件** 页面。
+2. 选择 **添加插件**。
+3. 输入 `github:python-rust/dsh-codegraph` 并确认。
+4. 安装后选择 **立即启用**；插件会注册 Codegraph 卡片与 `mcp__codegraph__*` 工具。
+
+### 从命令行
+
+安装到你启动 DSH 时使用的 profile：
 
 ```bash
-dsh plugin --profile web add link:$(pwd)
+dsh plugin --profile <profile> add github:python-rust/dsh-codegraph
+```
+
+官方桌面端请在应用内使用 **插件 → 添加插件**：`desktop` 是应用保留的 profile，命令行只用于 `web` 等其他 profile。
+
+Git 安装是源码快照，不会自动跟随新提交；需要更新时重新安装同一地址（或附加 `#<commit>` 固定提交）。从本地 checkout 安装可以使用：
+
+```bash
+dsh plugin --profile <profile> add link:$(pwd)
 ```
 
 ## 开发

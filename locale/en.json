@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codegraph",
+    "description": "Adds a Codegraph sidebar panel for index status, symbol search, call paths, and project summaries, and exposes the codegraph MCP tools to sessions through a host bridge. Requires the codegraph CLI on PATH and DSH >= 0.4."
+  }
+}

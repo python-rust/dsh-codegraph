@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-> This repository was extracted from the `packages/codegraph` directory of the `dsh-plugin-kit` monorepo with that directory's git history preserved. Monorepo-level scripts, documents and old commit hashes mentioned in historical documents refer to the original repository.
+> This repository was extracted from the `packages/codegraph` directory of the `dsh-plugin-kit` monorepo with that directory's git history preserved. Monorepo-level scripts, documents and old commit hashes mentioned in historical documents refer to the original repository. The package of the same name on npm and this repository are maintained separately; install this repository through the GitHub address below.
 >
 > DSH's “Codegraph” card: shows code-graph status, index maintenance, symbol search, call chains and project summaries in the GUI, and provides codegraph MCP tools to every session and subagent through a **singleton MCP bridge** inside the plugin host process (every call passes an explicit absolute `projectPath`).
 
@@ -227,10 +227,31 @@ The adoption row on the card answers the question that comes *after* configurati
 
 ## Install into DSH
 
-Requires Node >= 22.19 and pnpm 10 (`.npmrc` enables `engine-strict`).
+Requires Node >= 22.19, pnpm 10 (`.npmrc` enables `engine-strict`), and the codegraph CLI (>= 1.6.3) on PATH.
+
+This repository commits its built `lib/` and `client.js`, so it installs directly from GitHub with no build step and no install-script approval.
+
+### From the DSH app
+
+1. Open **Plugins** in the sidebar.
+2. Select **Add plugin**.
+3. Enter `github:python-rust/dsh-codegraph` and confirm.
+4. Select **Enable now** after installation; the plugin registers the Codegraph card and the `mcp__codegraph__*` tools.
+
+### From the CLI
+
+Install into the profile you launch DSH with:
 
 ```bash
-dsh plugin --profile web add link:$(pwd)
+dsh plugin --profile <profile> add github:python-rust/dsh-codegraph
+```
+
+For the official desktop app, use the in-app **Plugins → Add plugin** dialog: `desktop` is reserved for the app, so the CLI path is for other profiles such as `web`.
+
+Git installs are source snapshots and do not update themselves. To upgrade, reinstall the same spec, or pin a revision with `#<commit>`. To work from a local checkout instead:
+
+```bash
+dsh plugin --profile <profile> add link:$(pwd)
 ```
 
 ## Development
