@@ -9,12 +9,12 @@
  *   - autoIndex=false 时仍执行 worktree removed 清理，但不自动 watch / HEAD 写盘；
  *   - config fallback 走同一 refreshBridge。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/index.js'
-import { writeStubCli } from './stub-cli.js'
+import { rmStubDir, writeStubCli } from './stub-cli.js'
 import type { BridgeDeps } from '../src/bridge.js'
 
 const stage4 = vi.hoisted(() => {
@@ -137,7 +137,8 @@ const stubCommand = writeStubCli(stage4Sandbox, 'stage4-cli', [
 afterAll(() => {
   if (originalDshHome === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = originalDshHome
-  rmSync(stage4Sandbox, { recursive: true, force: true })
+  // Windows 上刚被 .cmd shim 打开的文件可能短暂处于 EBUSY；共享助手会退避重试。
+  rmStubDir(stage4Sandbox)
 })
 
 const OWN_START = '# --- dsh-codegraph mcp managed (auto-generated; do not edit) ---'

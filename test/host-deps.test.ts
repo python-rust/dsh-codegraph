@@ -9,7 +9,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
 import { hostRuntimeDirs, loadHostModule, resolveHostPackage, resolvePackageEntry } from '../src/host-deps.js'
@@ -88,6 +88,8 @@ describe('宿主依赖解析（host-deps）', () => {
 
   it('从宿主入口 argv 推导 // 从 Electron resourcesPath 推导 asar 目录，纯 Node 跳过 asar', () => {
     const argvPath = '/Applications/DSH.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js'
+    // 用 POSIX 形态的夹具路径时，Windows 上 resolve 会落到当前盘；期望值按同一规则推导。
+    const asarScopeDir = resolve('/Applications/DSH.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai')
     const electronDirs = hostRuntimeDirs({
       env: {},
       argv: ['/Applications/DSH.app/Contents/MacOS/DSH', argvPath],
@@ -95,7 +97,7 @@ describe('宿主依赖解析（host-deps）', () => {
       electron: true,
     })
     expect(electronDirs).toContainEqual({
-      dir: '/Applications/DSH.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai',
+      dir: asarScopeDir,
       source: 'process.argv',
     })
     const resourcesDirs = hostRuntimeDirs({
@@ -105,7 +107,7 @@ describe('宿主依赖解析（host-deps）', () => {
       electron: true,
     })
     expect(resourcesDirs).toContainEqual({
-      dir: '/Applications/DSH.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai',
+      dir: asarScopeDir,
       source: 'electron-resources',
     })
     const plainNodeDirs = hostRuntimeDirs({

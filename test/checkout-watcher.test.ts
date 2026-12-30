@@ -710,9 +710,16 @@ describe('真实 Git 仓库与 worktree（git 可用时）', () => {
 
     const resolved = resolveCheckoutGitDirs(worktree)
     expect(resolved?.linked).toBe(true)
-    expect(resolved?.root).toBe(realpathSync(worktree))
-    expect(resolved?.commonDir).toBe(realpathSync(join(repo, '.git')))
-    expect(resolved?.gitDir.startsWith(realpathSync(join(repo, '.git', 'worktrees')))).toBe(true)
+    if (resolved === undefined) throw new Error('resolveCheckoutGitDirs returned undefined')
+    // Windows 上 tmpdir 可能是 8.3 短名，而 Git 写出的 commondir 是盘上长名；
+    // 比较目录身份前统一用 native realpath 规范化（并在 Windows 上忽略大小写）。
+    const canonical = (path: string): string => {
+      const real = realpathSync.native(path)
+      return process.platform === 'win32' ? real.toLowerCase() : real
+    }
+    expect(canonical(resolved.root)).toBe(canonical(worktree))
+    expect(canonical(resolved.commonDir)).toBe(canonical(join(repo, '.git')))
+    expect(canonical(resolved.gitDir).startsWith(canonical(join(repo, '.git', 'worktrees')))).toBe(true)
 
     const onHeadChange = vi.fn()
     const watcher = createCheckoutWatcher({
