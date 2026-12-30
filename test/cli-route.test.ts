@@ -272,7 +272,7 @@ const INIT_STUB_BODY = [
 const initCli = () =>
   stubCli('init-cli', POSIX
     ? ["import fs from 'node:fs'", "import path from 'node:path'", ...INIT_STUB_BODY].join('\n')
-    : ["const fs = require('node:fs')", "const path = require('node:path')", ...INIT_STUB_BODY].join('\n'))
+    : ["const fs = require('node:fs');", "const path = require('node:path');", ...INIT_STUB_BODY].join('\n'))
 const sleepCli = () => stubCli('sleep-cli', 'setTimeout(() => {}, 3_000)')
 
 /**
@@ -287,7 +287,7 @@ const sleepCli = () => stubCli('sleep-cli', 'setTimeout(() => {}, 3_000)')
 function flakyCli(name: string, succeedOnAttempt: number): string {
   const counter = JSON.stringify(join(sandbox, `${name}.attempts`))
   const body = [
-    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs');",
     `const counter = ${counter}`,
     'let n = 0',
     'try { n = Number.parseInt(fs.readFileSync(counter, "utf8"), 10) || 0 } catch {}',
@@ -1818,7 +1818,9 @@ function mountDirectRoutes(
 /** 可阻塞的 stub：status 回对齐 projectPath 的真实形状；写命令含 blocker 时等 release。 */
 function writeBlockingStub(name: string, blocker: string, logFile: string, releaseFile: string): string {
   const body = [
-    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+    // Windows 使用 CJS：require 必须以分号结尾，否则正文首行的 \`(async …\` 会被
+    // ASI 解析成 \`require(...)(...)\`（2026-12-30 Windows CI 的 9 条失败）。
+    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs');",
     '(async () => {',
     '  const args = process.argv.slice(2)',
     `  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')`,
@@ -1852,7 +1854,7 @@ function readLoggedWriteArgs(logFile: string): string[][] {
 /** 记录所有 argv 的 stub；status 用给定 JS 片段回包（对齐真实 CLI 语义）。 */
 function loggedStatusCli(name: string, logFile: string, statusBody: string): string {
   return stubCli(name, [
-    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+    POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs');",
     'const args = process.argv.slice(2)',
     `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')`,
     "if (args[0] === 'status') {",
@@ -1934,7 +1936,7 @@ describe('统一项目解析：不借父仓、init 落 Git 根、假库与 linke
     writeFileSync(join(fake, '.codegraph', 'codegraph.db'), Buffer.alloc(40))
     const logFile = join(sandbox, 'fake-status.log')
     const stub = writeStubCli('fake-status-cli', [
-      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs');",
       'const args = process.argv.slice(2)',
       `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')`,
       "if (args[0] === 'status') { console.log(JSON.stringify({ initialized: true, projectPath: args[args.length - 1], version: '1.6.0', lastIndexed: null })) }",
@@ -1962,7 +1964,7 @@ describe('统一项目解析：不借父仓、init 落 Git 根、假库与 linke
     const dir = realpathSync(mkdtempSync(join(sandbox, 'status-mismatch-')))
     writeIndexDatabase(dir)
     const stub = stubCli('status-mismatch-cli', [
-      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs');",
       'const args = process.argv.slice(2)',
       "console.log(JSON.stringify({ initialized: true, projectPath: '/somewhere/else', version: '1.6.0', worktreeMismatch: { worktreeRoot: '/a', indexRoot: '/b' } }))",
     ].join('\n'))
@@ -2420,7 +2422,7 @@ describe('手工修复可疑库与非 Git 读借根风险', () => {
     const queueLog = join(sandbox, 'init-repair-window.log')
     const release = join(sandbox, 'init-repair-window.release')
     const queueStub = writeStubCli('init-repair-window-cli', [
-      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs')",
+      POSIX ? "import fs from 'node:fs'" : "const fs = require('node:fs');",
       '(async () => {',
       '  const args = process.argv.slice(2)',
       `  fs.appendFileSync(${JSON.stringify(queueLog)}, JSON.stringify(args) + String.fromCharCode(10))`,

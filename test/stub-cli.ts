@@ -15,6 +15,7 @@
  *
  * `body` 的约束：可以用下面注入的 `fs` / `path` 两个绑定，但**不能**写顶层
  * `import` / `export` —— Windows 那份是 CJS（`.js`，无 `type: module`）。
+ * Windows 前导的 `require` 以分号结尾，body 以 `(` / `[` 开头也不会被 ASI 接成调用。
  */
 import { chmodSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -32,7 +33,7 @@ export const POSIX = process.platform !== 'win32'
 export function writeStubCli(dir: string, name: string, body: string): string {
   const preamble = POSIX
     ? "import fs from 'node:fs'\nimport path from 'node:path'"
-    : "const fs = require('node:fs')\nconst path = require('node:path')"
+    : "const fs = require('node:fs');\nconst path = require('node:path');"
   if (!POSIX) {
     writeFileSync(join(dir, `${name}.js`), `${preamble}\n${body}\n`)
     const shim = join(dir, `${name}.cmd`)
